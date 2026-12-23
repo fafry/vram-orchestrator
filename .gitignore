@@ -1,0 +1,13 @@
+# Build artifacts
+/target/
+
+# Local config, runtime calibration, and reports
+config.toml
+vram_calibration.json
+REPORT.md
+
+# Logs, temp files, and binaries
+logs/
+*.log
+*.tmp
+*.exe

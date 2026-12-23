@@ -1,0 +1,804 @@
+//! Native Windows system tray icon (`#[cfg(windows)]`) built directly on `windows-sys`
+//! (`Shell_NotifyIconW`, `CreatePopupMenu`, `CreateIcon`, `ShellExecuteW`) with procedural
+//! 32x32 RGBA status icons, zero external DLLs, and zero `.ico`/`.png` assets.
+//! On non-Windows platforms this module exposes a clean no-op stub.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+use crate::supervisor::{AdminStatus, RuntimePhase, Supervisor};
+
+pub const ICON_SIZE: u32 = 32;
+pub const MAX_TOOLTIP_UTF16: usize = 127;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayVisualState {
+    Idle,
+    Loading,
+    Unloading,
+    Ready,
+    Warning,
+}
+
+impl TrayVisualState {
+    pub fn from_status(status: &AdminStatus) -> Self {
+        if status.wddm_guard.spillover_suspected_on_current {
+            return Self::Warning;
+        }
+        if status
+            .active_model
+            .as_ref()
+            .is_some_and(|m| m.yield_pending)
+        {
+            return Self::Warning;
+        }
+        match status.state {
+            RuntimePhase::Loading => Self::Loading,
+            RuntimePhase::Unloading => Self::Unloading,
+            RuntimePhase::Ready => Self::Ready,
+            RuntimePhase::Idle => {
+                if status.auto_yield.last_triggered_at.is_some() {
+                    Self::Warning
+                } else {
+                    Self::Idle
+                }
+            }
+        }
+    }
+
+    pub const fn fill_rgba(self) -> [u8; 4] {
+        match self {
+            Self::Idle => [120, 130, 145, 255],      // Slate gray
+            Self::Loading => [245, 180, 35, 255],    // Amber / yellow
+            Self::Unloading => [56, 189, 248, 255],  // Sky blue
+            Self::Ready => [16, 185, 129, 255],      // Emerald green
+            Self::Warning => [249, 115, 22, 255],    // Orange (Auto-Yield / WDDM)
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Loading => "Loading",
+            Self::Unloading => "Unloading",
+            Self::Ready => "Ready",
+            Self::Warning => "Warning",
+        }
+    }
+}
+
+/// Renders an anti-aliased 32x32 RGBA circular status indicator with a crisp dark border.
+pub fn render_tray_icon_rgba(state: TrayVisualState) -> Vec<u8> {
+    let size = ICON_SIZE as usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let fill = state.fill_rgba();
+    let border = [22u8, 26u8, 34u8];
+    let highlight = [
+        fill[0].saturating_add(48),
+        fill[1].saturating_add(48),
+        fill[2].saturating_add(48),
+    ];
+
+    let center = (ICON_SIZE as f32 - 1.0) * 0.5;
+    let outer_r = 13.5f32;
+    let inner_r = 10.6f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            // Outer alpha coverage (anti-aliased edge ~1px).
+            let outer_cov = (outer_r + 0.6 - dist).clamp(0.0, 1.0);
+            if outer_cov <= 0.0 {
+                continue;
+            }
+
+            // Inner fill coverage.
+            let inner_cov = (inner_r + 0.5 - dist).clamp(0.0, 1.0);
+
+            // Subtle upper-left specular highlight inside the indicator dot.
+            let hdx = x as f32 - (center - 3.2);
+            let hdy = y as f32 - (center - 3.4);
+            let hdist = (hdx * hdx + hdy * hdy).sqrt();
+            let spec = (1.0 - (hdist / 6.0)).clamp(0.0, 1.0) * 0.45 * inner_cov;
+
+            let r_f = border[0] as f32 * (1.0 - inner_cov)
+                + (fill[0] as f32 * (1.0 - spec) + highlight[0] as f32 * spec) * inner_cov;
+            let g_f = border[1] as f32 * (1.0 - inner_cov)
+                + (fill[1] as f32 * (1.0 - spec) + highlight[1] as f32 * spec) * inner_cov;
+            let b_f = border[2] as f32 * (1.0 - inner_cov)
+                + (fill[2] as f32 * (1.0 - spec) + highlight[2] as f32 * spec) * inner_cov;
+
+            let idx = (y * size + x) * 4;
+            rgba[idx] = r_f.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g_f.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b_f.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (outer_cov * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    rgba
+}
+
+/// Formats a compact Windows tooltip guaranteed to fit within 127 UTF-16 code units.
+pub fn format_tooltip(status: &AdminStatus) -> String {
+    let head = match (&status.state, &status.active_model) {
+        (RuntimePhase::Loading, _) => "Loading...".to_string(),
+        (RuntimePhase::Unloading, Some(m)) => format!("Unloading {}", m.id),
+        (RuntimePhase::Unloading, None) => "Unloading...".to_string(),
+        (RuntimePhase::Ready, Some(m)) => {
+            if status.wddm_guard.spillover_suspected_on_current {
+                format!("Ready {} [WDDM!]", m.id)
+            } else if m.yield_pending {
+                format!("Yielding {}", m.id)
+            } else {
+                format!("Ready {}", m.id)
+            }
+        }
+        (RuntimePhase::Ready, None) => "Ready".to_string(),
+        (RuntimePhase::Idle, _) => "Idle".to_string(),
+    };
+
+    let vram_part = status
+        .gpu
+        .as_ref()
+        .map(|g| format!("VRAM: {:.1}/{:.1} GB", g.free_mb / 1024.0, g.total_mb / 1024.0));
+
+    let yield_part = if status.state == RuntimePhase::Idle {
+        status
+            .auto_yield
+            .triggering_process
+            .as_deref()
+            .map(|p| format!("Yield: {p}"))
+    } else {
+        None
+    };
+
+    let mut parts = vec![head];
+    if let Some(v) = vram_part {
+        parts.push(v);
+    }
+    if let Some(y) = yield_part {
+        parts.push(y);
+    }
+    truncate_utf16(&parts.join(" | "), MAX_TOOLTIP_UTF16)
+}
+
+/// Formats the disabled status header menu lines from live `AdminStatus`.
+pub fn format_menu_headers(status: &AdminStatus) -> (String, String) {
+    let line1 = match &status.active_model {
+        Some(m) => {
+            let phase = match status.state {
+                RuntimePhase::Loading => "Loading",
+                RuntimePhase::Unloading => "Unloading",
+                RuntimePhase::Ready => "Ready",
+                RuntimePhase::Idle => "Idle",
+            };
+            format!("Status: {phase} — {}", m.id)
+        }
+        None => match status.state {
+            RuntimePhase::Loading => "Status: Loading...".to_string(),
+            RuntimePhase::Unloading => "Status: Unloading...".to_string(),
+            _ => "Status: Idle".to_string(),
+        },
+    };
+    let reqs = status
+        .active_model
+        .as_ref()
+        .map(|m| m.active_requests)
+        .unwrap_or(0);
+    let line2 = match &status.gpu {
+        Some(g) => format!(
+            "VRAM: {:.1} / {:.1} GB used ({reqs} req)",
+            g.used_mb / 1024.0,
+            g.total_mb / 1024.0
+        ),
+        None => format!("VRAM: unavailable ({reqs} req)"),
+    };
+    (line1, line2)
+}
+
+/// Resolves the path opened by the "Open Logs" menu action.
+pub fn resolve_logs_target(
+    log_file: Option<&Path>,
+    exe_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(p) = log_file {
+        return Some(p.to_path_buf());
+    }
+    if let Some(dir) = exe_dir {
+        let logs = dir.join("logs");
+        if logs.is_dir() {
+            return Some(logs);
+        }
+    }
+    config_dir.map(Path::to_path_buf).or_else(|| exe_dir.map(Path::to_path_buf))
+}
+
+fn truncate_utf16(s: &str, max_units: usize) -> String {
+    if s.encode_utf16().count() <= max_units {
+        return s.to_string();
+    }
+    let limit = max_units.saturating_sub(3);
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in s.chars() {
+        let w = ch.len_utf16();
+        if units + w > limit {
+            break;
+        }
+        out.push(ch);
+        units += w;
+    }
+    out.push_str("...");
+    out
+}
+
+pub struct TrayConfigRuntime {
+    pub supervisor: Arc<Supervisor>,
+    pub rt_handle: tokio::runtime::Handle,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub status_url: String,
+    pub log_file: Option<PathBuf>,
+    pub config_dir: Option<PathBuf>,
+}
+
+#[cfg(windows)]
+pub struct TrayHandle {
+    hwnd: usize,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl TrayHandle {
+    pub fn spawn(cfg: TrayConfigRuntime) -> anyhow::Result<Self> {
+        win::spawn_tray(cfg)
+    }
+
+    pub fn shutdown(&mut self) {
+        win::stop_tray(self.hwnd);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(not(windows))]
+pub struct TrayHandle;
+
+#[cfg(not(windows))]
+impl TrayHandle {
+    pub fn spawn(_cfg: TrayConfigRuntime) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn shutdown(&mut self) {}
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::mpsc;
+
+    use anyhow::{bail, Context, Result};
+    use tracing::{info, warn};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+        NIM_MODIFY, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+        KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
+        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    };
+
+    use super::{
+        format_menu_headers, format_tooltip, render_tray_icon_rgba, resolve_logs_target,
+        TrayConfigRuntime, TrayHandle, TrayVisualState, ICON_SIZE,
+    };
+
+    const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_QUIT: u32 = WM_APP + 2;
+    const TIMER_REFRESH_ID: usize = 1;
+    const TIMER_REFRESH_MS: u32 = 1500;
+
+    const CMD_UNLOAD: usize = 1001;
+    const CMD_FORCE_UNLOAD: usize = 1002;
+    const CMD_OPEN_STATUS: usize = 1003;
+    const CMD_OPEN_LOGS: usize = 1004;
+    const CMD_EXIT: usize = 1005;
+
+    struct TrayState {
+        cfg: TrayConfigRuntime,
+        nid: NOTIFYICONDATAW,
+        current_icon_state: TrayVisualState,
+        current_hicon: HICON,
+        last_tooltip: String,
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn copy_tooltip(dst: &mut [u16; 128], text: &str) {
+        dst.fill(0);
+        for (i, unit) in text.encode_utf16().take(127).enumerate() {
+            dst[i] = unit;
+        }
+    }
+
+    fn create_hicon(state: TrayVisualState) -> Result<HICON> {
+        let rgba = render_tray_icon_rgba(state);
+        let pixels = (ICON_SIZE * ICON_SIZE) as usize;
+        // Convert RGBA -> BGRA for Win32 32-bit color XOR mask, plus 1-bit AND mask from alpha.
+        let mut xor_bgra = vec![0u8; pixels * 4];
+        let row_bytes = ICON_SIZE.div_ceil(8) as usize;
+        let mut and_mask = vec![0u8; row_bytes * ICON_SIZE as usize];
+
+        for y in 0..ICON_SIZE as usize {
+            for x in 0..ICON_SIZE as usize {
+                let idx = (y * ICON_SIZE as usize + x) * 4;
+                let (r, g, b, a) = (rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+                xor_bgra[idx] = b;
+                xor_bgra[idx + 1] = g;
+                xor_bgra[idx + 2] = r;
+                xor_bgra[idx + 3] = a;
+                if a < 16 {
+                    let byte_idx = y * row_bytes + (x / 8);
+                    and_mask[byte_idx] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+
+        // SAFETY: masks are sized for 32x32 1bpp AND and 32bpp BGRA XOR bitmaps.
+        let hinst = unsafe { GetModuleHandleW(ptr::null()) };
+        let hicon = unsafe {
+            CreateIcon(
+                hinst,
+                ICON_SIZE as i32,
+                ICON_SIZE as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                xor_bgra.as_ptr(),
+            )
+        };
+        if hicon.is_null() {
+            bail!("CreateIcon failed: {}", std::io::Error::last_os_error());
+        }
+        Ok(hicon)
+    }
+
+    fn shell_open(target: &str) {
+        let verb = to_wide_null("open");
+        let wide_target = to_wide_null(target);
+        // SAFETY: valid null-terminated UTF-16 strings passed to ShellExecuteW.
+        unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb.as_ptr(),
+                wide_target.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn refresh_tray(state: &mut TrayState) {
+        let status = state.cfg.supervisor.admin_status();
+        let next_visual = TrayVisualState::from_status(&status);
+        let next_tip = format_tooltip(&status);
+
+        let mut flags = 0u32;
+        if next_visual != state.current_icon_state {
+            if let Ok(new_icon) = create_hicon(next_visual) {
+                let old = state.current_hicon;
+                state.current_hicon = new_icon;
+                state.current_icon_state = next_visual;
+                state.nid.hIcon = new_icon;
+                flags |= NIF_ICON;
+                if !old.is_null() {
+                    unsafe {
+                        DestroyIcon(old);
+                    }
+                }
+            }
+        }
+        if next_tip != state.last_tooltip {
+            copy_tooltip(&mut state.nid.szTip, &next_tip);
+            state.last_tooltip = next_tip;
+            flags |= NIF_TIP;
+        }
+        if flags != 0 {
+            state.nid.uFlags = flags;
+            // SAFETY: `state.nid` is initialized and registered via NIM_ADD.
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &state.nid);
+            }
+        }
+    }
+
+    fn show_context_menu(hwnd: HWND, state: &TrayState) {
+        let status = state.cfg.supervisor.admin_status();
+        let (line1, line2) = format_menu_headers(&status);
+        let model_loaded = status.active_model.is_some();
+
+        // SAFETY: menu handle is created and destroyed within this function.
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            let l1 = to_wide_null(&line1);
+            let l2 = to_wide_null(&line2);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, l1.as_ptr());
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, l2.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+            let unload_flags = if model_loaded {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let m_unload = to_wide_null("Unload Model");
+            let m_force = to_wide_null("Force Unload");
+            AppendMenuW(menu, unload_flags, CMD_UNLOAD, m_unload.as_ptr());
+            AppendMenuW(menu, unload_flags, CMD_FORCE_UNLOAD, m_force.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+            let m_status = to_wide_null("Open Status (JSON)");
+            let m_logs = to_wide_null("Open Logs");
+            AppendMenuW(menu, MF_STRING, CMD_OPEN_STATUS, m_status.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_OPEN_LOGS, m_logs.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
+            let m_exit = to_wide_null("Exit");
+            AppendMenuW(menu, MF_STRING, CMD_EXIT, m_exit.as_ptr());
+
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            SetForegroundWindow(hwnd);
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                ptr::null(),
+            );
+            DestroyMenu(menu);
+        }
+    }
+
+    fn handle_command(hwnd: HWND, cmd_id: usize, state: &TrayState) {
+        match cmd_id {
+            CMD_UNLOAD => {
+                let sup = state.cfg.supervisor.clone();
+                state.cfg.rt_handle.spawn(async move {
+                    let _ = sup.manual_unload(false).await;
+                });
+            }
+            CMD_FORCE_UNLOAD => {
+                let sup = state.cfg.supervisor.clone();
+                state.cfg.rt_handle.spawn(async move {
+                    let _ = sup.manual_unload(true).await;
+                });
+            }
+            CMD_OPEN_STATUS => {
+                shell_open(&state.cfg.status_url);
+            }
+            CMD_OPEN_LOGS => {
+                let exe_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                if let Some(target) = resolve_logs_target(
+                    state.cfg.log_file.as_deref(),
+                    exe_dir.as_deref(),
+                    state.cfg.config_dir.as_deref(),
+                ) {
+                    shell_open(&target.to_string_lossy());
+                } else {
+                    warn!("no log file or directory found to open");
+                }
+            }
+            CMD_EXIT => {
+                info!("Exit selected from system tray — initiating graceful shutdown");
+                let _ = state.cfg.shutdown_tx.send(true);
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
+        match msg {
+            WM_TRAY_CALLBACK if !ptr.is_null() => {
+                let event = lparam as u32;
+                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                    show_context_menu(hwnd, &*ptr);
+                    return 0;
+                }
+                if event == WM_LBUTTONDBLCLK {
+                    shell_open(&(*ptr).cfg.status_url);
+                    return 0;
+                }
+            }
+            WM_COMMAND if !ptr.is_null() => {
+                let cmd_id = wparam & 0xFFFF;
+                handle_command(hwnd, cmd_id, &*ptr);
+                return 0;
+            }
+            WM_TIMER if !ptr.is_null() && wparam == TIMER_REFRESH_ID => {
+                refresh_tray(&mut *ptr);
+                return 0;
+            }
+            WM_TRAY_QUIT => {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            WM_DESTROY => {
+                KillTimer(hwnd, TIMER_REFRESH_ID);
+                if !ptr.is_null() {
+                    let boxed = Box::from_raw(ptr);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    Shell_NotifyIconW(NIM_DELETE, &boxed.nid);
+                    if !boxed.current_hicon.is_null() {
+                        DestroyIcon(boxed.current_hicon);
+                    }
+                }
+                PostQuitMessage(0);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn spawn_tray(cfg: TrayConfigRuntime) -> Result<TrayHandle> {
+        let (tx, rx) = mpsc::channel::<Result<usize>>();
+        let thread = std::thread::Builder::new()
+            .name("win-tray".to_string())
+            .spawn(move || unsafe {
+                let hinst = GetModuleHandleW(ptr::null());
+                let class_name = to_wide_null("VramOrchestratorTrayClass");
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(wnd_proc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: ptr::null_mut(),
+                    hCursor: ptr::null_mut(),
+                    hbrBackground: ptr::null_mut(),
+                    lpszMenuName: ptr::null(),
+                    lpszClassName: class_name.as_ptr(),
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "CreateWindowExW failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+
+                let status = cfg.supervisor.admin_status();
+                let visual = TrayVisualState::from_status(&status);
+                let hicon = match create_hicon(visual) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        DestroyWindow(hwnd);
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let tip = format_tooltip(&status);
+
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = 1;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAY_CALLBACK;
+                nid.hIcon = hicon;
+                copy_tooltip(&mut nid.szTip, &tip);
+
+                if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+                    DestroyIcon(hicon);
+                    DestroyWindow(hwnd);
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "Shell_NotifyIconW(NIM_ADD) failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                    return;
+                }
+
+                let state = Box::new(TrayState {
+                    cfg,
+                    nid,
+                    current_icon_state: visual,
+                    current_hicon: hicon,
+                    last_tooltip: tip,
+                });
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+                SetTimer(hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
+
+                let _ = tx.send(Ok(hwnd as usize));
+                info!("Windows system tray icon initialized");
+
+                let mut msg: MSG = std::mem::zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            })
+            .context("failed to spawn win-tray OS thread")?;
+
+        let hwnd = rx
+            .recv()
+            .context("tray thread exited before initializing")??;
+
+        Ok(TrayHandle {
+            hwnd,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn stop_tray(hwnd: usize) {
+        if hwnd != 0 {
+            // SAFETY: posting WM_TRAY_QUIT triggers DestroyWindow -> NIM_DELETE -> PostQuitMessage.
+            unsafe {
+                PostMessageW(hwnd as HWND, WM_TRAY_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::process::{AdminActiveModel, AdminGpuStatus, AdminWddmStatus};
+    use crate::supervisor::AutoYieldStatus;
+    use std::collections::BTreeMap;
+
+    fn sample_status(phase: RuntimePhase, model_id: Option<&str>, trigger: Option<&str>) -> AdminStatus {
+        AdminStatus {
+            state: phase,
+            active_model: model_id.map(|id| AdminActiveModel {
+                id: id.to_string(),
+                backend: "llama_cpp".into(),
+                pid: Some(1234),
+                uptime_sec: 10,
+                active_requests: 1,
+                last_used_sec_ago: 0,
+                yield_pending: false,
+            }),
+            launch_plan: None,
+            gpu: Some(AdminGpuStatus {
+                name: "RTX 3080 Ti".into(),
+                total_mb: 12288.0,
+                used_mb: 2662.4,
+                free_mb: 9625.6,
+                processes: vec![],
+            }),
+            auto_yield: AutoYieldStatus {
+                enabled: true,
+                last_triggered_at: trigger.map(|_| 1_700_000_000),
+                last_reason: trigger.map(|t| format!("foreign 3D: {t}")),
+                triggering_process: trigger.map(String::from),
+            },
+            wddm_guard: AdminWddmStatus {
+                spillover_suspected_on_current: false,
+                calibration_overrides_mb: BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn renders_valid_distinct_32x32_rgba_icons_for_all_states() {
+        let states = [
+            TrayVisualState::Idle,
+            TrayVisualState::Loading,
+            TrayVisualState::Unloading,
+            TrayVisualState::Ready,
+            TrayVisualState::Warning,
+        ];
+        let mut center_pixels = Vec::new();
+        for s in states {
+            let buf = render_tray_icon_rgba(s);
+            assert_eq!(buf.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
+            // Corner pixel (0,0) must be transparent.
+            assert_eq!(buf[3], 0);
+            // Center pixel (16,16) must be opaque and distinct per state.
+            let cidx = (16 * ICON_SIZE as usize + 16) * 4;
+            let px = [buf[cidx], buf[cidx + 1], buf[cidx + 2], buf[cidx + 3]];
+            assert_eq!(px[3], 255);
+            assert!(
+                !center_pixels.contains(&px),
+                "duplicate icon center color for state {s:?}: {px:?}"
+            );
+            center_pixels.push(px);
+        }
+    }
+
+    #[test]
+    fn tooltip_respects_127_utf16_limit_with_long_names() {
+        let long_model = "super-long-model-name-".repeat(10);
+        let long_proc = "extremely-long-game-executable-name-".repeat(10);
+        let st_ready = sample_status(RuntimePhase::Ready, Some(&long_model), None);
+        let tip1 = format_tooltip(&st_ready);
+        assert!(tip1.encode_utf16().count() <= MAX_TOOLTIP_UTF16);
+        assert!(tip1.ends_with("..."));
+
+        let st_yield = sample_status(RuntimePhase::Idle, None, Some(&long_proc));
+        let tip2 = format_tooltip(&st_yield);
+        assert!(tip2.encode_utf16().count() <= MAX_TOOLTIP_UTF16);
+        assert!(tip2.contains("Idle"));
+
+        let st_short = sample_status(RuntimePhase::Ready, Some("qwen4-ok"), None);
+        let tip3 = format_tooltip(&st_short);
+        assert!(tip3.contains("qwen4-ok"));
+        assert!(tip3.contains("VRAM:"));
+        assert!(tip3.encode_utf16().count() <= MAX_TOOLTIP_UTF16);
+    }
+
+    #[test]
+    fn resolves_logs_target_with_fallbacks() {
+        let explicit = Path::new("C:\\custom\\orch.log");
+        assert_eq!(
+            resolve_logs_target(Some(explicit), None, None),
+            Some(explicit.to_path_buf())
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        assert_eq!(
+            resolve_logs_target(None, Some(dir.path()), None),
+            Some(logs)
+        );
+    }
+}

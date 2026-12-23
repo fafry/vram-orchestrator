@@ -1,0 +1,93 @@
+# Example configuration for vram-orchestrator (Stage 1 + Stage 2 + Stage 3)
+
+[server]
+host = "127.0.0.1"
+port = 8080
+idle_timeout_sec = 300
+startup_timeout_sec = 180
+# Legacy fallback path if [backends] is empty:
+llama_server_path = "C:\\path\\to\\llama-server.exe"
+
+[backends]
+llama_cpp = "C:\\path\\to\\llama-server.exe"
+# ik_llama = "C:\\path\\to\\ik-llama-server.exe"
+
+[solver]
+gpu_index = 0
+strict_gpu = true
+# Also accepted via alias `vram_reserve_mb`:
+safety_margin_mb = 384
+cuda_overhead_mb = 320
+# RTX 20-30 invariant: solver always emits `-fa on`.
+flash_attn = "on"
+batch_size = 512
+ubatch_size = 256
+# Always passed explicitly as `-np <parallel>`.
+parallel = 1
+kv_cache_preferences = ["f16", "q8_0", "q4_0"]
+# Also accepted via aliases `desired_ctx` / `min_ctx`:
+target_context = 32768
+min_context = 4096
+max_context = 131072
+allow_moe_cpu_offload = true
+allow_embedding_cpu_offload = true
+
+[auto_yield]
+enabled = true
+poll_interval_sec = 2
+min_free_vram_mb = 512
+debounce_ticks = 2
+ignore_processes = [
+    "dwm.exe",
+    "explorer.exe",
+    "csrss.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "discord.exe",
+    "steamwebhelper.exe",
+    "obs64.exe",
+    "nvidia broadcast.exe",
+    "code.exe",
+    # Windows 11 shell / system UI hosts
+    "ShellHost.exe",
+    "CrossDeviceResume.exe",
+    "StartMenuExperienceHost.exe",
+    "SearchHost.exe",
+    "TextInputHost.exe",
+    "ShellExperienceHost.exe",
+    "ApplicationFrameHost.exe",
+    "LockApp.exe",
+    "Taskmgr.exe",
+    # Desktop AI / chat clients & overlays
+    "Antigravity.exe",
+    "ChatGPT.exe",
+    "Gemini.exe",
+    "claude.exe",
+    "Telegram.exe",
+]
+
+[wddm_guard]
+enabled = true
+danger_free_floor_mb = 256
+overrun_tolerance_mb = 192
+calibration_step_mb = 256
+max_extra_reserve_mb = 2048
+calibration_file = "vram_calibration.json"
+
+[tray]
+# Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).
+enabled = false
+
+# Optional directory for automatic `.gguf` model discovery (ignores *-00002-of-*, mmproj, imatrix).
+# models_dir = "C:\\path\\to\\models"
+
+# Explicit model definitions override auto-discovered entries with the same `id`.
+[[models]]
+id = "example-model"
+path = "C:\\path\\to\\model.gguf"
+backend = "llama_cpp"
+desired_ctx = 32768
+strict_gpu = true
+# draft_model = "C:\\path\\to\\draft.gguf"
+extra_args = []

@@ -1,0 +1,630 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::gguf::is_secondary_split_shard;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    /// Map of backend name -> path to executable (e.g. `llama_cpp`, `ik_llama`).
+    #[serde(default = "default_backends")]
+    pub backends: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub solver: SolverConfig,
+    /// Optional directory scanned for `.gguf` models (ignores secondary shards `*-00002-of-*`, `mmproj`, `imatrix`).
+    #[serde(default)]
+    pub models_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub auto_yield: AutoYieldConfig,
+    #[serde(default)]
+    pub wddm_guard: WddmGuardConfig,
+    #[serde(default)]
+    pub tray: TrayConfig,
+    #[serde(default)]
+    pub models: Vec<ModelProfile>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            backends: default_backends(),
+            solver: SolverConfig::default(),
+            models_dir: None,
+            auto_yield: AutoYieldConfig::default(),
+            wddm_guard: WddmGuardConfig::default(),
+            tray: TrayConfig::default(),
+            models: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TrayConfig {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoYieldConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_auto_yield_poll_sec")]
+    pub poll_interval_sec: u64,
+    #[serde(default = "default_min_free_vram_mb")]
+    pub min_free_vram_mb: u64,
+    #[serde(default = "default_debounce_ticks")]
+    pub debounce_ticks: u32,
+    #[serde(default = "default_ignore_processes")]
+    pub ignore_processes: Vec<String>,
+}
+
+impl Default for AutoYieldConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_sec: default_auto_yield_poll_sec(),
+            min_free_vram_mb: default_min_free_vram_mb(),
+            debounce_ticks: default_debounce_ticks(),
+            ignore_processes: default_ignore_processes(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WddmGuardConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_danger_free_floor_mb")]
+    pub danger_free_floor_mb: u64,
+    #[serde(default = "default_overrun_tolerance_mb")]
+    pub overrun_tolerance_mb: u64,
+    #[serde(default = "default_calibration_step_mb")]
+    pub calibration_step_mb: u64,
+    #[serde(default = "default_max_extra_reserve_mb")]
+    pub max_extra_reserve_mb: u64,
+    #[serde(default = "default_calibration_file")]
+    pub calibration_file: Option<PathBuf>,
+}
+
+impl Default for WddmGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            danger_free_floor_mb: default_danger_free_floor_mb(),
+            overrun_tolerance_mb: default_overrun_tolerance_mb(),
+            calibration_step_mb: default_calibration_step_mb(),
+            max_extra_reserve_mb: default_max_extra_reserve_mb(),
+            calibration_file: default_calibration_file(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// Legacy single-backend fallback if `[backends]` is empty.
+    #[serde(default = "default_llama_server_path")]
+    pub llama_server_path: PathBuf,
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
+    #[serde(default = "default_startup_timeout_sec")]
+    pub startup_timeout_sec: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            llama_server_path: default_llama_server_path(),
+            host: default_host(),
+            port: default_port(),
+            idle_timeout_sec: default_idle_timeout_sec(),
+            startup_timeout_sec: default_startup_timeout_sec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SolverConfig {
+    #[serde(default)]
+    pub gpu_index: u32,
+    #[serde(default = "default_true")]
+    pub strict_gpu: bool,
+    #[serde(default = "default_safety_margin_mb", alias = "vram_reserve_mb")]
+    pub safety_margin_mb: u64,
+    #[serde(default = "default_cuda_overhead_mb")]
+    pub cuda_overhead_mb: u64,
+    #[serde(default = "default_flash_attn")]
+    pub flash_attn: FlashAttnMode,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: u32,
+    #[serde(default = "default_ubatch_size")]
+    pub ubatch_size: u32,
+    #[serde(default = "default_parallel")]
+    pub parallel: u32,
+    #[serde(default = "default_kv_preferences")]
+    pub kv_cache_preferences: Vec<KvCacheType>,
+    #[serde(default = "default_target_context", alias = "desired_ctx")]
+    pub target_context: u32,
+    #[serde(default = "default_min_context", alias = "min_ctx")]
+    pub min_context: u32,
+    #[serde(default = "default_max_context")]
+    pub max_context: u32,
+    #[serde(default = "default_true")]
+    pub allow_moe_cpu_offload: bool,
+    #[serde(default = "default_true")]
+    pub allow_embedding_cpu_offload: bool,
+    /// VRAM (in bytes) expected to be freed by stopping the currently running model (Stage 2 hot-swap).
+    #[serde(default)]
+    pub reclaimable_vram_bytes: u64,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            gpu_index: 0,
+            strict_gpu: true,
+            safety_margin_mb: default_safety_margin_mb(),
+            cuda_overhead_mb: default_cuda_overhead_mb(),
+            flash_attn: default_flash_attn(),
+            batch_size: default_batch_size(),
+            ubatch_size: default_ubatch_size(),
+            parallel: default_parallel(),
+            kv_cache_preferences: default_kv_preferences(),
+            target_context: default_target_context(),
+            min_context: default_min_context(),
+            max_context: default_max_context(),
+            allow_moe_cpu_offload: true,
+            allow_embedding_cpu_offload: true,
+            reclaimable_vram_bytes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelProfile {
+    pub id: String,
+    pub path: PathBuf,
+    /// Backend key from `[backends]` (defaults to `"llama_cpp"` or first configured backend).
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default, alias = "draft_model")]
+    pub draft_path: Option<PathBuf>,
+    #[serde(default, alias = "desired_ctx")]
+    pub target_context: Option<u32>,
+    #[serde(default, alias = "min_ctx")]
+    pub min_context: Option<u32>,
+    #[serde(default)]
+    pub strict_gpu: Option<bool>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FlashAttnMode {
+    On,
+    Off,
+    Auto,
+}
+
+impl FlashAttnMode {
+    pub fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheType {
+    F16,
+    #[serde(rename = "q8_0")]
+    Q8_0,
+    #[serde(rename = "q4_0")]
+    Q4_0,
+}
+
+impl KvCacheType {
+    pub fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::F16 => "f16",
+            Self::Q8_0 => "q8_0",
+            Self::Q4_0 => "q4_0",
+        }
+    }
+
+    /// Returns `(block_size_elements, block_size_bytes)` matching ggml tensor storage.
+    pub const fn ggml_block_spec(self) -> (u64, u64) {
+        match self {
+            Self::F16 => (1, 2),
+            Self::Q8_0 => (32, 34), // 2-byte f16 scale + 32 x i8
+            Self::Q4_0 => (32, 18), // 2-byte f16 scale + 16 packed bytes (32 x 4-bit)
+        }
+    }
+
+    pub const fn requires_flash_attn(self) -> bool {
+        !matches!(self, Self::F16)
+    }
+
+    /// Computes exact byte size for `elements` elements stored in this KV cache format.
+    pub fn bytes_for_elements(self, elements: u64) -> u64 {
+        let (block_elems, block_bytes) = self.ggml_block_spec();
+        let blocks = elements.div_ceil(block_elems);
+        blocks.saturating_mul(block_bytes)
+    }
+}
+
+impl AppConfig {
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file: {}", path.display()))?;
+        let cfg: Self = toml::from_str(&content)
+            .with_context(|| format!("failed to parse TOML config: {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// Resolves backend executable path for a model profile.
+    pub fn resolve_backend(&self, backend_key: Option<&str>) -> Result<(String, PathBuf)> {
+        if let Some(key) = backend_key {
+            let path = self
+                .backends
+                .get(key)
+                .ok_or_else(|| anyhow::anyhow!("unknown backend '{key}' in config"))?;
+            return Ok((key.to_string(), path.clone()));
+        }
+        if let Some(path) = self.backends.get("llama_cpp") {
+            return Ok(("llama_cpp".to_string(), path.clone()));
+        }
+        if let Some((key, path)) = self.backends.iter().next() {
+            return Ok((key.clone(), path.clone()));
+        }
+        Ok(("default".to_string(), self.server.llama_server_path.clone()))
+    }
+
+    /// Returns explicit models merged with auto-discovered models from `models_dir` (if configured).
+    /// Explicit entries take precedence when IDs match.
+    pub fn resolved_models(&self) -> Result<Vec<ModelProfile>> {
+        let mut models = self.models.clone();
+        if let Some(dir) = &self.models_dir {
+            if !dir.is_dir() {
+                bail!("models_dir does not exist or is not a directory: {}", dir.display());
+            }
+            let discovered = discover_models_in_dir(dir)?;
+            for m in discovered {
+                if !models.iter().any(|existing| existing.id == m.id) {
+                    models.push(m);
+                }
+            }
+        }
+        Ok(models)
+    }
+
+    /// Validates configuration for `serve` mode without loading any GGUF weights.
+    pub fn validate(&self) -> Result<Vec<ModelProfile>> {
+        if self.server.port == 0 {
+            bail!("server.port must be between 1 and 65535");
+        }
+        let models = self.resolved_models()?;
+        if models.is_empty() {
+            bail!("no models configured (set [[models]] or models_dir)");
+        }
+        for m in &models {
+            if m.id.trim().is_empty() {
+                bail!("model entry has an empty id");
+            }
+            let (backend_name, _) = self.resolve_backend(m.backend.as_deref())?;
+            if !self.backends.is_empty() && !self.backends.contains_key(&backend_name) {
+                bail!("model '{}' references unknown backend '{backend_name}'", m.id);
+            }
+        }
+        Ok(models)
+    }
+}
+
+/// Scans `dir` (and one level of subdirectories) for `.gguf` models, ignoring
+/// secondary split shards (`*-00002-of-*`, etc.), `mmproj`, and `imatrix` files.
+pub fn discover_models_in_dir(dir: &Path) -> Result<Vec<ModelProfile>> {
+    let mut found = Vec::new();
+    collect_gguf_models(dir, 0, &mut found)?;
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(found)
+}
+
+fn collect_gguf_models(dir: &Path, depth: u32, out: &mut Vec<ModelProfile>) -> Result<()> {
+    if depth > 2 {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| format!("failed reading models directory: {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        if path.is_dir() {
+            collect_gguf_models(&path, depth + 1, out)?;
+            continue;
+        }
+        let is_gguf = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+        if !is_gguf {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = file_name.to_ascii_lowercase();
+        if lower.contains("mmproj") || lower.contains("imatrix") {
+            continue;
+        }
+        if is_secondary_split_shard(file_name) {
+            continue;
+        }
+        let id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model")
+            .to_string();
+        // Strip `-00001-of-0000N` suffix from auto-discovered split model IDs for clean API names.
+        let clean_id = strip_first_shard_suffix(&id).to_string();
+        out.push(ModelProfile {
+            id: clean_id,
+            path,
+            backend: None,
+            draft_path: None,
+            target_context: None,
+            min_context: None,
+            strict_gpu: None,
+            extra_args: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+fn strip_first_shard_suffix(stem: &str) -> &str {
+    let Some(of_pos) = stem.rfind("-of-") else {
+        return stem;
+    };
+    let total = &stem[of_pos + 4..];
+    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return stem;
+    }
+    let before = &stem[..of_pos];
+    let Some(dash) = before.rfind('-') else {
+        return stem;
+    };
+    let idx = &before[dash + 1..];
+    if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
+        return stem;
+    }
+    &before[..dash]
+}
+
+fn default_backends() -> BTreeMap<String, PathBuf> {
+    let mut map = BTreeMap::new();
+    map.insert("llama_cpp".to_string(), default_llama_server_path());
+    map
+}
+
+fn default_llama_server_path() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from("llama-server.exe")
+    } else {
+        PathBuf::from("llama-server")
+    }
+}
+
+fn default_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_port() -> u16 {
+    8080
+}
+
+fn default_idle_timeout_sec() -> u64 {
+    300
+}
+
+fn default_startup_timeout_sec() -> u64 {
+    180
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_safety_margin_mb() -> u64 {
+    if cfg!(windows) {
+        384
+    } else {
+        256
+    }
+}
+
+fn default_cuda_overhead_mb() -> u64 {
+    if cfg!(windows) {
+        320
+    } else {
+        256
+    }
+}
+
+fn default_flash_attn() -> FlashAttnMode {
+    FlashAttnMode::On
+}
+
+fn default_batch_size() -> u32 {
+    512
+}
+
+fn default_ubatch_size() -> u32 {
+    256
+}
+
+fn default_parallel() -> u32 {
+    1
+}
+
+fn default_kv_preferences() -> Vec<KvCacheType> {
+    vec![KvCacheType::F16, KvCacheType::Q8_0, KvCacheType::Q4_0]
+}
+
+fn default_target_context() -> u32 {
+    32768
+}
+
+fn default_min_context() -> u32 {
+    4096
+}
+
+fn default_max_context() -> u32 {
+    131072
+}
+
+fn default_auto_yield_poll_sec() -> u64 {
+    2
+}
+
+fn default_min_free_vram_mb() -> u64 {
+    512
+}
+
+fn default_debounce_ticks() -> u32 {
+    2
+}
+
+fn default_ignore_processes() -> Vec<String> {
+    [
+        "dwm.exe",
+        "explorer.exe",
+        "csrss.exe",
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "discord.exe",
+        "steamwebhelper.exe",
+        "obs64.exe",
+        "nvidia broadcast.exe",
+        "code.exe",
+        // Windows 11 shell / system UI hosts
+        "ShellHost.exe",
+        "CrossDeviceResume.exe",
+        "StartMenuExperienceHost.exe",
+        "SearchHost.exe",
+        "TextInputHost.exe",
+        "ShellExperienceHost.exe",
+        "ApplicationFrameHost.exe",
+        "LockApp.exe",
+        "Taskmgr.exe",
+        // Desktop AI / chat clients & overlays
+        "Antigravity.exe",
+        "ChatGPT.exe",
+        "Gemini.exe",
+        "claude.exe",
+        "Telegram.exe",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn default_danger_free_floor_mb() -> u64 {
+    256
+}
+
+fn default_overrun_tolerance_mb() -> u64 {
+    192
+}
+
+fn default_calibration_step_mb() -> u64 {
+    256
+}
+
+fn default_max_extra_reserve_mb() -> u64 {
+    2048
+}
+
+fn default_calibration_file() -> Option<PathBuf> {
+    Some(PathBuf::from("vram_calibration.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_only_first_shards_and_skips_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Qwen4-35B-A3B");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Qwen4-35B-A3B-00001-of-00002.gguf"), b"").unwrap();
+        std::fs::write(sub.join("Qwen4-35B-A3B-00002-of-00002.gguf"), b"").unwrap();
+        std::fs::write(sub.join("mmproj-model.gguf"), b"").unwrap();
+        std::fs::write(sub.join("imatrix.gguf"), b"").unwrap();
+        std::fs::write(dir.path().join("Llama-8B.gguf"), b"").unwrap();
+
+        let models = discover_models_in_dir(dir.path()).unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["Llama-8B", "Qwen4-35B-A3B"]);
+    }
+
+    #[test]
+    fn filters_all_secondary_shards_and_keeps_explicit_config_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("BigMoE-00001-of-00003.gguf"), b"").unwrap();
+        std::fs::write(dir.path().join("BigMoE-00002-of-00003.gguf"), b"").unwrap();
+        std::fs::write(dir.path().join("BigMoE-00003-of-00003.gguf"), b"").unwrap();
+
+        let explicit_path = dir.path().join("custom-override.gguf");
+        let cfg = AppConfig {
+            models_dir: Some(dir.path().to_path_buf()),
+            models: vec![ModelProfile {
+                id: "BigMoE".into(),
+                path: explicit_path.clone(),
+                backend: Some("llama_cpp".into()),
+                draft_path: None,
+                target_context: Some(16384),
+                min_context: None,
+                strict_gpu: Some(true),
+                extra_args: vec![],
+            }],
+            ..Default::default()
+        };
+
+        let resolved = cfg.resolved_models().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "BigMoE");
+        assert_eq!(resolved[0].path, explicit_path);
+        assert_eq!(resolved[0].target_context, Some(16384));
+    }
+
+    #[test]
+    fn model_profile_parses_min_ctx_and_desired_ctx_aliases() {
+        let toml_src = r#"
+            [[models]]
+            id = "m1"
+            path = "m1.gguf"
+            desired_ctx = 65536
+            min_ctx = 32768
+            draft_model = "draft.gguf"
+        "#;
+        let cfg: AppConfig = toml::from_str(toml_src).unwrap();
+        assert_eq!(cfg.models[0].target_context, Some(65536));
+        assert_eq!(cfg.models[0].min_context, Some(32768));
+        assert_eq!(cfg.models[0].draft_path, Some(PathBuf::from("draft.gguf")));
+    }
+}
