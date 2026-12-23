@@ -16,6 +16,9 @@ pub const MIB: u64 = 1024 * 1024;
 /// Passed as `-ngl` when MoE tensor overrides (`-ot`) keep routed experts on CPU so all
 /// attention, norm, shared-expert, and output layers stay pinned on GPU.
 pub const MOE_FULL_GPU_NGL: u32 = 999;
+/// Extra VRAM safety buffer reserved when placing a subset of MoE expert layers on GPU
+/// (`PartialMoeOffload`) to cover CUDA graph and working buffer growth.
+pub const PARTIAL_MOE_EXTRA_BUFFER_BYTES: u64 = 256 * MIB;
 
 const CONTEXT_CANDIDATES: &[u32] = &[
     131072, 98304, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 6144, 4096, 2048,
@@ -24,6 +27,11 @@ const CONTEXT_CANDIDATES: &[u32] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum OffloadStrategy {
     AllGpu,
+    PerLayerEmbdCpu,
+    PartialMoeOffload {
+        gpu_moe_layers: u32,
+        total_moe_layers: u32,
+    },
     MoeExpertsCpu,
     MoeAndPerLayerEmbdCpu,
     PartialLayers { gpu_layers: u32, total_layers: u32 },
@@ -68,6 +76,10 @@ pub struct SolveResult {
     pub draft_model_path: Option<PathBuf>,
     pub draft_ngl: Option<u32>,
     pub strategy: OffloadStrategy,
+    pub gpu_moe_layers: u32,
+    pub total_moe_layers: u32,
+    pub gpu_moe_bytes: u64,
+    pub cpu_moe_bytes: u64,
     pub strict_gpu_satisfied: bool,
     pub memory: MemoryBreakdown,
     pub warnings: Vec<String>,
@@ -221,6 +233,9 @@ struct WeightStrategy {
     weights_gpu_bytes: u64,
     weights_cpu_bytes: u64,
     override_tensors: Vec<String>,
+    gpu_moe_layers: u32,
+    gpu_moe_bytes: u64,
+    cpu_moe_bytes: u64,
 }
 
 struct ChosenPlan {
@@ -234,6 +249,10 @@ struct ChosenPlan {
     compute_buffer_bytes: u64,
     draft_model_bytes: u64,
     override_tensors: Vec<String>,
+    gpu_moe_layers: u32,
+    total_moe_layers: u32,
+    gpu_moe_bytes: u64,
+    cpu_moe_bytes: u64,
     strict_gpu_satisfied: bool,
 }
 
@@ -266,23 +285,174 @@ fn build_context_candidates(model: &GgufModelInfo, cfg: &SolverConfig) -> (u32, 
     (target, candidates)
 }
 
+fn total_moe_layer_count(model: &GgufModelInfo) -> u32 {
+    if !model.moe_layer_bytes.is_empty() {
+        model.moe_layer_bytes.len() as u32
+    } else if model.is_moe() && model.moe_expert_bytes > 0 {
+        model
+            .layers
+            .iter()
+            .filter(|l| l.moe_expert_bytes > 0)
+            .count() as u32
+    } else {
+        0
+    }
+}
+
+struct PartialMoeBudget {
+    effective_free_vram_bytes: u64,
+    safety_margin_bytes: u64,
+    cuda_overhead_bytes: u64,
+    draft_bytes: u64,
+    rec_bytes: u64,
+    parallel: u32,
+}
+
+fn build_partial_moe_plan(
+    model: &GgufModelInfo,
+    cfg: &SolverConfig,
+    ctx: u32,
+    kv: KvCacheType,
+    fa: FlashAttnMode,
+    budget: &PartialMoeBudget,
+) -> Option<ChosenPlan> {
+    if !model.is_moe() || !cfg.allow_moe_cpu_offload || model.moe_layer_bytes.is_empty() {
+        return None;
+    }
+
+    let ple_on_cpu = cfg.allow_embedding_cpu_offload && model.per_layer_embd_bytes > 0;
+    let indexed_moe_total: u64 = model
+        .moe_layer_bytes
+        .values()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    let base_gpu_weights = model
+        .total_weights_bytes
+        .saturating_sub(indexed_moe_total)
+        .saturating_sub(if ple_on_cpu {
+            model.per_layer_embd_bytes
+        } else {
+            0
+        });
+
+    let compute_bytes =
+        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, budget.parallel, fa)
+            .saturating_add(PARTIAL_MOE_EXTRA_BUFFER_BYTES);
+    let usable = budget
+        .effective_free_vram_bytes
+        .saturating_sub(budget.safety_margin_bytes)
+        .saturating_sub(budget.cuda_overhead_bytes)
+        .saturating_sub(compute_bytes)
+        .saturating_sub(budget.draft_bytes);
+    let kv_b = kv_cache_bytes(model, kv, ctx, budget.parallel);
+    let fixed_needed = base_gpu_weights
+        .saturating_add(kv_b)
+        .saturating_add(budget.rec_bytes);
+
+    let mut remaining = usable.checked_sub(fixed_needed)?;
+    let mut gpu_moe_layers = 0u32;
+    let mut gpu_moe_bytes = 0u64;
+    let mut cpu_moe_bytes = 0u64;
+    let mut cpu_layer_indices: Vec<u32> = Vec::new();
+
+    for (&layer_idx, &layer_bytes) in &model.moe_layer_bytes {
+        if cpu_layer_indices.is_empty() && remaining >= layer_bytes {
+            remaining -= layer_bytes;
+            gpu_moe_layers = gpu_moe_layers.saturating_add(1);
+            gpu_moe_bytes = gpu_moe_bytes.saturating_add(layer_bytes);
+        } else {
+            cpu_layer_indices.push(layer_idx);
+            cpu_moe_bytes = cpu_moe_bytes.saturating_add(layer_bytes);
+        }
+    }
+
+    if gpu_moe_layers == 0 {
+        return None;
+    }
+
+    let total_moe_layers = model.moe_layer_bytes.len() as u32;
+    let mut override_tensors = Vec::new();
+    if !cpu_layer_indices.is_empty() {
+        let joined = cpu_layer_indices
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("|");
+        override_tensors.push(format!(r"blk\.({joined})\.ffn_.*_exps\.weight$=CPU"));
+    }
+    if ple_on_cpu {
+        override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
+    }
+
+    let weights_gpu_bytes = base_gpu_weights.saturating_add(gpu_moe_bytes);
+    let weights_cpu_bytes = model.total_weights_bytes.saturating_sub(weights_gpu_bytes);
+    let unindexed_moe = model.unindexed_moe_bytes();
+    let strategy = if cpu_layer_indices.is_empty() {
+        if ple_on_cpu {
+            OffloadStrategy::PerLayerEmbdCpu
+        } else {
+            OffloadStrategy::AllGpu
+        }
+    } else {
+        OffloadStrategy::PartialMoeOffload {
+            gpu_moe_layers,
+            total_moe_layers,
+        }
+    };
+    let ngl = if override_tensors.is_empty() {
+        model.block_count
+    } else {
+        MOE_FULL_GPU_NGL
+    };
+
+    Some(ChosenPlan {
+        strategy,
+        ctx_size: ctx,
+        kv_type: kv,
+        flash_attn: fa,
+        ngl,
+        weights_gpu_bytes,
+        weights_cpu_bytes,
+        compute_buffer_bytes: compute_bytes,
+        draft_model_bytes: budget.draft_bytes,
+        override_tensors,
+        gpu_moe_layers,
+        total_moe_layers,
+        gpu_moe_bytes: gpu_moe_bytes.saturating_add(unindexed_moe),
+        cpu_moe_bytes,
+        strict_gpu_satisfied: true,
+    })
+}
+
 fn build_weight_strategies(model: &GgufModelInfo, cfg: &SolverConfig) -> Vec<WeightStrategy> {
+    let total_moe = total_moe_layer_count(model);
     let mut strategies = vec![WeightStrategy {
         kind: OffloadStrategy::AllGpu,
         weights_gpu_bytes: model.total_weights_bytes,
         weights_cpu_bytes: 0,
         override_tensors: Vec::new(),
+        gpu_moe_layers: total_moe,
+        gpu_moe_bytes: model.moe_expert_bytes,
+        cpu_moe_bytes: 0,
     }];
 
-    if model.is_moe() && cfg.allow_moe_cpu_offload && model.moe_expert_bytes > 0 {
-        let gpu_after_moe = model.total_weights_bytes.saturating_sub(model.moe_expert_bytes);
+    // Offload nearly-free per_layer_token_embd BEFORE moving any MoE experts to CPU.
+    if model.is_moe() && cfg.allow_embedding_cpu_offload && model.per_layer_embd_bytes > 0 {
+        let gpu_after_ple = model
+            .total_weights_bytes
+            .saturating_sub(model.per_layer_embd_bytes);
         strategies.push(WeightStrategy {
-            kind: OffloadStrategy::MoeExpertsCpu,
-            weights_gpu_bytes: gpu_after_moe,
-            weights_cpu_bytes: model.moe_expert_bytes,
-            override_tensors: vec![r"\.ffn_.*_exps\.weight$=CPU".to_string()],
+            kind: OffloadStrategy::PerLayerEmbdCpu,
+            weights_gpu_bytes: gpu_after_ple,
+            weights_cpu_bytes: model.per_layer_embd_bytes,
+            override_tensors: vec![r"per_layer_token_embd\.weight$=CPU".to_string()],
+            gpu_moe_layers: total_moe,
+            gpu_moe_bytes: model.moe_expert_bytes,
+            cpu_moe_bytes: 0,
         });
+    }
 
+    if model.is_moe() && cfg.allow_moe_cpu_offload && model.moe_expert_bytes > 0 {
         if cfg.allow_embedding_cpu_offload && model.per_layer_embd_bytes > 0 {
             let cpu_total = model
                 .moe_expert_bytes
@@ -296,6 +466,20 @@ fn build_weight_strategies(model: &GgufModelInfo, cfg: &SolverConfig) -> Vec<Wei
                     r"\.ffn_.*_exps\.weight$=CPU".to_string(),
                     r"per_layer_token_embd\.weight$=CPU".to_string(),
                 ],
+                gpu_moe_layers: 0,
+                gpu_moe_bytes: 0,
+                cpu_moe_bytes: model.moe_expert_bytes,
+            });
+        } else {
+            let gpu_after_moe = model.total_weights_bytes.saturating_sub(model.moe_expert_bytes);
+            strategies.push(WeightStrategy {
+                kind: OffloadStrategy::MoeExpertsCpu,
+                weights_gpu_bytes: gpu_after_moe,
+                weights_cpu_bytes: model.moe_expert_bytes,
+                override_tensors: vec![r"\.ffn_.*_exps\.weight$=CPU".to_string()],
+                gpu_moe_layers: 0,
+                gpu_moe_bytes: 0,
+                cpu_moe_bytes: model.moe_expert_bytes,
             });
         }
     }
@@ -357,11 +541,21 @@ pub fn solve(
     let strategies = build_weight_strategies(model, cfg);
     let rec_bytes = recurrent_state_bytes(model, parallel);
 
+    let total_moe_layers = total_moe_layer_count(model);
     let mut forced_fa_warning = false;
     let mut chosen: Option<ChosenPlan> = None;
 
-    // Try full-GPU layer placement strategies first (AllGpu -> MoeExpertsCpu -> MoeAndPerLayerEmbdCpu).
-    'outer: for strat in &strategies {
+    // 1. Try keeping all MoE experts on GPU first: AllGpu -> PerLayerEmbdCpu.
+    let full_gpu_moe_strategies: Vec<&WeightStrategy> = strategies
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                OffloadStrategy::AllGpu | OffloadStrategy::PerLayerEmbdCpu
+            )
+        })
+        .collect();
+    'full_moe: for strat in &full_gpu_moe_strategies {
         for &ctx in &ctx_candidates {
             for &kv in &kv_prefs {
                 let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
@@ -399,9 +593,95 @@ pub fn solve(
                         compute_buffer_bytes: compute_bytes,
                         draft_model_bytes: draft_bytes,
                         override_tensors: strat.override_tensors.clone(),
+                        gpu_moe_layers: strat.gpu_moe_layers,
+                        total_moe_layers,
+                        gpu_moe_bytes: strat.gpu_moe_bytes,
+                        cpu_moe_bytes: strat.cpu_moe_bytes,
                         strict_gpu_satisfied: true,
                     });
-                    break 'outer;
+                    break 'full_moe;
+                }
+            }
+        }
+    }
+
+    // 2. Try per-layer partial MoE expert offload (`PartialMoeOffload`) with +256 MiB reserve.
+    if chosen.is_none() {
+        'partial_moe: for &ctx in &ctx_candidates {
+            for &kv in &kv_prefs {
+                let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
+                let draft_bytes = validated_draft
+                    .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                    .unwrap_or(0);
+                let budget = PartialMoeBudget {
+                    effective_free_vram_bytes,
+                    safety_margin_bytes,
+                    cuda_overhead_bytes,
+                    draft_bytes,
+                    rec_bytes,
+                    parallel,
+                };
+                if let Some(p) = build_partial_moe_plan(model, cfg, ctx, kv, fa, &budget) {
+                    forced_fa_warning = forced;
+                    chosen = Some(p);
+                    break 'partial_moe;
+                }
+            }
+        }
+    }
+
+    // 3. Try full MoE expert CPU offload fallback (`MoeAndPerLayerEmbdCpu` / `MoeExpertsCpu`).
+    if chosen.is_none() {
+        let cpu_moe_strategies: Vec<&WeightStrategy> = strategies
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    OffloadStrategy::MoeExpertsCpu | OffloadStrategy::MoeAndPerLayerEmbdCpu
+                )
+            })
+            .collect();
+        'cpu_moe: for strat in &cpu_moe_strategies {
+            for &ctx in &ctx_candidates {
+                for &kv in &kv_prefs {
+                    let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
+                    let compute_bytes =
+                        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa);
+                    let draft_bytes = validated_draft
+                        .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                        .unwrap_or(0);
+                    let usable = effective_free_vram_bytes
+                        .saturating_sub(safety_margin_bytes)
+                        .saturating_sub(cuda_overhead_bytes)
+                        .saturating_sub(compute_bytes)
+                        .saturating_sub(draft_bytes);
+                    let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
+                    let needed = strat
+                        .weights_gpu_bytes
+                        .saturating_add(kv_b)
+                        .saturating_add(rec_bytes);
+
+                    if needed <= usable {
+                        forced_fa_warning = forced;
+                        chosen = Some(ChosenPlan {
+                            strategy: strat.kind.clone(),
+                            ctx_size: ctx,
+                            kv_type: kv,
+                            flash_attn: fa,
+                            ngl: MOE_FULL_GPU_NGL,
+                            weights_gpu_bytes: strat.weights_gpu_bytes,
+                            weights_cpu_bytes: strat.weights_cpu_bytes,
+                            compute_buffer_bytes: compute_bytes,
+                            draft_model_bytes: draft_bytes,
+                            override_tensors: strat.override_tensors.clone(),
+                            gpu_moe_layers: strat.gpu_moe_layers,
+                            total_moe_layers,
+                            gpu_moe_bytes: strat.gpu_moe_bytes,
+                            cpu_moe_bytes: strat.cpu_moe_bytes,
+                            strict_gpu_satisfied: true,
+                        });
+                        break 'cpu_moe;
+                    }
                 }
             }
         }
@@ -445,6 +725,8 @@ pub fn solve(
 
         let mut fit_ngl = 0u32;
         let mut gpu_layer_bytes = 0u64;
+        let mut fit_moe_layers = 0u32;
+        let mut fit_moe_bytes = 0u64;
         if fixed_non_layer.saturating_add(kv_b).saturating_add(rec_bytes) <= usable {
             for layer in &model.layers {
                 let lb = if moe_on_cpu {
@@ -460,6 +742,10 @@ pub fn solve(
                 if next_total <= usable {
                     gpu_layer_bytes = gpu_layer_bytes.saturating_add(lb);
                     fit_ngl = fit_ngl.saturating_add(1);
+                    if !moe_on_cpu && layer.moe_expert_bytes > 0 {
+                        fit_moe_layers = fit_moe_layers.saturating_add(1);
+                        fit_moe_bytes = fit_moe_bytes.saturating_add(layer.moe_expert_bytes);
+                    }
                 } else {
                     break;
                 }
@@ -468,6 +754,7 @@ pub fn solve(
 
         let weights_gpu = fixed_non_layer.saturating_add(gpu_layer_bytes);
         let weights_cpu = model.total_weights_bytes.saturating_sub(weights_gpu);
+        let cpu_moe_bytes = model.moe_expert_bytes.saturating_sub(fit_moe_bytes);
 
         if cfg.strict_gpu {
             warnings.push(format!(
@@ -491,6 +778,10 @@ pub fn solve(
             compute_buffer_bytes: compute_bytes,
             draft_model_bytes: draft_bytes,
             override_tensors: base_strat.override_tensors.clone(),
+            gpu_moe_layers: fit_moe_layers,
+            total_moe_layers,
+            gpu_moe_bytes: fit_moe_bytes,
+            cpu_moe_bytes,
             strict_gpu_satisfied: !cfg.strict_gpu,
         }
     });
@@ -514,15 +805,34 @@ pub fn solve(
             plan.ctx_size
         ));
     }
-    if matches!(plan.strategy, OffloadStrategy::MoeExpertsCpu) {
-        warnings.push(
-            "MoE routed experts offloaded to CPU RAM via -ot; attention/norms/KV stay on GPU (-ngl 999)".into(),
-        );
-    } else if matches!(plan.strategy, OffloadStrategy::MoeAndPerLayerEmbdCpu) {
-        warnings.push(
-            "MoE routed experts and per_layer_token_embd offloaded to CPU RAM via -ot; attention/norms/KV stay on GPU (-ngl 999)"
-                .into(),
-        );
+    match &plan.strategy {
+        OffloadStrategy::PerLayerEmbdCpu => {
+            warnings.push(
+                "per_layer_token_embd offloaded to CPU RAM via -ot; all MoE experts, attention, and KV stay on GPU (-ngl 999)"
+                    .into(),
+            );
+        }
+        OffloadStrategy::PartialMoeOffload {
+            gpu_moe_layers,
+            total_moe_layers,
+        } => {
+            warnings.push(format!(
+                "Partial MoE offload: {gpu_moe_layers}/{total_moe_layers} MoE expert layers kept on GPU (remaining layers offloaded via -ot, -ngl 999)"
+            ));
+        }
+        OffloadStrategy::MoeExpertsCpu => {
+            warnings.push(
+                "MoE routed experts offloaded to CPU RAM via -ot; attention/norms/KV stay on GPU (-ngl 999)"
+                    .into(),
+            );
+        }
+        OffloadStrategy::MoeAndPerLayerEmbdCpu => {
+            warnings.push(
+                "MoE routed experts and per_layer_token_embd offloaded to CPU RAM via -ot; attention/norms/KV stay on GPU (-ngl 999)"
+                    .into(),
+            );
+        }
+        _ => {}
     }
 
     let kv_b = kv_cache_bytes(model, plan.kv_type, plan.ctx_size, parallel);
@@ -605,6 +915,10 @@ pub fn solve(
         draft_model_path: draft_path,
         draft_ngl,
         strategy: plan.strategy,
+        gpu_moe_layers: plan.gpu_moe_layers,
+        total_moe_layers: plan.total_moe_layers,
+        gpu_moe_bytes: plan.gpu_moe_bytes,
+        cpu_moe_bytes: plan.cpu_moe_bytes,
         strict_gpu_satisfied: plan.strict_gpu_satisfied,
         memory: MemoryBreakdown {
             total_vram_bytes: vram.total_bytes,
@@ -650,6 +964,7 @@ fn quote_arg(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use super::*;
     use crate::gguf::{LayerFootprint, SsmInfo};
     use crate::vram::{MockVramProvider, VramProvider};
@@ -693,6 +1008,7 @@ mod tests {
             output_bytes: 290 * MIB,
             dense_layer_bytes: 32 * dense_per_layer,
             moe_expert_bytes: 0,
+            moe_layer_bytes: BTreeMap::new(),
             other_bytes: 0,
             layers,
             file_size_bytes: 4900 * MIB,
@@ -744,6 +1060,7 @@ mod tests {
             output_bytes: 250 * MIB,
             dense_layer_bytes: 40 * 40 * MIB,
             moe_expert_bytes: 40 * 260 * MIB,
+            moe_layer_bytes: (0..40).map(|i| (i, 260 * MIB)).collect(),
             other_bytes: 0,
             layers,
             file_size_bytes: 23500 * MIB,
@@ -816,7 +1133,8 @@ mod tests {
         assert_eq!(m.kv_layer_count(), 10);
         assert_eq!(m.recurrent_layer_count(), 30);
 
-        // Non-expert + non-PLE weights = 1600 + 500 = 2100 MiB -> fits easily on 12 GB GPU!
+        // With 11000 MiB free on 12 GB GPU, PartialMoeOffload keeps as many MoE expert layers
+        // on GPU as fit after reserving skeleton + KV + recurrent + compute + 256 MiB margin.
         let vram = MockVramProvider::from_mb("RTX 3080 Ti", 12288, 11000)
             .query_gpu(0)
             .unwrap();
@@ -828,13 +1146,169 @@ mod tests {
         };
         let res = solve(&m, None, &vram, &cfg);
         assert!(res.strict_gpu_satisfied);
-        assert_eq!(res.strategy, OffloadStrategy::MoeAndPerLayerEmbdCpu);
+        assert!(matches!(
+            res.strategy,
+            OffloadStrategy::PartialMoeOffload {
+                gpu_moe_layers,
+                total_moe_layers: 40,
+            } if gpu_moe_layers > 0 && gpu_moe_layers < 40
+        ));
         assert_eq!(res.ngl, MOE_FULL_GPU_NGL);
-        assert!(res.override_tensors.iter().any(|s| s.contains("_exps")));
-        assert!(res.override_tensors.iter().any(|s| s.contains("per_layer_token_embd")));
+        assert_eq!(res.total_moe_layers, 40);
+        assert_eq!(res.gpu_moe_bytes + res.cpu_moe_bytes, m.moe_expert_bytes);
+        let ot = arg_value(&res.args, "-ot").expect("missing -ot");
+        assert!(ot.contains(r"blk\.(") && ot.contains(r")\.ffn_.*_exps\.weight$=CPU"));
+        assert!(ot.contains(r"per_layer_token_embd\.weight$=CPU"));
         // KV cache only for 10 full-attn layers (2 * 256 * 2 = 1024 elems/layer/tok * 10 = 10240 f16 elems = 20480 B/tok -> 640 MiB at 32k)
         assert_eq!(kv_cache_bytes(&m, KvCacheType::F16, 32768, 1), 640 * MIB);
         assert!(res.memory.headroom_after_load_bytes >= 0);
+    }
+
+    #[test]
+    fn per_layer_embd_offloads_before_any_moe_expert_layers() {
+        let m = make_hybrid_moe();
+        // Total weights = 23500 MiB, PLE = 11000 MiB -> without PLE weights = 12500 MiB.
+        // On a 16 GB GPU with 15000 MiB free, AllGpu fails, PerLayerEmbdCpu fits ALL MoE experts on GPU.
+        let vram = MockVramProvider::from_mb("RTX 4080", 16384, 15000)
+            .query_gpu(0)
+            .unwrap();
+        let cfg = SolverConfig {
+            target_context: 32768,
+            min_context: 4096,
+            strict_gpu: true,
+            ..Default::default()
+        };
+        let res = solve(&m, None, &vram, &cfg);
+        assert!(res.strict_gpu_satisfied);
+        assert_eq!(res.strategy, OffloadStrategy::PerLayerEmbdCpu);
+        assert_eq!(res.ngl, MOE_FULL_GPU_NGL);
+        assert_eq!(res.gpu_moe_layers, 40);
+        assert_eq!(res.cpu_moe_bytes, 0);
+        assert_eq!(
+            arg_value(&res.args, "-ot"),
+            Some(r"per_layer_token_embd\.weight$=CPU")
+        );
+        assert!(res.memory.headroom_after_load_bytes >= 0);
+    }
+
+    #[test]
+    fn partial_moe_greedy_fill_respects_non_uniform_sizes_and_256mb_extra_buffer() {
+        let mut m = make_hybrid_moe();
+        m.block_count = 4;
+        m.layers = (0..4)
+            .map(|i| LayerFootprint {
+                index: i,
+                dense_bytes: 50 * MIB,
+                moe_expert_bytes: if i == 0 || i == 3 { 400 * MIB } else { 200 * MIB },
+                head_count_kv: 2,
+                is_recurrent: i != 3,
+            })
+            .collect();
+        m.head_count_kv_per_layer = vec![2; 4];
+        m.dense_layer_bytes = 200 * MIB;
+        m.moe_layer_bytes = [
+            (0, 400 * MIB),
+            (1, 200 * MIB),
+            (2, 200 * MIB),
+            (3, 400 * MIB),
+        ]
+        .into_iter()
+        .collect();
+        m.moe_expert_bytes = 1200 * MIB;
+        m.token_embd_bytes = 100 * MIB;
+        m.output_bytes = 100 * MIB;
+        m.per_layer_embd_bytes = 0; // Also verify -ot omits per_layer_token_embd when absent!
+        m.total_weights_bytes = 1600 * MIB;
+
+        let cfg = SolverConfig {
+            target_context: 4096,
+            min_context: 4096,
+            kv_cache_preferences: vec![KvCacheType::F16],
+            safety_margin_mb: 384,
+            cuda_overhead_mb: 320,
+            strict_gpu: true,
+            ..Default::default()
+        };
+        let compute_base = estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
+        let kv_b = kv_cache_bytes(&m, KvCacheType::F16, 4096, 1);
+        let rec_b = recurrent_state_bytes(&m, 1);
+        let skeleton = 400 * MIB + kv_b + rec_b;
+        let fixed_reserves = cfg.safety_margin_mb * MIB + cfg.cuda_overhead_mb * MIB + compute_base;
+
+        // Give exact room for skeleton + 256 MiB partial MoE buffer + blk.0 (400) + blk.1 (200) + 10 MiB slack.
+        // Without the +256 MiB extra reserve, blk.2 (200 MiB) would have been erroneously placed on GPU!
+        let free_exact = fixed_reserves + PARTIAL_MOE_EXTRA_BUFFER_BYTES + skeleton + 610 * MIB;
+        let vram = VramInfo {
+            index: 0,
+            name: "Mock".into(),
+            total_bytes: 12288 * MIB,
+            used_bytes: (12288 * MIB).saturating_sub(free_exact),
+            free_bytes: free_exact,
+            source: "mock".to_string(),
+        };
+        let res = solve(&m, None, &vram, &cfg);
+        assert_eq!(
+            res.strategy,
+            OffloadStrategy::PartialMoeOffload {
+                gpu_moe_layers: 2,
+                total_moe_layers: 4,
+            }
+        );
+        assert_eq!(res.gpu_moe_layers, 2);
+        assert_eq!(res.total_moe_layers, 4);
+        assert_eq!(res.gpu_moe_bytes, 600 * MIB);
+        assert_eq!(res.cpu_moe_bytes, 600 * MIB);
+        assert_eq!(
+            res.memory.compute_buffer_bytes,
+            compute_base + PARTIAL_MOE_EXTRA_BUFFER_BYTES
+        );
+        assert_eq!(
+            arg_value(&res.args, "-ot"),
+            Some(r"blk\.(2|3)\.ffn_.*_exps\.weight$=CPU")
+        );
+        assert!(res.memory.headroom_after_load_bytes >= 0);
+        assert!(res.memory.total_projected_bytes + cfg.safety_margin_mb * MIB <= free_exact);
+    }
+
+    #[test]
+    fn partial_moe_falls_back_to_full_cpu_experts_when_zero_layers_fit() {
+        let m = make_hybrid_moe();
+        // Skeleton = 2100 MiB + KV(4096, q4_0) + rec + reserves (~960 MiB). 4200 MiB free fits
+        // the skeleton cleanly but cannot fit even one 260 MiB MoE layer + 256 MiB extra buffer
+        // Wait: compute for 248k vocab is ~400 MiB -> let's use exact tight budget.
+        let cfg = SolverConfig {
+            target_context: 4096,
+            min_context: 4096,
+            kv_cache_preferences: vec![KvCacheType::F16],
+            safety_margin_mb: 384,
+            cuda_overhead_mb: 320,
+            strict_gpu: true,
+            ..Default::default()
+        };
+        let compute_base = estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
+        let kv_b = kv_cache_bytes(&m, KvCacheType::F16, 4096, 1);
+        let rec_b = recurrent_state_bytes(&m, 1);
+        let skeleton = (m.total_weights_bytes - m.moe_expert_bytes - m.per_layer_embd_bytes) + kv_b + rec_b;
+        let free_tight = cfg.safety_margin_mb * MIB + cfg.cuda_overhead_mb * MIB + compute_base + skeleton + 100 * MIB;
+        let vram = VramInfo {
+            index: 0,
+            name: "Tight".into(),
+            total_bytes: 12288 * MIB,
+            used_bytes: (12288 * MIB).saturating_sub(free_tight),
+            free_bytes: free_tight,
+            source: "mock".to_string(),
+        };
+        let res = solve(&m, None, &vram, &cfg);
+        assert!(res.strict_gpu_satisfied);
+        assert_eq!(res.strategy, OffloadStrategy::MoeAndPerLayerEmbdCpu);
+        assert_eq!(res.gpu_moe_layers, 0);
+        assert_eq!(res.total_moe_layers, 40);
+        assert_eq!(res.gpu_moe_bytes, 0);
+        assert_eq!(res.cpu_moe_bytes, m.moe_expert_bytes);
+        assert_eq!(
+            arg_value(&res.args, "-ot"),
+            Some(r"\.ffn_.*_exps\.weight$=CPU,per_layer_token_embd\.weight$=CPU")
+        );
     }
 
     #[test]

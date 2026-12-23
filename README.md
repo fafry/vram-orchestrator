@@ -17,8 +17,8 @@ On Windows with 6–12 GB VRAM GPUs, naive local LLM launchers (like default Oll
 
 ## Key Features
 
-- **Fast GGUF v2/v3 header parser** — reads metadata and tensor sizes without loading the tokenizer vocabulary into RAM (using `BufReader::seek_relative`). Handles multi-shard split `.gguf` sets, hybrid attention/recurrent layers, explicit `key_length`/`value_length`, and full `ggml_type` block sizes.
-- **VRAM Budget Solver** — block-accurate KV cache sizing (`f16`, `q8_0`, `q4_0`), recurrent/SSM state reserve, large-vocab and long-context compute buffer adjustments, enforced `-fa on` for RTX 20–30, explicit `-np 1`, MoE tensor offload (`-ot` paired with `-ngl 999`), nonlinear partial dense offload, and draft-model compatibility checks (`tokenizer.ggml.model` + `vocab_size`).
+- **Fast GGUF v2/v3 header parser** — reads metadata and tensor sizes without loading the tokenizer vocabulary into RAM (using `BufReader::seek_relative`). Handles multi-shard split `.gguf` sets, hybrid attention/recurrent layers, explicit `key_length`/`value_length`, per-layer MoE expert accounting (`moe_layer_bytes` via `blk.<N>.ffn_.*_exps.weight`), and full `ggml_type` block sizes.
+- **VRAM Budget Solver (`PartialMoeOffload`)** — block-accurate KV cache sizing (`f16`, `q8_0`, `q4_0`), recurrent/SSM state reserve, large-vocab and long-context compute buffer adjustments, enforced `-fa on` for RTX 20–30, explicit `-np 1`, nonlinear partial dense offload, and draft-model compatibility checks (`tokenizer.ggml.model` + `vocab_size`). For MoE models, prioritizes offloading the nearly-free `per_layer_token_embd` table to RAM first (`PerLayerEmbdCpu`), then greedily fills remaining free VRAM with `blk.<N>` routed expert layers bottom-up (with an extra `+256 MiB` buffer) and generates an exact `-ot` regex paired with `-ngl 999`.
 - **Fail-Fast hot-swap & double-checked locking** — dry-checks incoming models with `reclaimable_vram_bytes` before stopping the active model; rejects impossible `strict_gpu` requests (`507`) without killing your working server.
 - **Windows Job Object (`KILL_ON_JOB_CLOSE`)** — child `llama-server.exe` processes are bound to a Job Object and spawned with `CREATE_NO_WINDOW`, guaranteeing instant cleanup even on `taskkill /F`. (Uses `SIGTERM` → `SIGKILL` on Unix.)
 - **Auto-Yield for games & 3D apps** — polls NVML graphics processes (including Windows WDDM `UsedGpuMemory::Unavailable` entries) with case-insensitive `ignore_processes` and `debounce_ticks` hysteresis. Defers unloading via `yield_pending` while an SSE stream is active.
@@ -38,6 +38,17 @@ Measured on an **RTX 3080 Ti (12 GB VRAM)** running a **24.5 GB split-GGUF 35B M
 | Fail-Fast unknown model / oversized `min_ctx` | `404` in `14.1 ms` / `507` in `43.2 ms` (active model stays alive) |
 | Auto-Yield trigger (`debounce_ticks = 2`, WDDM `Unavailable`) | **`1.10 s`** to detect and unload cleanly |
 | Windows Job Object (`taskkill /F` on orchestrator) | Child `llama-server.exe` exited within **1 s**, VRAM freed immediately |
+
+### A/B Benchmark: `PartialMoeOffload` (v0.1.1)
+
+Same **RTX 3080 Ti (12 GB VRAM)** and **Qwen4-35B-A3B (`UD-IQ2_XS`, 32k `f16` KV, `-fa on`, `-np 1`)**, `cache_prompt = false`, `temperature = 0.0`, `seed = 42`, `max_tokens = 256` (1 warmup + 2 runs):
+
+| Strategy | MoE Layers on GPU | Actual VRAM | Prefill (warm / avg) | Generation (warm / avg) |
+| :--- | :---: | :---: | :---: | :---: |
+| `MoeAndPerLayerEmbdCpu` (v0.1.0) | `0 / 41` | `3277 MiB` | `211.79` / `110.64 tok/s` | `26.14` / `21.43 tok/s` |
+| **`PartialMoeOffload` (v0.1.1)** | **`30 / 41`** | **`10346 MiB`** | **`526.70`** (`2.49×`) / `279.06 tok/s` | **`62.18`** (`2.38×`) / `50.14 tok/s` |
+
+VRAM accuracy check: adding 30 MoE expert layers predicted `+7092.0 MiB` and consumed **`+7068.6 MiB`** (`99.67%` accuracy), leaving **`1123 MiB` free VRAM** with `WDDM spillover = false`.
 
 ## Quick Start
 
@@ -70,7 +81,7 @@ See [`config.example.toml`](config.example.toml) for a fully commented template.
 Global option: `--config <path>`
 
 ### `dry-run <path>`
-Parses a `.gguf` file (or folder), queries NVML (or simulated VRAM), prints the memory breakdown, and outputs the exact `llama-server` command.
+Parses a `.gguf` file (or folder), queries NVML (or simulated VRAM), prints the memory breakdown (including `gpu_moe_layers` / `total_moe_layers` and `gpu_moe_bytes` / `cpu_moe_bytes` for MoE models), and outputs the exact `llama-server` command.
 
 Useful flags:
 - `--gpu <index>` — override GPU index
@@ -95,7 +106,7 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 | `GET /v1/models` | OpenAI-format list of configured/discovered models |
 | `POST /v1/chat/completions` | Proxied chat completions (lazy load, hot-swap, streaming SSE, client-disconnect cancellation) |
 | `POST /v1/completions` | Proxied text completions |
-| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan`, `gpu`, `auto_yield`, `wddm_guard`) |
+| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan` with `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `gpu`, `auto_yield`, `wddm_guard`) |
 | `POST /admin/unload[?force=true]` | Graceful unload (or immediate kill with `?force=true`) |
 
 Point any OpenAI-compatible client (IDE agent, Python `openai` SDK, etc.) at:
@@ -163,8 +174,8 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 ## Ключевые возможности
 
-- **Быстрый парсер GGUF v2/v3** — читает метаданные и размеры тензоров без загрузки словаря токенов в RAM (`BufReader::seek_relative`). Поддерживает multi-shard split `.gguf`, гибридные attention/recurrent слои, явные `key_length`/`value_length` и полную таблицу блоков `ggml_type`.
-- **VRAM Budget Solver** — точный расчёт блоков KV-кэша (`f16`, `q8_0`, `q4_0`), резерв под SSM/recurrent state и compute buffer (большие словари и длинный контекст), обязательный `-fa on` для RTX 20–30, явный `-np 1`, вынос экспертов MoE (`-ot` вместе с `-ngl 999`), нелинейный частичный `-ngl` для Dense-моделей и проверка совместимости draft-модели (`tokenizer.ggml.model` + `vocab_size`).
+- **Быстрый парсер GGUF v2/v3** — читает метаданные и размеры тензоров без загрузки словаря токенов в RAM (`BufReader::seek_relative`). Поддерживает multi-shard split `.gguf`, гибридные attention/recurrent слои, явные `key_length`/`value_length`, послойный учёт MoE-экспертов (`moe_layer_bytes` по паттерну `blk.<N>.ffn_.*_exps.weight`) и полную таблицу блоков `ggml_type`.
+- **VRAM Budget Solver (`PartialMoeOffload`)** — точный расчёт блоков KV-кэша (`f16`, `q8_0`, `q4_0`), резерв под SSM/recurrent state и compute buffer (большие словари и длинный контекст), обязательный `-fa on` для RTX 20–30, явный `-np 1`, нелинейный частичный `-ngl` для Dense-моделей и проверка совместимости draft-модели (`tokenizer.ggml.model` + `vocab_size`). Для MoE-моделей сначала выгружает почти бесплатную на CPU таблицу `per_layer_token_embd` (`PerLayerEmbdCpu`), затем жадно дозаполняет свободную VRAM слоями `blk.<N>` снизу вверх (с дополнительным запасом `+256 MiB`) и автоматически формирует `-ot` вместе с `-ngl 999`.
 - **Fail-Fast hot-swap и double-checked locking** — перед остановкой текущей модели прогоняет dry-check с `reclaimable_vram_bytes`. Если новая модель не влезает при `strict_gpu`, возвращает `507`, не убивая работающий сервер.
 - **Windows Job Object (`KILL_ON_JOB_CLOSE`)** — дочерний `llama-server.exe` привязывается к Job Object и запускается с `CREATE_NO_WINDOW`, что гарантирует мгновенную очистку даже после `taskkill /F`. (На Unix используется `SIGTERM` → `SIGKILL`.)
 - **Auto-Yield для игр и 3D-приложений** — опрашивает графические процессы через NVML (включая WDDM `UsedGpuMemory::Unavailable`), поддерживает case-insensitive `ignore_processes` и гистерезис `debounce_ticks`. Во время активного SSE-ответа не обрывает генерацию, а выставляет `yield_pending` и выгружает модель сразу по завершении стрима.
@@ -184,6 +195,17 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 | Fail-Fast: неизвестная модель / огромный `min_ctx` | `404` за `14.1 мс` / `507` за `43.2 мс` (активная модель продолжает работать) |
 | Срабатывание Auto-Yield (`debounce_ticks = 2`, WDDM `Unavailable`) | **`1.10 с`** до чистой выгрузки модели |
 | Windows Job Object (`taskkill /F` по оркестратору) | Дочерний `llama-server.exe` завершается в течение **1 с**, VRAM освобождается сразу |
+
+### A/B-бенчмарк: `PartialMoeOffload` (v0.1.1)
+
+Тот же стенд **RTX 3080 Ti (12 ГБ VRAM)** и **Qwen4-35B-A3B (`UD-IQ2_XS`, `32k` `f16` KV, `-fa on`, `-np 1`)**, `cache_prompt = false`, `temperature = 0.0`, `seed = 42`, `max_tokens = 256` (1 прогрев + 2 прогона):
+
+| Стратегия | MoE-слоёв на GPU | Фактическая VRAM | Prefill (тёплый / среднее) | Генерация (тёплая / среднее) |
+| :--- | :---: | :---: | :---: | :---: |
+| `MoeAndPerLayerEmbdCpu` (v0.1.0) | `0 / 41` | `3277 MiB` | `211.79` / `110.64 tok/s` | `26.14` / `21.43 tok/s` |
+| **`PartialMoeOffload` (v0.1.1)** | **`30 / 41`** | **`10346 MiB`** | **`526.70`** (`2.49×`) / `279.06 tok/s` | **`62.18`** (`2.38×`) / `50.14 tok/s` |
+
+Точность расчёта VRAM: при добавлении 30 MoE-слоёв прогноз составил `+7092.0 MiB`, фактический прирост — **`+7068.6 MiB`** (точность `99.67%`), свободный остаток **`1123 MiB`**, `WDDM spillover = false`.
 
 ## Быстрый старт (Quick Start)
 
@@ -216,7 +238,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 Глобальный флаг: `--config <path>`
 
 ### `dry-run <path>`
-Парсит `.gguf` файл (или папку), опрашивает NVML (или симулированный объём VRAM), выводит раскладку памяти и готовую команду `llama-server`.
+Парсит `.gguf` файл (или папку), опрашивает NVML (или симулированный объём VRAM), выводит раскладку памяти (включая `gpu_moe_layers` / `total_moe_layers` и `gpu_moe_bytes` / `cpu_moe_bytes` для MoE-моделей) и готовую команду `llama-server`.
 
 Основные флаги:
 - `--gpu <index>` — индекс видеокарты
@@ -241,7 +263,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 | `GET /v1/models` | Список доступных моделей в формате OpenAI |
 | `POST /v1/chat/completions` | Прокси для chat completions (lazy load, hot-swap, SSE-стриминг, отмена при обрыве клиента) |
 | `POST /v1/completions` | Прокси для text completions |
-| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan`, `gpu`, `auto_yield`, `wddm_guard`) |
+| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan` с полями `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `gpu`, `auto_yield`, `wddm_guard`) |
 | `POST /admin/unload[?force=true]` | Мягкая выгрузка модели (или принудительная с `?force=true`) |
 
 Настройки для любого OpenAI-совместимого клиента (IDE-агент, Python `openai` SDK и т.д.):

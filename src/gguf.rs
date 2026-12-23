@@ -4,6 +4,7 @@
 //! `tokenizer.ggml.tokens` via `BufReader::seek_relative`), and the `tensor_info` table.
 //! Supports multi-file split GGUF sets (`-NNNNN-of-MMMMM.gguf`).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -162,6 +163,8 @@ pub struct GgufModelInfo {
     pub output_bytes: u64,
     pub dense_layer_bytes: u64,
     pub moe_expert_bytes: u64,
+    /// Exact routed MoE expert tensor bytes per block index `N` (`blk.<N>.ffn_.*_exps.weight`).
+    pub moe_layer_bytes: BTreeMap<u32, u64>,
     pub other_bytes: u64,
     pub layers: Vec<LayerFootprint>,
     pub file_size_bytes: u64,
@@ -250,6 +253,7 @@ impl GgufModelInfo {
         let mut output_bytes = 0u64;
         let mut dense_layer_bytes = 0u64;
         let mut moe_expert_bytes = 0u64;
+        let mut moe_layer_bytes: BTreeMap<u32, u64> = BTreeMap::new();
         let mut other_bytes = 0u64;
 
         for t in tensors {
@@ -276,6 +280,12 @@ impl GgufModelInfo {
                 }
                 if is_routed_moe_expert(&t.name) {
                     moe_expert_bytes = moe_expert_bytes.saturating_add(bytes);
+                    if is_overrideable_moe_expert_weight(&t.name) {
+                        if let Ok(idx_u32) = u32::try_from(layer_idx) {
+                            let entry = moe_layer_bytes.entry(idx_u32).or_insert(0);
+                            *entry = entry.saturating_add(bytes);
+                        }
+                    }
                     if let Some(layer) = layers.get_mut(layer_idx) {
                         layer.moe_expert_bytes = layer.moe_expert_bytes.saturating_add(bytes);
                     }
@@ -336,6 +346,7 @@ impl GgufModelInfo {
             output_bytes,
             dense_layer_bytes,
             moe_expert_bytes,
+            moe_layer_bytes,
             other_bytes,
             layers,
             file_size_bytes,
@@ -381,6 +392,17 @@ impl GgufModelInfo {
 
     pub fn has_large_per_layer_embd(&self) -> bool {
         self.per_layer_embd_bytes > 512 * 1024 * 1024
+    }
+
+    /// Routed MoE expert bytes not covered by `blk.<N>.ffn_.*_exps.weight` layer entries.
+    /// Invariant: `self.moe_layer_bytes.values().sum::<u64>() + self.unindexed_moe_bytes() == self.moe_expert_bytes`.
+    pub fn unindexed_moe_bytes(&self) -> u64 {
+        let indexed: u64 = self
+            .moe_layer_bytes
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        self.moe_expert_bytes.saturating_sub(indexed)
     }
 }
 
@@ -522,6 +544,26 @@ fn is_routed_moe_expert(name: &str) -> bool {
         return false;
     }
     name.contains("_exps.") || name.contains("_exp.")
+}
+
+/// Returns `true` for tensor names matched by `blk.<N>.ffn_.*_exps.weight` (the exact pattern
+/// targeted by `llama-server -ot` for per-layer MoE expert offloading).
+fn is_overrideable_moe_expert_weight(name: &str) -> bool {
+    if name.contains("shexp") || name.contains("shared_exp") {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some(dot) = rest.find('.') else {
+        return false;
+    };
+    let idx_part = &rest[..dot];
+    if idx_part.is_empty() || !idx_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let suffix = &rest[dot + 1..];
+    suffix.starts_with("ffn_") && suffix.ends_with("_exps.weight")
 }
 
 struct Header {
@@ -1188,6 +1230,48 @@ mod tests {
             info.dense_layer_bytes,
             (2048 / 32) * 34 * 512 + (2048 / 32) * 34 * 4096
         );
+        assert_eq!(info.moe_layer_bytes.get(&0), Some(&info.moe_expert_bytes));
+        assert_eq!(info.unindexed_moe_bytes(), 0);
+    }
+
+    #[test]
+    fn indexes_non_uniform_moe_layer_bytes_and_preserves_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("moe-non-uniform.gguf");
+
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "qwen4exp");
+        write_kv_u32(&mut kv, "qwen4exp.block_count", 4);
+        write_kv_u32(&mut kv, "qwen4exp.context_length", 32768);
+        write_kv_u32(&mut kv, "qwen4exp.embedding_length", 2048);
+        write_kv_u32(&mut kv, "qwen4exp.attention.head_count", 16);
+        write_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", 2);
+        write_kv_u32(&mut kv, "qwen4exp.expert_count", 64);
+
+        let mut t = Vec::new();
+        // blk.0 and blk.3 are 2x larger than blk.1 and blk.2 (Q8_0: 34 B per 32 elems).
+        write_tensor_info(&mut t, "blk.0.ffn_gate_exps.weight", &[256, 200], 8, 0);
+        write_tensor_info(&mut t, "blk.1.ffn_gate_exps.weight", &[256, 100], 8, 0);
+        write_tensor_info(&mut t, "blk.2.ffn_up_exps.weight", &[256, 100], 8, 0);
+        write_tensor_info(&mut t, "blk.3.ffn_down_exps.weight", &[256, 200], 8, 0);
+        // Shared expert must stay in dense_layer_bytes and out of moe_layer_bytes.
+        write_tensor_info(&mut t, "blk.0.ffn_gate_shexp.weight", &[256, 50], 8, 0);
+        // Non-overrideable routed expert tensor stays counted as unindexed_moe_bytes.
+        write_tensor_info(&mut t, "blk.1.ffn_custom_exp.weight", &[256, 10], 8, 0);
+
+        fs::write(&path, build_gguf(3, 7, &kv, 6, &t)).unwrap();
+        let info = GgufModelInfo::parse(&path).unwrap();
+
+        let unit = (256u64 / 32) * 34;
+        assert_eq!(info.moe_layer_bytes.len(), 4);
+        assert_eq!(info.moe_layer_bytes[&0], 200 * unit);
+        assert_eq!(info.moe_layer_bytes[&1], 100 * unit);
+        assert_eq!(info.moe_layer_bytes[&2], 100 * unit);
+        assert_eq!(info.moe_layer_bytes[&3], 200 * unit);
+        assert_eq!(info.unindexed_moe_bytes(), 10 * unit);
+        assert_eq!(info.dense_layer_bytes, 50 * unit);
+        let indexed_sum: u64 = info.moe_layer_bytes.values().copied().sum();
+        assert_eq!(indexed_sum + info.unindexed_moe_bytes(), info.moe_expert_bytes);
     }
 
     #[test]

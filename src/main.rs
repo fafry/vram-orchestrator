@@ -330,6 +330,11 @@ async fn main() -> Result<()> {
 
             let strategy_label = match &res.strategy {
                 OffloadStrategy::AllGpu => "AllGpu".to_string(),
+                OffloadStrategy::PerLayerEmbdCpu => "PerLayerEmbdCpu".to_string(),
+                OffloadStrategy::PartialMoeOffload {
+                    gpu_moe_layers,
+                    total_moe_layers,
+                } => format!("PartialMoeOffload ({gpu_moe_layers}/{total_moe_layers} MoE layers GPU)"),
                 OffloadStrategy::MoeExpertsCpu => "MoeExpertsCpu".to_string(),
                 OffloadStrategy::MoeAndPerLayerEmbdCpu => "MoeAndPerLayerEmbdCpu".to_string(),
                 OffloadStrategy::PartialLayers {
@@ -355,6 +360,15 @@ async fn main() -> Result<()> {
                 res.flash_attn.as_cli_value()
             );
             println!("  GPU layers (-ngl): {}/{}", res.ngl, res.total_layers);
+            if res.total_moe_layers > 0 {
+                println!(
+                    "  MoE layers (GPU): {}/{} ({:.1} MiB GPU / {:.1} MiB CPU)",
+                    res.gpu_moe_layers,
+                    res.total_moe_layers,
+                    res.gpu_moe_bytes as f64 / MIB as f64,
+                    res.cpu_moe_bytes as f64 / MIB as f64
+                );
+            }
             println!("  Batch (-b / -ub): {} / {}", res.batch_size, res.ubatch_size);
             if !res.override_tensors.is_empty() {
                 println!("  Tensor overrides: {}", res.override_tensors.join(","));

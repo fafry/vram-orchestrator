@@ -103,6 +103,7 @@ fn fake_gguf(path: &str, layer_count: u32, layer_mb: u64, embd_mb: u64) -> GgufM
         output_bytes: (embd_mb - embd_mb / 2) * MIB,
         dense_layer_bytes: dense_total,
         moe_expert_bytes: 0,
+        moe_layer_bytes: std::collections::BTreeMap::new(),
         other_bytes: 0,
         layers,
         file_size_bytes: dense_total + embd_mb * MIB,

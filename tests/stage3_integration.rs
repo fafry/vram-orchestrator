@@ -119,6 +119,7 @@ fn fake_model(path: &str, arch: &str, layer_mb: u64) -> GgufModelInfo {
         output_bytes: 100 * MIB,
         dense_layer_bytes: 4 * layer_mb * MIB,
         moe_expert_bytes: 0,
+        moe_layer_bytes: std::collections::BTreeMap::new(),
         other_bytes: 0,
         layers,
         file_size_bytes: (4 * layer_mb + 200) * MIB,

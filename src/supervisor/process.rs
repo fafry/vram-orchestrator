@@ -83,6 +83,10 @@ pub struct AdminLaunchPlan {
     pub kv_quant_v: String,
     pub gpu_layers: u32,
     pub moe_offload: bool,
+    pub gpu_moe_layers: u32,
+    pub total_moe_layers: u32,
+    pub gpu_moe_bytes: u64,
+    pub cpu_moe_bytes: u64,
     pub draft_model: Option<String>,
     pub predicted_vram_mb: f64,
     pub actual_vram_mb: Option<f64>,
@@ -647,7 +651,9 @@ impl ActiveModelEntry {
         };
         let moe_offload = matches!(
             self.plan.strategy,
-            OffloadStrategy::MoeExpertsCpu | OffloadStrategy::MoeAndPerLayerEmbdCpu
+            OffloadStrategy::PartialMoeOffload { .. }
+                | OffloadStrategy::MoeExpertsCpu
+                | OffloadStrategy::MoeAndPerLayerEmbdCpu
         );
         AdminLaunchPlan {
             context_size: self.plan.ctx_size,
@@ -655,6 +661,10 @@ impl ActiveModelEntry {
             kv_quant_v: self.plan.kv_type_v.as_cli_value().to_string(),
             gpu_layers: self.plan.ngl,
             moe_offload,
+            gpu_moe_layers: self.plan.gpu_moe_layers,
+            total_moe_layers: self.plan.total_moe_layers,
+            gpu_moe_bytes: self.plan.gpu_moe_bytes,
+            cpu_moe_bytes: self.plan.cpu_moe_bytes,
             draft_model: self
                 .plan
                 .draft_model_path
