@@ -566,16 +566,19 @@ async fn main() -> Result<()> {
             info!("OpenAI-compatible proxy listening on http://{bind_addr}");
 
             let mut shutdown_wait_rx = shutdown_rx;
+            let supervisor_shutdown = Arc::clone(&supervisor);
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
                     tokio::select! {
                         _ = wait_for_shutdown_signal() => {
                             info!("shutdown signal received, stopping proxy, idle watcher, and Auto-Yield");
+                            supervisor_shutdown.request_shutdown();
                             let _ = shutdown_tx.send(true);
                         }
                         res = shutdown_wait_rx.changed() => {
                             if res.is_ok() && *shutdown_wait_rx.borrow() {
                                 info!("shutdown requested by system tray");
+                                supervisor_shutdown.request_shutdown();
                             }
                         }
                     }

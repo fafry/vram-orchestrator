@@ -169,6 +169,15 @@ pub struct UnloadReport {
     pub was_loaded: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CalibrationResetReport {
+    pub scope: String,
+    pub model: Option<String>,
+    pub removed_overrides_keys: Vec<String>,
+    pub removed_baseline_keys: Vec<String>,
+    pub calibration_overrides_mb: BTreeMap<String, u64>,
+}
+
 #[derive(Debug)]
 pub enum SupervisorError {
     ModelNotFound(String),
@@ -540,6 +549,37 @@ fn dump_log_tail(buf: &Arc<StdMutex<VecDeque<String>>>) -> String {
     }
 }
 
+const MAX_PORT_BIND_RETRIES: u32 = 2;
+const PORT_RACE_EXIT_WINDOW: Duration = Duration::from_secs(2);
+
+fn is_port_in_use_error(log_tail: &str) -> bool {
+    let lower = log_tail.to_ascii_lowercase();
+    [
+        "address already in use",
+        "port is already in use",
+        "unable to bind",
+        "failed to bind",
+        "bind failed",
+        "could not bind",
+        "eaddrinuse",
+        "wsaeaddrinuse",
+        "10048",
+        "only one usage of each socket address",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn replace_port_arg(args: &mut [String], new_port: u16) -> bool {
+    for i in 0..args.len().saturating_sub(1) {
+        if args[i] == "--port" {
+            args[i + 1] = new_port.to_string();
+            return true;
+        }
+    }
+    false
+}
+
 #[async_trait]
 impl BackendRunner for LlamaServerRunner {
     async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
@@ -552,178 +592,210 @@ impl BackendRunner for LlamaServerRunner {
         spec: &BackendLaunchSpec,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
-        if *cancel_rx.borrow() {
-            return Err(SupervisorError::Cancelled {
-                model_id: spec.model_id.clone(),
-                reason: "cancelled before spawn".to_string(),
-            });
-        }
-
-        let mut cmd = Command::new(&spec.executable);
-        cmd.args(&spec.args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        if let Some(gpu_idx) = spec.visible_gpu_index {
-            // Ensure NVML index ordering matches CUDA device selection on multi-GPU hosts.
-            cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-            cmd.env("CUDA_VISIBLE_DEVICES", gpu_idx.to_string());
-        }
-
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        info!(
-            model = %spec.model_id,
-            backend = %spec.backend_name,
-            exe = %spec.executable.display(),
-            port = spec.port,
-            "spawning llama-server"
-        );
-        debug!(args = ?spec.args, "llama-server arguments");
-
-        let mut child = cmd.spawn().map_err(|e| SupervisorError::BackendStartFailed {
-            model_id: spec.model_id.clone(),
-            reason: format!("failed to spawn '{}': {e}", spec.executable.display()),
-        })?;
-        let pid = child.id();
-
-        let mut guard = match platform::ProcessGuard::attach(&child) {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(SupervisorError::BackendStartFailed {
-                    model_id: spec.model_id.clone(),
-                    reason: format!("failed to attach process guard: {e}"),
-                });
-            }
-        };
-
-        let log_ring = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
-        let mut log_tasks = Vec::new();
-
-        if let Some(stdout) = child.stdout.take() {
-            let ring = Arc::clone(&log_ring);
-            let mid = spec.model_id.clone();
-            log_tasks.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    debug!(model = %mid, target = "llama_stdout", "{line}");
-                    push_log_line(&ring, line);
-                }
-            }));
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let ring = Arc::clone(&log_ring);
-            let mid = spec.model_id.clone();
-            log_tasks.push(tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    warn!(model = %mid, target = "llama_stderr", "{line}");
-                    push_log_line(&ring, line);
-                }
-            }));
-        }
-
-        let base_url = format!("http://127.0.0.1:{}", spec.port);
-        let health_url = format!("{base_url}/health");
-        let deadline = Instant::now() + spec.startup_timeout;
+        let mut current_port = spec.port;
+        let mut current_args = spec.args.clone();
+        let mut attempt = 0u32;
 
         loop {
             if *cancel_rx.borrow() {
-                info!(model = %spec.model_id, pid = ?pid, "load cancelled mid-flight; killing llama-server");
-                let _ = guard.terminate_and_wait(&mut child).await;
-                for task in log_tasks {
-                    task.abort();
-                }
                 return Err(SupervisorError::Cancelled {
                     model_id: spec.model_id.clone(),
-                    reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                    reason: "cancelled before spawn".to_string(),
                 });
             }
 
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    for task in log_tasks {
-                        let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
-                    }
-                    let tail = dump_log_tail(&log_ring);
-                    return Err(SupervisorError::BackendStartFailed {
-                        model_id: spec.model_id.clone(),
-                        reason: format!("process exited early with status {status}: {tail}"),
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = guard.terminate_and_wait(&mut child).await;
-                    return Err(SupervisorError::BackendStartFailed {
-                        model_id: spec.model_id.clone(),
-                        reason: format!("failed checking child status: {e}"),
-                    });
-                }
+            let mut cmd = Command::new(&spec.executable);
+            cmd.args(&current_args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            if let Some(gpu_idx) = spec.visible_gpu_index {
+                // Ensure NVML index ordering matches CUDA device selection on multi-GPU hosts.
+                cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+                cmd.env("CUDA_VISIBLE_DEVICES", gpu_idx.to_string());
             }
 
-            let health_res = tokio::select! {
-                biased;
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    info!(model = %spec.model_id, pid = ?pid, "load cancelled during health poll; killing llama-server");
-                    let _ = guard.terminate_and_wait(&mut child).await;
-                    for task in log_tasks {
-                        task.abort();
-                    }
-                    return Err(SupervisorError::Cancelled {
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            info!(
+                model = %spec.model_id,
+                backend = %spec.backend_name,
+                exe = %spec.executable.display(),
+                port = current_port,
+                attempt = attempt + 1,
+                "spawning llama-server"
+            );
+            debug!(args = ?current_args, "llama-server arguments");
+
+            let spawn_started_at = Instant::now();
+            let mut child = cmd.spawn().map_err(|e| SupervisorError::BackendStartFailed {
+                model_id: spec.model_id.clone(),
+                reason: format!("failed to spawn '{}': {e}", spec.executable.display()),
+            })?;
+            let pid = child.id();
+
+            let mut guard = match platform::ProcessGuard::attach(&child) {
+                Ok(g) => g,
+                Err(e) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(SupervisorError::BackendStartFailed {
                         model_id: spec.model_id.clone(),
-                        reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                        reason: format!("failed to attach process guard: {e}"),
                     });
                 }
-                resp = self.http.get(&health_url).send() => resp,
             };
 
-            if let Ok(resp) = health_res {
-                if resp.status().is_success() {
-                    info!(model = %spec.model_id, port = spec.port, pid = ?pid, "llama-server is ready");
-                    return Ok(Box::new(LlamaServerProcess {
-                        base_url,
-                        port: spec.port,
-                        pid,
-                        child: Some(child),
-                        guard: Some(guard),
-                        _log_tasks: log_tasks,
-                    }));
-                }
-                // 503 Service Unavailable is normal while weights are loading.
-                debug!(model = %spec.model_id, status = %resp.status(), "llama-server still loading");
+            let log_ring = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
+            let mut log_tasks = Vec::new();
+
+            if let Some(stdout) = child.stdout.take() {
+                let ring = Arc::clone(&log_ring);
+                let mid = spec.model_id.clone();
+                log_tasks.push(tokio::spawn(async move {
+                    let mut lines = BufReader::new(stdout).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        debug!(model = %mid, target = "llama_stdout", "{line}");
+                        push_log_line(&ring, line);
+                    }
+                }));
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let ring = Arc::clone(&log_ring);
+                let mid = spec.model_id.clone();
+                log_tasks.push(tokio::spawn(async move {
+                    let mut lines = BufReader::new(stderr).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        warn!(model = %mid, target = "llama_stderr", "{line}");
+                        push_log_line(&ring, line);
+                    }
+                }));
             }
 
-            if Instant::now() >= deadline {
-                let _ = guard.terminate_and_wait(&mut child).await;
-                let tail = dump_log_tail(&log_ring);
-                return Err(SupervisorError::BackendTimeout {
-                    model_id: spec.model_id.clone(),
-                    timeout_sec: spec.startup_timeout.as_secs(),
-                    reason: tail,
-                });
-            }
+            let base_url = format!("http://127.0.0.1:{current_port}");
+            let health_url = format!("{base_url}/health");
+            let deadline = Instant::now() + spec.startup_timeout;
 
-            tokio::select! {
-                biased;
-                _ = wait_for_cancel(&mut cancel_rx) => {
-                    info!(model = %spec.model_id, pid = ?pid, "load cancelled while waiting to retry health; killing llama-server");
+            let retry_with_new_port = loop {
+                if *cancel_rx.borrow() {
+                    info!(model = %spec.model_id, pid = ?pid, "load cancelled mid-flight; killing llama-server");
                     let _ = guard.terminate_and_wait(&mut child).await;
                     for task in log_tasks {
                         task.abort();
                     }
                     return Err(SupervisorError::Cancelled {
                         model_id: spec.model_id.clone(),
-                        reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                        reason: "cancelled mid-load by Game Lock, admin unload, or shutdown".to_string(),
                     });
                 }
-                _ = tokio::time::sleep(HEALTH_POLL_INTERVAL) => {}
+
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        for task in log_tasks {
+                            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
+                        }
+                        let tail = dump_log_tail(&log_ring);
+                        let early_port_race = !*cancel_rx.borrow()
+                            && attempt < MAX_PORT_BIND_RETRIES
+                            && spawn_started_at.elapsed() <= PORT_RACE_EXIT_WINDOW
+                            && is_port_in_use_error(&tail);
+                        if early_port_race {
+                            if let Ok(new_port) = pick_free_local_port() {
+                                if replace_port_arg(&mut current_args, new_port) {
+                                    warn!(
+                                        model = %spec.model_id,
+                                        old_port = current_port,
+                                        new_port = new_port,
+                                        attempt = attempt + 1,
+                                        "llama-server exited early due to port conflict; retrying with new port"
+                                    );
+                                    current_port = new_port;
+                                    attempt += 1;
+                                    break true;
+                                }
+                            }
+                        }
+                        return Err(SupervisorError::BackendStartFailed {
+                            model_id: spec.model_id.clone(),
+                            reason: format!("process exited early with status {status}: {tail}"),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = guard.terminate_and_wait(&mut child).await;
+                        return Err(SupervisorError::BackendStartFailed {
+                            model_id: spec.model_id.clone(),
+                            reason: format!("failed checking child status: {e}"),
+                        });
+                    }
+                }
+
+                let health_res = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel_rx) => {
+                        info!(model = %spec.model_id, pid = ?pid, "load cancelled during health poll; killing llama-server");
+                        let _ = guard.terminate_and_wait(&mut child).await;
+                        for task in log_tasks {
+                            task.abort();
+                        }
+                        return Err(SupervisorError::Cancelled {
+                            model_id: spec.model_id.clone(),
+                            reason: "cancelled mid-load by Game Lock, admin unload, or shutdown".to_string(),
+                        });
+                    }
+                    resp = self.http.get(&health_url).send() => resp,
+                };
+
+                if let Ok(resp) = health_res {
+                    if resp.status().is_success() {
+                        info!(model = %spec.model_id, port = current_port, pid = ?pid, "llama-server is ready");
+                        return Ok(Box::new(LlamaServerProcess {
+                            base_url,
+                            port: current_port,
+                            pid,
+                            child: Some(child),
+                            guard: Some(guard),
+                            _log_tasks: log_tasks,
+                        }));
+                    }
+                    // 503 Service Unavailable is normal while weights are loading.
+                    debug!(model = %spec.model_id, status = %resp.status(), "llama-server still loading");
+                }
+
+                if Instant::now() >= deadline {
+                    let _ = guard.terminate_and_wait(&mut child).await;
+                    let tail = dump_log_tail(&log_ring);
+                    return Err(SupervisorError::BackendTimeout {
+                        model_id: spec.model_id.clone(),
+                        timeout_sec: spec.startup_timeout.as_secs(),
+                        reason: tail,
+                    });
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = wait_for_cancel(&mut cancel_rx) => {
+                        info!(model = %spec.model_id, pid = ?pid, "load cancelled while waiting to retry health; killing llama-server");
+                        let _ = guard.terminate_and_wait(&mut child).await;
+                        for task in log_tasks {
+                            task.abort();
+                        }
+                        return Err(SupervisorError::Cancelled {
+                            model_id: spec.model_id.clone(),
+                            reason: "cancelled mid-load by Game Lock, admin unload, or shutdown".to_string(),
+                        });
+                    }
+                    _ = tokio::time::sleep(HEALTH_POLL_INTERVAL) => {}
+                }
+            };
+
+            if !retry_with_new_port {
+                unreachable!();
             }
         }
     }
@@ -749,6 +821,7 @@ struct ActiveModelEntry {
     actual_vram_bytes: Arc<AtomicU64>,
     has_actual_vram: Arc<AtomicBool>,
     spillover_suspected: Arc<AtomicBool>,
+    clean_run_recorded: Arc<AtomicBool>,
     first_request_checked: Arc<AtomicBool>,
     active_requests: Arc<AtomicUsize>,
     last_finished_ms: Arc<AtomicU64>,
@@ -853,6 +926,100 @@ impl Drop for CancelSlotGuard<'_> {
     }
 }
 
+/// RAII guard ensuring `RuntimePhase::Loading` never remains stuck if the load future
+/// is cancelled, dropped, or panics before transitioning to `Ready`.
+struct LoadingPhaseGuard<'a> {
+    supervisor: &'a Supervisor,
+    active: bool,
+}
+
+impl<'a> LoadingPhaseGuard<'a> {
+    fn arm(supervisor: &'a Supervisor) -> Self {
+        Self {
+            supervisor,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LoadingPhaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut rt) = self.supervisor.runtime.write() {
+                if rt.phase == RuntimePhase::Loading {
+                    rt.phase = RuntimePhase::Idle;
+                    rt.active_entry = None;
+                    rt.spillover_suspected_on_current = false;
+                    rt.spillover_reason = None;
+                    rt.telemetry.speed_drop_streak = 0;
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard protecting `entry.switching_out` and `RuntimePhase::Unloading` around `wait_for_drain`.
+/// If the future is cancelled or panics before removing the entry from `active`, both
+/// `switching_out = false` and `phase = Ready` are restored so the old model remains usable.
+struct SwitchingOutGuard<'a> {
+    supervisor: &'a Supervisor,
+    entry: Arc<ActiveModelEntry>,
+    active: bool,
+}
+
+impl<'a> SwitchingOutGuard<'a> {
+    fn arm(supervisor: &'a Supervisor, entry: Arc<ActiveModelEntry>) -> Self {
+        entry.switching_out.store(true, Ordering::Release);
+        supervisor.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&entry)));
+        Self {
+            supervisor,
+            entry,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SwitchingOutGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.entry.switching_out.store(false, Ordering::Release);
+            if let Ok(mut rt) = self.supervisor.runtime.write() {
+                if rt.phase == RuntimePhase::Unloading {
+                    rt.phase = RuntimePhase::Ready;
+                    rt.active_entry = Some(Arc::clone(&self.entry));
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard ensuring `RuntimePhase::Unloading` transitions back to `Idle` even if
+/// `stop_entry` is cancelled or panics.
+struct UnloadingToIdleGuard<'a> {
+    supervisor: &'a Supervisor,
+}
+
+impl<'a> UnloadingToIdleGuard<'a> {
+    fn arm(supervisor: &'a Supervisor, entry: Arc<ActiveModelEntry>) -> Self {
+        supervisor.set_phase(RuntimePhase::Unloading, Some(entry));
+        Self { supervisor }
+    }
+}
+
+impl Drop for UnloadingToIdleGuard<'_> {
+    fn drop(&mut self) {
+        self.supervisor.set_phase(RuntimePhase::Idle, None);
+    }
+}
+
 /// RAII guard holding one active-request slot on the currently loaded model.
 /// Must be moved into streaming SSE response bodies so the model cannot be
 /// swapped, yielded, or idle-unloaded until the stream completes or the client disconnects.
@@ -919,6 +1086,7 @@ pub struct Supervisor {
     runtime: StdRwLock<RuntimeSnapshot>,
     calibration: StdMutex<CalibrationStore>,
     load_cancel_tx: StdMutex<Option<watch::Sender<bool>>>,
+    shutting_down: AtomicBool,
     yield_notify: Arc<Notify>,
     wddm_recheck_notify: Arc<Notify>,
     epoch: Instant,
@@ -1003,6 +1171,7 @@ impl Supervisor {
             }),
             calibration: StdMutex::new(calibration),
             load_cancel_tx: StdMutex::new(None),
+            shutting_down: AtomicBool::new(false),
             yield_notify: Arc::new(Notify::new()),
             wddm_recheck_notify: Arc::new(Notify::new()),
             epoch: Instant::now(),
@@ -1081,6 +1250,130 @@ impl Supervisor {
             }
         }
         false
+    }
+
+    /// Marks the supervisor as shutting down and cancels any in-flight model load immediately.
+    pub fn request_shutdown(&self) -> bool {
+        self.shutting_down.store(true, Ordering::Release);
+        self.cancel_active_load()
+    }
+
+    /// Resets WDDM calibration overrides, clean-run counters, and baseline speeds.
+    /// When `model_id` is `Some(id)`, removes entries for `id` (and its architecture key if known).
+    pub fn reset_calibration(&self, model_id: Option<&str>) -> CalibrationResetReport {
+        let cfg = &self.config.wddm_guard;
+        match model_id {
+            None => {
+                let (ov_count, base_count) = self
+                    .calibration
+                    .lock()
+                    .map(|mut store| {
+                        let counts = store.reset_all();
+                        store.save_atomic(cfg.calibration_file.as_deref());
+                        counts
+                    })
+                    .unwrap_or((0, 0));
+                if let Ok(mut rt) = self.runtime.write() {
+                    rt.telemetry.baseline_gen_tok_s = None;
+                    rt.telemetry.speed_drop_streak = 0;
+                }
+                info!(
+                    removed_overrides = ov_count,
+                    removed_baselines = base_count,
+                    "reset all WDDM calibration data"
+                );
+                CalibrationResetReport {
+                    scope: "all".to_string(),
+                    model: None,
+                    removed_overrides_keys: if ov_count > 0 {
+                        vec![format!("* ({ov_count})")]
+                    } else {
+                        Vec::new()
+                    },
+                    removed_baseline_keys: if base_count > 0 {
+                        vec![format!("* ({base_count})")]
+                    } else {
+                        Vec::new()
+                    },
+                    calibration_overrides_mb: self.calibration_snapshot(),
+                }
+            }
+            Some(id) => {
+                let active_arch = self.runtime.read().ok().and_then(|rt| {
+                    rt.active_entry
+                        .as_ref()
+                        .filter(|e| e.model_id == id)
+                        .map(|e| e.architecture.clone())
+                });
+                let arch_key = active_arch.or_else(|| {
+                    self.models
+                        .get(id)
+                        .and_then(|p| self.metadata_loader.load(&p.path).ok())
+                        .map(|m| m.architecture)
+                });
+                let (removed_overrides_keys, removed_baseline_keys) = self
+                    .calibration
+                    .lock()
+                    .map(|mut store| {
+                        let removed = store.reset_key(id, arch_key.as_deref());
+                        store.save_atomic(cfg.calibration_file.as_deref());
+                        removed
+                    })
+                    .unwrap_or_default();
+                if let Ok(mut rt) = self.runtime.write() {
+                    if rt
+                        .active_entry
+                        .as_ref()
+                        .is_some_and(|e| e.model_id == id)
+                    {
+                        rt.telemetry.baseline_gen_tok_s = None;
+                        rt.telemetry.speed_drop_streak = 0;
+                    }
+                }
+                info!(
+                    model = %id,
+                    arch = ?arch_key,
+                    removed_overrides = ?removed_overrides_keys,
+                    removed_baselines = ?removed_baseline_keys,
+                    "reset WDDM calibration data for model"
+                );
+                CalibrationResetReport {
+                    scope: "model".to_string(),
+                    model: Some(id.to_string()),
+                    removed_overrides_keys,
+                    removed_baseline_keys,
+                    calibration_overrides_mb: self.calibration_snapshot(),
+                }
+            }
+        }
+    }
+
+    fn record_clean_run_for_entry(&self, entry: &ActiveModelEntry) {
+        if !self.config.wddm_guard.enabled {
+            return;
+        }
+        if entry.spillover_suspected.load(Ordering::Acquire) {
+            return;
+        }
+        if entry.clean_run_recorded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cfg = &self.config.wddm_guard;
+        let outcome = self.calibration.lock().ok().map(|mut store| {
+            let res = store.record_clean_run(&entry.architecture, cfg);
+            if res.0 {
+                store.save_atomic(cfg.calibration_file.as_deref());
+            }
+            res
+        });
+        if let Some((true, Some(new_extra))) = outcome {
+            info!(
+                model = %entry.model_id,
+                arch = %entry.architecture,
+                new_extra_reserve_mb = new_extra,
+                "WDDM calibration reserve decayed after clean sessions"
+            );
+        }
     }
 
     pub fn game_lock_status(&self) -> GameLockStatus {
@@ -1487,6 +1780,13 @@ impl Supervisor {
             .cloned()
             .ok_or_else(|| SupervisorError::ModelNotFound(model_id.to_string()))?;
 
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::Cancelled {
+                model_id: model_id.to_string(),
+                reason: "orchestrator is shutting down".to_string(),
+            });
+        }
+
         self.reconcile_expired_lock_if_needed();
         self.check_lock_for_acquire(force_load)?;
 
@@ -1505,6 +1805,13 @@ impl Supervisor {
 
         // Slow path: serialize model load/switch transitions.
         let _switch_guard = self.switch_lock.lock().await;
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::Cancelled {
+                model_id: model_id.to_string(),
+                reason: "orchestrator is shutting down".to_string(),
+            });
+        }
 
         self.reconcile_expired_lock_if_needed();
         self.check_lock_for_acquire(force_load)?;
@@ -1589,8 +1896,7 @@ impl Supervisor {
 
         // 2. Drain active requests on old model, stop it, and wait for VRAM to settle.
         if let Some(old) = old_entry {
-            self.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&old)));
-            old.switching_out.store(true, Ordering::Release);
+            let mut switching_guard = SwitchingOutGuard::arm(self, Arc::clone(&old));
             wait_for_drain(&old).await;
 
             {
@@ -1599,13 +1905,24 @@ impl Supervisor {
                     w.take();
                 }
             }
-            info!(model = %old.model_id, "unloading previous model before switch");
-            stop_entry(&old).await;
-            self.set_phase(RuntimePhase::Idle, None);
+            switching_guard.disarm();
+            {
+                let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&old));
+                info!(model = %old.model_id, "unloading previous model before switch");
+                stop_entry(&old).await;
+                self.record_clean_run_for_entry(&old);
+            }
 
             if let Some(expected_free) = expected_free_after_stop {
                 self.wait_for_vram_settle(expected_free).await;
             }
+        }
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::Cancelled {
+                model_id: model_id.to_string(),
+                reason: "orchestrator is shutting down".to_string(),
+            });
         }
 
         // 3. Recompute final plan on real live free VRAM (reclaimable = 0).
@@ -1662,8 +1979,8 @@ impl Supervisor {
             visible_gpu_index: self.visible_gpu_env(),
         };
 
-        // Atomically verify lock state and install the cancel channel so no Game Lock trigger
-        // can slip between the check and the start call.
+        // Atomically verify shutdown/lock state and install the cancel channel so no Game Lock
+        // or shutdown signal can slip between the check and the start call.
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
             let now = Instant::now();
@@ -1671,6 +1988,12 @@ impl Supervisor {
                 .runtime
                 .write()
                 .map_err(|_| SupervisorError::GpuError("runtime state lock poisoned".into()))?;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(SupervisorError::Cancelled {
+                    model_id: model_id.to_string(),
+                    reason: "orchestrator is shutting down".to_string(),
+                });
+            }
             if let Err(block) =
                 rt.game_lock
                     .check_acquire(now, force_load, self.config.auto_yield.allow_force_header)
@@ -1682,6 +2005,9 @@ impl Supervisor {
             }
             rt.phase = RuntimePhase::Loading;
         }
+        // Declare `loading_guard` before `cancel_guard` so drop clears `load_cancel_tx` first,
+        // then resets `phase` from `Loading` back to `Idle` on early return, cancel, or panic.
+        let mut loading_guard = LoadingPhaseGuard::arm(self);
         let cancel_guard = CancelSlotGuard {
             slot: &self.load_cancel_tx,
         };
@@ -1693,7 +2019,7 @@ impl Supervisor {
             }
             Err(SupervisorError::Cancelled { model_id, reason }) => {
                 drop(cancel_guard);
-                self.set_phase(RuntimePhase::Idle, None);
+                drop(loading_guard);
                 if let Err(block) = self.runtime.read().ok().map_or(Ok(()), |rt| {
                     rt.game_lock.check_acquire(
                         Instant::now(),
@@ -1707,7 +2033,7 @@ impl Supervisor {
             }
             Err(e) => {
                 drop(cancel_guard);
-                self.set_phase(RuntimePhase::Idle, None);
+                drop(loading_guard);
                 return Err(e);
             }
         };
@@ -1730,6 +2056,7 @@ impl Supervisor {
             actual_vram_bytes: Arc::new(AtomicU64::new(0)),
             has_actual_vram: Arc::new(AtomicBool::new(false)),
             spillover_suspected: Arc::new(AtomicBool::new(false)),
+            clean_run_recorded: Arc::new(AtomicBool::new(false)),
             first_request_checked: Arc::new(AtomicBool::new(false)),
             active_requests: Arc::new(AtomicUsize::new(0)),
             last_finished_ms: Arc::new(AtomicU64::new(self.now_ms())),
@@ -1750,6 +2077,7 @@ impl Supervisor {
             *w = Some(Arc::clone(&entry));
         }
         self.set_phase(RuntimePhase::Ready, Some(entry));
+        loading_guard.disarm();
         Ok(lease)
     }
 
@@ -1872,10 +2200,10 @@ impl Supervisor {
             w.take()
         };
         if let Some(entry) = to_stop {
-            self.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&entry)));
+            let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&entry));
             info!(model = %entry.model_id, "Auto-Yield unloading model");
             stop_entry(&entry).await;
-            self.set_phase(RuntimePhase::Idle, None);
+            self.record_clean_run_for_entry(&entry);
             return true;
         }
         false
@@ -2071,8 +2399,7 @@ impl Supervisor {
             };
         };
 
-        self.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&entry)));
-        entry.switching_out.store(true, Ordering::Release);
+        let mut switching_guard = SwitchingOutGuard::arm(self, Arc::clone(&entry));
         if !force {
             wait_for_drain(&entry).await;
         }
@@ -2082,10 +2409,14 @@ impl Supervisor {
                 w.take();
             }
         }
+        switching_guard.disarm();
         let model_name = entry.model_id.clone();
-        info!(model = %model_name, force, "manual unload requested");
-        stop_entry(&entry).await;
-        self.set_phase(RuntimePhase::Idle, None);
+        {
+            let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&entry));
+            info!(model = %model_name, force, "manual unload requested");
+            stop_entry(&entry).await;
+            self.record_clean_run_for_entry(&entry);
+        }
         UnloadReport {
             unloaded_model: Some(model_name),
             was_loaded: true,
@@ -2118,14 +2449,14 @@ impl Supervisor {
         };
 
         if let Some(entry) = to_stop {
-            self.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&entry)));
+            let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&entry));
             info!(
                 model = %entry.model_id,
                 idle_timeout_sec = self.config.server.idle_timeout_sec,
                 "unloading idle model"
             );
             stop_entry(&entry).await;
-            self.set_phase(RuntimePhase::Idle, None);
+            self.record_clean_run_for_entry(&entry);
             return true;
         }
         false
@@ -2194,18 +2525,19 @@ impl Supervisor {
         })
     }
 
-    /// Stops any active backend process during graceful shutdown.
+    /// Stops any active backend process and cancels any in-flight load during graceful shutdown.
     pub async fn shutdown(&self) {
+        self.request_shutdown();
         let _switch_guard = self.switch_lock.lock().await;
         let entry = {
             let mut w = self.active.write().await;
             w.take()
         };
         if let Some(e) = entry {
-            self.set_phase(RuntimePhase::Unloading, Some(Arc::clone(&e)));
+            let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&e));
             info!(model = %e.model_id, "shutting down active llama-server");
             stop_entry(&e).await;
-            self.set_phase(RuntimePhase::Idle, None);
+            self.record_clean_run_for_entry(&e);
         }
     }
 
@@ -2278,5 +2610,27 @@ async fn stop_entry(entry: &ActiveModelEntry) {
         if let Err(e) = running.stop().await {
             error!(model = %entry.model_id, error = %e, "error stopping backend process");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_port_in_use_errors_and_replaces_port_arg() {
+        assert!(is_port_in_use_error("couldn't bind HTTP server socket: Address already in use"));
+        assert!(is_port_in_use_error("Error: Only one usage of each socket address (10048)"));
+        assert!(is_port_in_use_error("failed to bind to 127.0.0.1:41234"));
+        assert!(!is_port_in_use_error("failed to load model: invalid GGUF magic"));
+
+        let mut args = vec![
+            "-m".to_string(),
+            "model.gguf".to_string(),
+            "--port".to_string(),
+            "40000".to_string(),
+        ];
+        assert!(replace_port_arg(&mut args, 45678));
+        assert_eq!(args[3], "45678");
     }
 }

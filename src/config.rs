@@ -123,6 +123,12 @@ pub struct WddmGuardConfig {
     /// Require this many consecutive slow completions before triggering `speed_drop`.
     #[serde(default = "default_speed_drop_consecutive")]
     pub speed_drop_consecutive: u32,
+    /// Number of clean sessions (no spillover and no speed_drop) required before decaying extra reserve.
+    #[serde(default = "default_decay_after_clean_runs")]
+    pub decay_after_clean_runs: u32,
+    /// Amount (MiB) subtracted from `extra_reserve_mb` on each decay step (removed when it reaches 0).
+    #[serde(default = "default_decay_step_mb")]
+    pub decay_step_mb: u64,
 }
 
 impl Default for WddmGuardConfig {
@@ -138,6 +144,8 @@ impl Default for WddmGuardConfig {
             speed_drop_ratio: default_speed_drop_ratio(),
             speed_drop_min_tokens: default_speed_drop_min_tokens(),
             speed_drop_consecutive: default_speed_drop_consecutive(),
+            decay_after_clean_runs: default_decay_after_clean_runs(),
+            decay_step_mb: default_decay_step_mb(),
         }
     }
 }
@@ -759,6 +767,14 @@ fn default_speed_drop_min_tokens() -> u32 {
 
 fn default_speed_drop_consecutive() -> u32 {
     2
+}
+
+fn default_decay_after_clean_runs() -> u32 {
+    5
+}
+
+fn default_decay_step_mb() -> u64 {
+    128
 }
 
 #[cfg(test)]

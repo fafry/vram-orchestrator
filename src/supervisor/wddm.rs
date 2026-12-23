@@ -82,6 +82,9 @@ pub struct CalibrationStore {
     /// Per-model EMA baseline generation speed in tokens/sec (alpha = 0.2).
     #[serde(default)]
     pub baseline_gen_tok_s: BTreeMap<String, f64>,
+    /// Consecutive clean sessions (no spillover and no speed_drop) per calibration key.
+    #[serde(default)]
+    pub clean_runs: BTreeMap<String, u32>,
 }
 
 impl CalibrationStore {
@@ -129,18 +132,89 @@ impl CalibrationStore {
         next
     }
 
-    /// Bumps the calibration reserve for `key` by `cfg.calibration_step_mb` (clamped to `max_extra_reserve_mb`)
-    /// and returns the new value.
+    /// Bumps the calibration reserve for `key` by `cfg.calibration_step_mb` (clamped to `max_extra_reserve_mb`),
+    /// resets the clean-run counter for `key` to `0`, and returns the new value.
     pub fn bump(&mut self, key: &str, cfg: &WddmGuardConfig) -> u64 {
         let current = self.extra_reserve_mb(key);
         let next = current
             .saturating_add(cfg.calibration_step_mb)
             .min(cfg.max_extra_reserve_mb);
         self.overrides_mb.insert(key.to_string(), next);
+        self.clean_runs.remove(key);
         next
     }
 
-    /// Atomically persists calibration JSON via a temporary file + rename. Errors are logged only.
+    pub fn clean_run_count(&self, key: &str) -> u32 {
+        self.clean_runs.get(key).copied().unwrap_or(0)
+    }
+
+    /// Records a clean session (no spillover and no `speed_drop`) for `key`.
+    /// When the counter reaches `cfg.decay_after_clean_runs`, subtracts `cfg.decay_step_mb`
+    /// from `overrides_mb[key]` (removing the entry when it reaches `0`) and resets the counter.
+    /// Returns `(changed, decayed_to)` where `changed` indicates the store should be persisted
+    /// and `decayed_to` is `Some(new_extra_mb)` when a decay step occurred.
+    pub fn record_clean_run(&mut self, key: &str, cfg: &WddmGuardConfig) -> (bool, Option<u64>) {
+        let current = self.extra_reserve_mb(key);
+        if current == 0 {
+            let removed = self.clean_runs.remove(key).is_some();
+            return (removed, None);
+        }
+        if cfg.decay_after_clean_runs == 0 || cfg.decay_step_mb == 0 {
+            return (false, None);
+        }
+        let next_count = self.clean_run_count(key).saturating_add(1);
+        if next_count >= cfg.decay_after_clean_runs {
+            let next_reserve = current.saturating_sub(cfg.decay_step_mb);
+            self.clean_runs.remove(key);
+            if next_reserve == 0 {
+                self.overrides_mb.remove(key);
+            } else {
+                self.overrides_mb.insert(key.to_string(), next_reserve);
+            }
+            (true, Some(next_reserve))
+        } else {
+            self.clean_runs.insert(key.to_string(), next_count);
+            (true, None)
+        }
+    }
+
+    /// Clears all calibration overrides, clean-run counters, and baseline speeds.
+    pub fn reset_all(&mut self) -> (usize, usize) {
+        let removed_overrides = self.overrides_mb.len();
+        let removed_baselines = self.baseline_gen_tok_s.len();
+        self.overrides_mb.clear();
+        self.baseline_gen_tok_s.clear();
+        self.clean_runs.clear();
+        (removed_overrides, removed_baselines)
+    }
+
+    /// Clears calibration entries for a specific key (and optionally an architecture alias).
+    pub fn reset_key(&mut self, key: &str, arch_key: Option<&str>) -> (Vec<String>, Vec<String>) {
+        let mut removed_overrides = Vec::new();
+        let mut removed_baselines = Vec::new();
+
+        if self.overrides_mb.remove(key).is_some() {
+            removed_overrides.push(key.to_string());
+        }
+        self.clean_runs.remove(key);
+        if self.baseline_gen_tok_s.remove(key).is_some() {
+            removed_baselines.push(key.to_string());
+        }
+
+        if let Some(arch) = arch_key {
+            if arch != key {
+                if self.overrides_mb.remove(arch).is_some() {
+                    removed_overrides.push(arch.to_string());
+                }
+                self.clean_runs.remove(arch);
+            }
+        }
+        (removed_overrides, removed_baselines)
+    }
+
+    /// Atomically persists calibration JSON via a temporary file + rename.
+    /// Retries `PermissionDenied` up to 3 attempts (50 ms pause) for transient Windows AV/indexer locks.
+    /// Errors are logged only.
     pub fn save_atomic(&self, path: Option<&Path>) {
         let Some(p) = path else {
             return;
@@ -165,7 +239,31 @@ impl CalibrationStore {
             warn!(tmp = %tmp.display(), error = %e, "failed to write temp calibration file");
             return;
         }
-        if let Err(e) = std::fs::rename(&tmp, p) {
+        let mut last_err = None;
+        for attempt in 0..3 {
+            match std::fs::rename(&tmp, p) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
+                    warn!(
+                        tmp = %tmp.display(),
+                        dst = %p.display(),
+                        attempt = attempt + 1,
+                        error = %e,
+                        "calibration rename hit PermissionDenied; retrying after 50ms"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
             warn!(tmp = %tmp.display(), dst = %p.display(), error = %e, "failed to atomically rename calibration file");
             let _ = std::fs::remove_file(&tmp);
         }
@@ -247,5 +345,74 @@ mod tests {
         store.save_atomic(Some(&file));
         let reloaded = CalibrationStore::load(Some(&file));
         assert!((reloaded.baseline_gen_tok_s("qwen4").unwrap() - 48.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn repeated_atomic_overwrite_succeeds_and_leaves_no_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vram_calibration.json");
+        let tmp = file.with_extension("json.tmp");
+        let cfg = WddmGuardConfig {
+            calibration_step_mb: 128,
+            max_extra_reserve_mb: 2048,
+            calibration_file: Some(file.clone()),
+            ..Default::default()
+        };
+
+        let mut store = CalibrationStore::default();
+        for i in 1..=5 {
+            assert_eq!(store.bump("qwen4exp", &cfg), i * 128);
+            store.update_baseline("qwen4", 50.0 + i as f64);
+            store.save_atomic(Some(&file));
+            assert!(file.exists(), "target calibration file must exist after overwrite #{i}");
+            assert!(!tmp.exists(), "temp file must be removed after rename #{i}");
+        }
+
+        let reloaded = CalibrationStore::load(Some(&file));
+        assert_eq!(reloaded.extra_reserve_mb("qwen4exp"), 5 * 128);
+        assert!(reloaded.baseline_gen_tok_s("qwen4").is_some());
+    }
+
+    #[test]
+    fn decays_extra_reserve_after_clean_runs_and_resets_counter_on_bump() {
+        let cfg = WddmGuardConfig {
+            calibration_step_mb: 256,
+            max_extra_reserve_mb: 1024,
+            decay_after_clean_runs: 3,
+            decay_step_mb: 128,
+            ..Default::default()
+        };
+
+        let mut store = CalibrationStore::default();
+        assert_eq!(store.bump("qwen4exp", &cfg), 256);
+        assert_eq!(store.clean_run_count("qwen4exp"), 0);
+
+        // Two clean runs do not decay yet.
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.clean_run_count("qwen4exp"), 2);
+        assert_eq!(store.extra_reserve_mb("qwen4exp"), 256);
+
+        // Any bump resets the clean-run counter to 0.
+        assert_eq!(store.bump("qwen4exp", &cfg), 512);
+        assert_eq!(store.clean_run_count("qwen4exp"), 0);
+
+        // Three clean runs drop 512 -> 384.
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, Some(384)));
+        assert_eq!(store.extra_reserve_mb("qwen4exp"), 384);
+        assert_eq!(store.clean_run_count("qwen4exp"), 0);
+
+        // Decay all the way to 0 removes the entry from overrides_mb.
+        store.overrides_mb.insert("qwen4exp".into(), 100);
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, None));
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (true, Some(0)));
+        assert!(!store.overrides_mb.contains_key("qwen4exp"));
+        assert!(!store.clean_runs.contains_key("qwen4exp"));
+
+        // Further clean runs at 0 are no-ops.
+        assert_eq!(store.record_clean_run("qwen4exp", &cfg), (false, None));
     }
 }

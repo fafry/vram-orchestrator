@@ -94,7 +94,7 @@ See [`config.example.toml`](config.example.toml) for a fully commented template.
 - `[backends]` — named backend executables, e.g. `llama_cpp` and optional `ik_llama`.
 - `[solver]` — optional `gpu_index` (`None` = auto-pick max VRAM GPU), `strict_gpu`, `safety_margin_mb` (alias `vram_reserve_mb`), `cuda_overhead_mb`, `kv_cache_preferences` (`["f16", "q8_0", "q4_0"]`), `target_context` (`desired_ctx`), `min_context` (`min_ctx`), `max_context`, `parallel`, `allow_moe_cpu_offload`, `allow_embedding_cpu_offload`.
 - `[auto_yield]` — `enabled`, `poll_interval_sec`, `min_free_vram_mb` (keep below `solver.safety_margin_mb`), `debounce_ticks`, `ignore_processes`, `lock_on_conflict`, `min_vram_mb`, `release_cooldown_sec`, `force_lock_processes`, `allow_force_header`.
-- `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`.
+- `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`, `decay_after_clean_runs` (`5`), `decay_step_mb` (`128`).
 - `[tray]` — `enabled = false` (override via `--tray` / `--no-tray`).
 - `models_dir` — optional directory for automatic `.gguf` discovery (ignores secondary shards `*-00002-of-*`, `mmproj`, `imatrix`).
 - `[[models]]` — explicit model entries (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `extra_args`). Explicit entries override auto-discovered models with the same `id`.
@@ -134,6 +134,7 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 | `POST /v1/completions` | Proxied text completions |
 | `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan`, `gpu` with `index`, `auto_yield`, `wddm_guard`, `telemetry` with `last_prompt_tok_s`/`last_gen_tok_s`/`baseline_gen_tok_s`/`speed_drop_streak`, and `game_lock`) |
 | `POST /admin/unload[?force=true]` | Graceful unload (or immediate kill with `?force=true`, also cancels mid-load) |
+| `POST /admin/calibration/reset[?model=<id>]` | Reset WDDM calibration overrides, clean-run counters, and baseline speeds (single model or all) and save `vram_calibration.json` |
 | `POST /admin/lock` | Enable manual Game Lock (optional JSON `{"minutes": 120, "reason": "Gaming"}` or query `?minutes=120&reason=...`); cancels active load and unloads model |
 | `POST /admin/unlock` | Remove manual Game Lock (returns `unlocked` or `auto_locked` if a conflicting GPU process is still running) |
 
@@ -279,7 +280,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 - `[backends]` — карта исполняемых файлов бэкендов, например `llama_cpp` и опциональный `ik_llama`.
 - `[solver]` — опциональный `gpu_index` (`None` = автовыбор GPU с макс. VRAM), `strict_gpu`, `safety_margin_mb` (алиас `vram_reserve_mb`), `cuda_overhead_mb`, `kv_cache_preferences` (`["f16", "q8_0", "q4_0"]`), `target_context` (`desired_ctx`), `min_context` (`min_ctx`), `max_context`, `parallel`, `allow_moe_cpu_offload`, `allow_embedding_cpu_offload`.
 - `[auto_yield]` — `enabled`, `poll_interval_sec`, `min_free_vram_mb` (держите ниже `solver.safety_margin_mb`), `debounce_ticks`, `ignore_processes`, `lock_on_conflict`, `min_vram_mb`, `release_cooldown_sec`, `force_lock_processes`, `allow_force_header`.
-- `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`.
+- `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`, `decay_after_clean_runs` (`5`), `decay_step_mb` (`128`).
 - `[tray]` — `enabled = false` (переопределяется флагами `--tray` / `--no-tray`).
 - `models_dir` — опциональная папка для автообнаружения `.gguf` (игнорирует не-первые шарды `*-00002-of-*`, `mmproj`, `imatrix`).
 - `[[models]]` — явный список моделей (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `extra_args`). Ручные записи имеют приоритет над автообнаружением с тем же `id`.
@@ -319,6 +320,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 | `POST /v1/completions` | Прокси для text completions |
 | `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan`, `gpu` с `index`, `auto_yield`, `wddm_guard`, `telemetry` с `last_prompt_tok_s`/`last_gen_tok_s`/`baseline_gen_tok_s`/`speed_drop_streak`, `game_lock`) |
 | `POST /admin/unload[?force=true]` | Мягкая выгрузка модели (или принудительная с `?force=true`, также отменяет загрузку mid-load) |
+| `POST /admin/calibration/reset[?model=<id>]` | Сброс калибровки WDDM, счётчиков чистых запусков и baseline скорости (для одной модели или всех) с сохранением `vram_calibration.json` |
 | `POST /admin/lock` | Включает ручной Game Lock (опциональный JSON `{"minutes": 120, "reason": "Gaming"}` или query `?minutes=120&reason=...`), отменяет загрузку и выгружает модель |
 | `POST /admin/unlock` | Снимает ручной Game Lock (возвращает `unlocked` или `auto_locked`, если конфликтующий GPU-процесс ещё запущен) |
 

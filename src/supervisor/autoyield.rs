@@ -100,7 +100,38 @@ impl ProcessInspector for SystemProcessInspector {
         out
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    fn process_name(&self, pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        linux_process_name(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn list_process_names(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else {
+                continue;
+            };
+            if !s.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(pid) = s.parse::<u32>() {
+                if let Some(name) = linux_process_name(pid) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn process_name(&self, pid: u32) -> Option<String> {
         if pid == 0 {
             return None;
@@ -114,7 +145,7 @@ impl ProcessInspector for SystemProcessInspector {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     fn list_process_names(&self) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
@@ -413,6 +444,35 @@ impl AutoYieldEvaluator {
     }
 }
 
+/// Extracts the basename from a `/proc/<pid>/exe` symlink target, stripping any trailing
+/// `" (deleted)"` suffix so binary names longer than 15 bytes are preserved intact.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn extract_linux_exe_name(target: &std::path::Path) -> Option<String> {
+    let fname = target.file_name()?.to_str()?;
+    let cleaned = fname.strip_suffix(" (deleted)").unwrap_or(fname).trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_name(pid: u32) -> Option<String> {
+    if let Ok(exe_path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        if let Some(name) = extract_linux_exe_name(&exe_path) {
+            return Some(name);
+        }
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = raw.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 pub fn unix_timestamp_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -628,5 +688,19 @@ mod tests {
         let r_game = eval.detect_conflicts_with_options(None, &vram(200), &game, &inspector, false);
         assert!(r_game.has_conflict());
         assert_eq!(r_game.triggers, vec!["game.exe"]);
+    }
+
+    #[test]
+    fn linux_exe_name_preserves_long_names_and_strips_deleted_suffix() {
+        use std::path::Path;
+        assert_eq!(
+            extract_linux_exe_name(Path::new("/usr/bin/my-very-long-game-binary-name")).as_deref(),
+            Some("my-very-long-game-binary-name")
+        );
+        assert_eq!(
+            extract_linux_exe_name(Path::new("/opt/games/cyberpunk2077_launcher (deleted)"))
+                .as_deref(),
+            Some("cyberpunk2077_launcher")
+        );
     }
 }

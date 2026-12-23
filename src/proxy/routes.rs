@@ -40,6 +40,7 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/health", get(health_handler))
         .route("/admin/status", get(admin_status_handler))
         .route("/admin/unload", post(admin_unload_handler))
+        .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
         .route("/admin/lock", post(admin_lock_handler))
         .route("/admin/unlock", post(admin_unlock_handler))
         .route("/v1/models", get(list_models_handler))
@@ -52,6 +53,12 @@ pub fn build_router(state: ProxyState) -> Router {
 struct UnloadQuery {
     #[serde(default)]
     force: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CalibrationResetQuery {
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +79,19 @@ async fn admin_unload_handler(
     Query(query): Query<UnloadQuery>,
 ) -> Json<serde_json::Value> {
     let report = state.supervisor.manual_unload(query.force).await;
+    Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+}
+
+async fn admin_calibration_reset_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<CalibrationResetQuery>,
+) -> Json<serde_json::Value> {
+    let target = query
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let report = state.supervisor.reset_calibration(target);
     Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
 
@@ -186,13 +206,27 @@ async fn proxy_completion_handler(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"));
 
-    let lease = match state
-        .supervisor
-        .acquire_with_options(model_id, force_load)
-        .await
-    {
-        Ok(l) => l,
-        Err(err) => return map_supervisor_error(err),
+    // Detach model acquisition from the HTTP request lifecycle so a client disconnect or short
+    // timeout during a cold start does not drop the load future or leave state stuck in `loading`.
+    // Game Lock, /admin/lock, /admin/unload, and graceful shutdown still cancel it via `cancel_tx`.
+    let sup = Arc::clone(&state.supervisor);
+    let model_id_owned = model_id.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = sup.acquire_with_options(&model_id_owned, force_load).await;
+        let _ = tx.send(res);
+    });
+
+    let lease = match rx.await {
+        Ok(Ok(l)) => l,
+        Ok(Err(err)) => return map_supervisor_error(err),
+        Err(_) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("background model load task exited unexpectedly for '{model_id}'"),
+            );
+        }
     };
 
     let path = uri.path();
@@ -206,7 +240,8 @@ async fn proxy_completion_handler(
         req = req.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
 
-    // Forward authorization/accept headers if present without altering the payload.
+    // Forward only the Accept header; Authorization is intentionally not forwarded to the local
+    // llama-server (reserved for orchestrator api_key authentication in v0.4.0).
     if let Some(accept) = headers.get("accept") {
         req = req.header("accept", accept);
     }

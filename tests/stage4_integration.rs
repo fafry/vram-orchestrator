@@ -284,6 +284,7 @@ async fn setup_stage4(configured_gpu: Option<u32>, gpus: Vec<VramInfo>) -> Stage
             speed_drop_ratio: 0.35,
             speed_drop_min_tokens: 32,
             speed_drop_consecutive: 2,
+            ..Default::default()
         },
         models: models.clone(),
         ..Default::default()

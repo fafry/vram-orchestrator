@@ -2,6 +2,26 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.3.1] - 2026-12-24
+
+### Fixed
+- **Detached model loading & RAII phase guards (`src/proxy/routes.rs`, `src/supervisor/process.rs`, `src/main.rs`)**:
+  - Moved `acquire_with_options` into a detached `tokio::spawn` task so HTTP client disconnects or short timeouts during slow cold starts no longer drop the load future or leave the supervisor stuck in `state = "loading"`.
+  - Added `shutting_down` + `Supervisor::request_shutdown()` wired into Axum's graceful shutdown handler so `Game Lock`, `POST /admin/lock`, `POST /admin/unload`, and server shutdown all cancel background loads immediately via `cancel_tx`.
+  - Added RAII Drop guards (`LoadingPhaseGuard`, `SwitchingOutGuard`, `UnloadingToIdleGuard`) so sudden future cancellation or panic never leaves `state = "loading"`, `state = "unloading"`, or `switching_out = true` stuck.
+- **Layer-wise KV cache in `PartialLayers` & MoE degradation priority (`src/solver.rs`)**:
+  - Updated the `PartialLayers` fallback loop to account for KV cache and recurrent state per GPU layer (matching `llama.cpp`'s reverse output-side offload order) instead of requiring full-model KV cache in VRAM upfront.
+  - Updated MoE solver priority to iterate `ctx_candidates` outside the strategy loop so preserving `target_context` (`desired_ctx`) in `PartialMoeOffload` (with preferred KV) takes precedence over shrinking context to `min_ctx` / `q4_0` solely for `AllGpu`.
+- **Linux full process names (`src/supervisor/autoyield.rs`)**: on Linux, read `/proc/<pid>/exe` via `read_link` (taking `file_name()` and stripping any trailing `" (deleted)"` suffix) with fallback to `/proc/<pid>/comm`, preventing 15-byte truncation.
+- **Port-race retry (`src/supervisor/process.rs`)**: retry up to 2 times with a new free local port if `llama-server` exits within the first 2 seconds due to a port-in-use bind error (never retries when cancelled via `cancel_rx`).
+- **Proxy comment (`src/proxy/routes.rs`)**: corrected misleading `// Forward authorization/accept headers` comment (only `Accept` is forwarded; `Authorization` is intentionally withheld pending `api_key` support in `v0.4.0`).
+
+### Added
+- **WDDM calibration decay & manual reset (`src/config.rs`, `src/supervisor/wddm.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`)**:
+  - Added optional `[wddm_guard]` fields with `#[serde(default)]`: `decay_after_clean_runs = 5` and `decay_step_mb = 128`. Tracks consecutive clean sessions per key (reset to `0` on any `bump()`) and decays `extra_reserve_mb` down to `0` (removing the entry from `overrides_mb`).
+  - Added `POST /admin/calibration/reset` (optional `?model=<id>` clears one model and its architecture override; without it clears all `overrides_mb`, `baseline_gen_tok_s`, and `clean_runs` and persists immediately).
+  - Added up to 3 retry attempts (50 ms delay) on `std::fs::rename` `PermissionDenied` when saving `vram_calibration.json` on Windows.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

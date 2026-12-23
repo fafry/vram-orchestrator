@@ -1,6 +1,6 @@
 [package]
 name = "vram-orchestrator"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "VRAM-aware local LLM orchestrator and llama-server supervisor for 6-12 GB NVIDIA GPUs"
 license = "MIT"

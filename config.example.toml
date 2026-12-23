@@ -95,6 +95,9 @@ speed_drop_detection = true
 speed_drop_ratio = 0.35
 speed_drop_min_tokens = 32
 speed_drop_consecutive = 2
+# Gradually decay extra_reserve_mb after N clean sessions without spillover or speed_drop.
+decay_after_clean_runs = 5
+decay_step_mb = 128
 
 [tray]
 # Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).
