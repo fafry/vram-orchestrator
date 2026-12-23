@@ -40,7 +40,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $ver = $tag.TrimStart("v")
-          $text = Get-Content -LiteralPath "CHANGELOG.md" -Raw
+          $text = [System.IO.File]::ReadAllText("CHANGELOG.md", [System.Text.UTF8Encoding]::new($false))
           $pattern = "(?ms)^## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
           if ($text -match $pattern) {
             $body = $Matches[1].Trim()
