@@ -1,6 +1,6 @@
 [package]
 name = "vram-orchestrator"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "VRAM-aware local LLM orchestrator and llama-server supervisor for 6-12 GB NVIDIA GPUs"
 license = "MIT"
@@ -27,6 +27,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

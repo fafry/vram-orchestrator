@@ -2,6 +2,24 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.2.0] - 2026-12-23
+
+### Added
+- **Built-in MTP / `nextn` layer separation (`src/gguf.rs`)**: added `has_mtp`, `mtp_layer_indices`, and `mtp_bytes` (full layer footprint including attention, projections, norms, and experts). Excluded MTP layers from `moe_layer_bytes` so `total_moe_layers` reflects main MoE blocks (`40` instead of `41` on Qwen4-35B-A3B) and active MTP heads are never overridden to CPU via `-ot`.
+- **Host RAM & CPU telemetry (`src/host.rs`)**: added `HostTelemetry` (`RealHostTelemetry` via `GlobalMemoryStatusEx` + `GetLogicalProcessorInformationEx` on Windows and `/proc/meminfo` + sysfs topology on Unix; zero extra DLLs) and `MockHostTelemetry`.
+- **Solver v2 MoE strategies & MTP budgeting (`src/config.rs`, `src/solver.rs`)**:
+  - `moe_strategy = "auto" | "static_partial" | "dynamic_cache" | "hybrid"` (`auto` defaults to `static_partial`).
+  - `moe_cache_cpu_share`, `moe_cache_mib`, `enable_mtp = "auto" | "on" | "off"`, `mtp_draft_n_max = 3`, `auto_threads = true`, and manual `threads` / `threads_batch` (all configurable globally and per model).
+  - `enable_mtp = "auto"` enables MTP **only when `cpu_moe_layers == 0`** (avoids draft verification overhead on CPU-offloaded MoE layers; `"on"` still forces MTP).
+  - Auto CPU thread tuning: `-tb = max(physical_cores, logical_cores - 2)` and `-t = min(tb, physical_cores + smt_bonus)` (`-t 8 -tb 10` on 6C/12T).
+  - Host RAM Guard: computes `host_offload_bytes`, `host_active_moe_bytes`, `available_ram_bytes`, and `ram_warning` (thresholds `> available_ram` and `> 1.2x available_ram`).
+- **Telemetry & CLI output (`src/main.rs`, `src/supervisor/process.rs`)**: exposed `mtp_enabled`, `mtp_draft_n_max`, `moe_cache_mib`, `moe_cache_cpu_share`, `threads`, `threads_batch`, `host_offload_mb`, `available_ram_mb`, and `ram_warning` in `dry-run` and `GET /admin/status`.
+
+### Benchmarks (RTX 3080 Ti 12 GB, 16 GB RAM, 6C/12T CPU, `32k` ctx)
+- `UD-IQ2_XS` (`f16` KV, `29/41` MoE GPU) vs `UD-Q3_K_XL` (`q8_0` KV, `19/40` MoE GPU): warm prefill `486.88` vs `263.86 tok/s`, warm gen `58.76` vs `41.46–46.41 tok/s`.
+- 4-way test on `UD-Q3_K_XL` (`q8_0` KV): `static_partial` (MTP off) beat `static_partial` (MTP on), `dynamic_cache` (`share=0.50/0.95`), and `hybrid` (`share=0.50`) — **3.9×–9.6× faster prefill** and lowest SSD paging (`PageReads/sec = 1445.9` avg).
+- Thread sweep on `UD-Q3_K_XL` (`static_partial`, MTP off): `-t 8 -tb 10` (**`274.93` prefill / `46.41` gen**) outperformed default (`176.79 / 45.97`) and `-t 6 -tb 10` (`259.23 / 45.07`).
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

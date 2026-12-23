@@ -299,6 +299,13 @@ async fn main() -> Result<()> {
             if model.moe_expert_bytes > 0 {
                 println!("  MoE experts:      {}", fmt_mib(model.moe_expert_bytes));
             }
+            if model.has_mtp {
+                println!(
+                    "  MTP / nextn:      {} (layers {:?})",
+                    fmt_mib(model.mtp_bytes),
+                    model.mtp_layer_indices
+                );
+            }
             println!("  Token embd:       {}", fmt_mib(model.token_embd_bytes));
             if model.per_layer_embd_bytes > 0 {
                 println!(
@@ -335,6 +342,17 @@ async fn main() -> Result<()> {
                     gpu_moe_layers,
                     total_moe_layers,
                 } => format!("PartialMoeOffload ({gpu_moe_layers}/{total_moe_layers} MoE layers GPU)"),
+                OffloadStrategy::MoeDynamicCache {
+                    cache_mib,
+                    total_moe_layers,
+                } => format!("MoeDynamicCache ({total_moe_layers} CPU MoE + {cache_mib} MiB cache)"),
+                OffloadStrategy::HybridMoeCache {
+                    gpu_moe_layers,
+                    total_moe_layers,
+                    cache_mib,
+                } => format!(
+                    "HybridMoeCache ({gpu_moe_layers}/{total_moe_layers} static GPU + {cache_mib} MiB cache)"
+                ),
                 OffloadStrategy::MoeExpertsCpu => "MoeExpertsCpu".to_string(),
                 OffloadStrategy::MoeAndPerLayerEmbdCpu => "MoeAndPerLayerEmbdCpu".to_string(),
                 OffloadStrategy::PartialLayers {
@@ -369,6 +387,29 @@ async fn main() -> Result<()> {
                     res.cpu_moe_bytes as f64 / MIB as f64
                 );
             }
+            if let Some(cache_mib) = res.moe_cache_mib {
+                println!(
+                    "  MoE GPU cache:    {} MiB (cpu-share {:.2})",
+                    cache_mib,
+                    res.moe_cache_cpu_share.unwrap_or(0.5)
+                );
+            }
+            if res.mtp_enabled {
+                println!(
+                    "  MTP speculative:  on (n_max={})",
+                    res.mtp_draft_n_max.unwrap_or(0)
+                );
+            } else {
+                println!("  MTP speculative:  off");
+            }
+            if let (Some(t), Some(tb)) = (res.threads, res.threads_batch) {
+                println!("  CPU threads:      -t {} / -tb {}", t, tb);
+            }
+            println!(
+                "  Host RAM offload: {:.1} MiB (avail {:.1} MiB)",
+                res.host_offload_bytes as f64 / MIB as f64,
+                res.available_ram_bytes as f64 / MIB as f64
+            );
             println!("  Batch (-b / -ub): {} / {}", res.batch_size, res.ubatch_size);
             if !res.override_tensors.is_empty() {
                 println!("  Tensor overrides: {}", res.override_tensors.join(","));

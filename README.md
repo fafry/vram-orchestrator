@@ -17,8 +17,8 @@ On Windows with 6–12 GB VRAM GPUs, naive local LLM launchers (like default Oll
 
 ## Key Features
 
-- **Fast GGUF v2/v3 header parser** — reads metadata and tensor sizes without loading the tokenizer vocabulary into RAM (using `BufReader::seek_relative`). Handles multi-shard split `.gguf` sets, hybrid attention/recurrent layers, explicit `key_length`/`value_length`, per-layer MoE expert accounting (`moe_layer_bytes` via `blk.<N>.ffn_.*_exps.weight`), and full `ggml_type` block sizes.
-- **VRAM Budget Solver (`PartialMoeOffload`)** — block-accurate KV cache sizing (`f16`, `q8_0`, `q4_0`), recurrent/SSM state reserve, large-vocab and long-context compute buffer adjustments, enforced `-fa on` for RTX 20–30, explicit `-np 1`, nonlinear partial dense offload, and draft-model compatibility checks (`tokenizer.ggml.model` + `vocab_size`). For MoE models, prioritizes offloading the nearly-free `per_layer_token_embd` table to RAM first (`PerLayerEmbdCpu`), then greedily fills remaining free VRAM with `blk.<N>` routed expert layers bottom-up (with an extra `+256 MiB` buffer) and generates an exact `-ot` regex paired with `-ngl 999`.
+- **Fast GGUF v2/v3 header parser** — reads metadata and tensor sizes without loading the tokenizer vocabulary into RAM (using `BufReader::seek_relative`). Handles multi-shard split `.gguf` sets, hybrid attention/recurrent layers, explicit `key_length`/`value_length`, per-layer MoE expert accounting (`moe_layer_bytes` via `blk.<N>.ffn_.*_exps.weight`), built-in **MTP / `nextn` layer separation** (`has_mtp`, `mtp_layer_indices`, `mtp_bytes` excluded from `moe_layer_bytes`), and full `ggml_type` block sizes.
+- **VRAM Budget Solver v2** — block-accurate KV cache sizing (`f16`, `q8_0`, `q4_0`), recurrent/SSM state reserve, large-vocab and long-context compute buffer adjustments, enforced `-fa on` for RTX 20–30, explicit `-np 1`, nonlinear partial dense offload, draft-model compatibility checks (`tokenizer.ggml.model` + `vocab_size`), and **HostTelemetry + Host RAM Guard** (`host_offload_bytes`, `available_ram_bytes`, `ram_warning`, auto `-t` / `-tb` threads). For MoE models, prioritizes offloading `per_layer_token_embd` first (`PerLayerEmbdCpu`), then supports **`static_partial`** (default for `auto` — greedy bottom-up `blk.<N>` fill + `+256 MiB` buffer), **`dynamic_cache`** (`--moe-cache-mib` + `--moe-cache-cpu-share`), and **`hybrid`** (~50/50 split). Built-in MTP (`--spec-type draft-mtp`) is enabled in `auto` only when all MoE layers fit on GPU (`cpu_moe_layers == 0`).
 - **Fail-Fast hot-swap & double-checked locking** — dry-checks incoming models with `reclaimable_vram_bytes` before stopping the active model; rejects impossible `strict_gpu` requests (`507`) without killing your working server.
 - **Windows Job Object (`KILL_ON_JOB_CLOSE`)** — child `llama-server.exe` processes are bound to a Job Object and spawned with `CREATE_NO_WINDOW`, guaranteeing instant cleanup even on `taskkill /F`. (Uses `SIGTERM` → `SIGKILL` on Unix.)
 - **Auto-Yield for games & 3D apps** — polls NVML graphics processes (including Windows WDDM `UsedGpuMemory::Unavailable` entries) with case-insensitive `ignore_processes` and `debounce_ticks` hysteresis. Defers unloading via `yield_pending` while an SSE stream is active.
@@ -49,6 +49,27 @@ Same **RTX 3080 Ti (12 GB VRAM)** and **Qwen4-35B-A3B (`UD-IQ2_XS`, 32k `f16` KV
 | **`PartialMoeOffload` (v0.1.1)** | **`30 / 41`** | **`10346 MiB`** | **`526.70`** (`2.49×`) / `279.06 tok/s` | **`62.18`** (`2.38×`) / `50.14 tok/s` |
 
 VRAM accuracy check: adding 30 MoE expert layers predicted `+7092.0 MiB` and consumed **`+7068.6 MiB`** (`99.67%` accuracy), leaving **`1123 MiB` free VRAM** with `WDDM spillover = false`.
+
+### Solver v2 Benchmarks: `UD-IQ2_XS` vs `UD-Q3_K_XL` & 4-Way Strategy Matrix (v0.2.0)
+
+Same **RTX 3080 Ti (12 GB VRAM)** + **16 GB RAM (6C/12T CPU)**, `32k` context, `cache_prompt = false`, `temperature = 0.0`, `seed = 42`, `max_tokens = 256` (1 warmup + 2 runs):
+
+| Model / Config | MoE GPU / Cache | MTP / Threads | Actual VRAM (`free`) | Prefill (R1 / R2) | Gen (R1 / R2) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `UD-IQ2_XS` (`f16` KV, 23.3 GiB) | `29/41` / — | off / default | `9851 MiB` (`1200`) | `27.12` / **`486.88 tok/s`** | `37.22` / **`58.76 tok/s`** |
+| `UD-Q3_K_XL` (`f16` KV, 29.4 GiB) | `18/41` / — | off / default | `10276 MiB` (`948`) | `11.42` / `253.42 tok/s` | `21.76` / `41.81 tok/s` |
+| `UD-Q3_K_XL` (`q8_0` KV, v0.1.1) | `19/41` / — | off / default | `10127 MiB` (`1122`) | `11.43` / `262.53 tok/s` | `23.48` / `45.22 tok/s` |
+| **A**: `static_partial` (MTP off) | **`19/40`** / — | off / `-t 6 -tb 10` | `10212 MiB` (`1227`) | `7.93` / **`263.86 tok/s`** | `24.02` / **`41.46 tok/s`** |
+| **B**: `static_partial` (MTP on) | `18/40` / — | `on (n=3)` / `-t 6 -tb 10` | `10533 MiB` (`926`) | `9.57` / `162.48 tok/s` | `16.99` / `34.02 tok/s` |
+| **C**: `dynamic_cache` (`share=0.95`) | `0/40` / `6528 MiB` | `on (n=3)` / `-t 6 -tb 10` | `10588 MiB` (`827`) | `5.66` / `49.27 tok/s` | `15.25` / `37.70 tok/s` |
+| **D**: `hybrid` (`share=0.50`) | `8/40` / `3520 MiB` | `on (n=3)` / `-t 6 -tb 10` | `10280 MiB` (`984`) | `6.23` / `67.43 tok/s` | `25.89` / `25.36 tok/s` |
+
+CPU thread sweep on `UD-Q3_K_XL` (`static_partial`, MTP off, `q8_0` KV): default `176.79 / 45.97 tok/s`, `-t 6 -tb 10` `259.23 / 45.07 tok/s`, **`-t 8 -tb 10` `274.93 / 46.41 tok/s`** (warm prefill / gen).
+
+**Why `auto` defaults to `static_partial` with MTP off on CPU-offloaded MoE (12 GB VRAM + 16 GB RAM):**
+- **Prefill is 3.9×–9.6× faster** than `--moe-cache-mib` (`263.86` vs `67.43` `hybrid` / `49.27` `C2` / `27.45` `C1` tok/s), because prompt batches do not thrash the dynamic expert cache across all 40 layers.
+- **Disabling MTP on CPU-offloaded MoE avoids multiplying CPU traffic**: verifying 3 drafted tokens runs batched matmuls through 22 CPU-offloaded layers at ~44% acceptance, slowing both prefill (`263.86 → 162.48`) and decode (`41.46 → 34.02 tok/s`).
+- Zero WDDM spillover occurred across all runs (`827–1227 MiB` free VRAM).
 
 ## Quick Start
 
@@ -81,7 +102,7 @@ See [`config.example.toml`](config.example.toml) for a fully commented template.
 Global option: `--config <path>`
 
 ### `dry-run <path>`
-Parses a `.gguf` file (or folder), queries NVML (or simulated VRAM), prints the memory breakdown (including `gpu_moe_layers` / `total_moe_layers` and `gpu_moe_bytes` / `cpu_moe_bytes` for MoE models), and outputs the exact `llama-server` command.
+Parses a `.gguf` file (or folder), queries NVML and host RAM/CPU telemetry, prints the memory breakdown (including `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, and `host_offload_bytes` vs `available_ram_bytes`), and outputs the exact `llama-server` command.
 
 Useful flags:
 - `--gpu <index>` — override GPU index
@@ -106,7 +127,7 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 | `GET /v1/models` | OpenAI-format list of configured/discovered models |
 | `POST /v1/chat/completions` | Proxied chat completions (lazy load, hot-swap, streaming SSE, client-disconnect cancellation) |
 | `POST /v1/completions` | Proxied text completions |
-| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan` with `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `gpu`, `auto_yield`, `wddm_guard`) |
+| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan` with `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `mtp_enabled`, `mtp_draft_n_max`, `moe_cache_mib`, `moe_cache_cpu_share`, `threads`, `threads_batch`, `host_offload_mb`, `available_ram_mb`, `ram_warning`, `gpu`, `auto_yield`, `wddm_guard`) |
 | `POST /admin/unload[?force=true]` | Graceful unload (or immediate kill with `?force=true`) |
 
 Point any OpenAI-compatible client (IDE agent, Python `openai` SDK, etc.) at:
@@ -174,8 +195,8 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 ## Ключевые возможности
 
-- **Быстрый парсер GGUF v2/v3** — читает метаданные и размеры тензоров без загрузки словаря токенов в RAM (`BufReader::seek_relative`). Поддерживает multi-shard split `.gguf`, гибридные attention/recurrent слои, явные `key_length`/`value_length`, послойный учёт MoE-экспертов (`moe_layer_bytes` по паттерну `blk.<N>.ffn_.*_exps.weight`) и полную таблицу блоков `ggml_type`.
-- **VRAM Budget Solver (`PartialMoeOffload`)** — точный расчёт блоков KV-кэша (`f16`, `q8_0`, `q4_0`), резерв под SSM/recurrent state и compute buffer (большие словари и длинный контекст), обязательный `-fa on` для RTX 20–30, явный `-np 1`, нелинейный частичный `-ngl` для Dense-моделей и проверка совместимости draft-модели (`tokenizer.ggml.model` + `vocab_size`). Для MoE-моделей сначала выгружает почти бесплатную на CPU таблицу `per_layer_token_embd` (`PerLayerEmbdCpu`), затем жадно дозаполняет свободную VRAM слоями `blk.<N>` снизу вверх (с дополнительным запасом `+256 MiB`) и автоматически формирует `-ot` вместе с `-ngl 999`.
+- **Быстрый парсер GGUF v2/v3** — читает метаданные и размеры тензоров без загрузки словаря токенов в RAM (`BufReader::seek_relative`). Поддерживает multi-shard split `.gguf`, гибридные attention/recurrent слои, явные `key_length`/`value_length`, послойный учёт MoE-экспертов (`moe_layer_bytes` по паттерну `blk.<N>.ffn_.*_exps.weight`), отделение встроенных **MTP / `nextn`-слоёв** (`has_mtp`, `mtp_layer_indices`, `mtp_bytes` исключены из `moe_layer_bytes`) и полную таблицу блоков `ggml_type`.
+- **VRAM Budget Solver v2** — точный расчёт блоков KV-кэша (`f16`, `q8_0`, `q4_0`), резерв под SSM/recurrent state и compute buffer (большие словари и длинный контекст), обязательный `-fa on` для RTX 20–30, явный `-np 1`, нелинейный частичный `-ngl` для Dense-моделей, проверка совместимости draft-модели (`tokenizer.ggml.model` + `vocab_size`) и **HostTelemetry + Host RAM Guard** (`host_offload_bytes`, `available_ram_bytes`, `ram_warning`, автоподбор `-t` / `-tb`). Для MoE сначала выгружает `per_layer_token_embd` (`PerLayerEmbdCpu`), затем поддерживает **`static_partial`** (дефолт для `auto` — жадное заполнение `blk.<N>` снизу вверх + `+256 MiB` буфер), **`dynamic_cache`** (`--moe-cache-mib` + `--moe-cache-cpu-share`) и **`hybrid`** (~50/50). В `enable_mtp = "auto"` встроенный MTP (`draft-mtp`) включается только при `cpu_moe_layers == 0`.
 - **Fail-Fast hot-swap и double-checked locking** — перед остановкой текущей модели прогоняет dry-check с `reclaimable_vram_bytes`. Если новая модель не влезает при `strict_gpu`, возвращает `507`, не убивая работающий сервер.
 - **Windows Job Object (`KILL_ON_JOB_CLOSE`)** — дочерний `llama-server.exe` привязывается к Job Object и запускается с `CREATE_NO_WINDOW`, что гарантирует мгновенную очистку даже после `taskkill /F`. (На Unix используется `SIGTERM` → `SIGKILL`.)
 - **Auto-Yield для игр и 3D-приложений** — опрашивает графические процессы через NVML (включая WDDM `UsedGpuMemory::Unavailable`), поддерживает case-insensitive `ignore_processes` и гистерезис `debounce_ticks`. Во время активного SSE-ответа не обрывает генерацию, а выставляет `yield_pending` и выгружает модель сразу по завершении стрима.
@@ -206,6 +227,27 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 | **`PartialMoeOffload` (v0.1.1)** | **`30 / 41`** | **`10346 MiB`** | **`526.70`** (`2.49×`) / `279.06 tok/s` | **`62.18`** (`2.38×`) / `50.14 tok/s` |
 
 Точность расчёта VRAM: при добавлении 30 MoE-слоёв прогноз составил `+7092.0 MiB`, фактический прирост — **`+7068.6 MiB`** (точность `99.67%`), свободный остаток **`1123 MiB`**, `WDDM spillover = false`.
+
+### Замеры Солвера v2: `UD-IQ2_XS` vs `UD-Q3_K_XL` и тест A / B / C / D (v0.2.0)
+
+Тот же стенд **RTX 3080 Ti (12 ГБ VRAM)** + **16 ГБ RAM (6C/12T CPU)**, `32k` контекст, `cache_prompt = false`, `temperature = 0.0`, `seed = 42`, `max_tokens = 256` (1 прогрев + 2 прогона):
+
+| Модель / Конфигурация | MoE GPU / Cache | MTP / Потоки | Факт VRAM (`free`) | Prefill (R1 / R2) | Генерация (R1 / R2) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `UD-IQ2_XS` (`f16` KV, 23.3 GiB) | `29/41` / — | off / default | `9851 MiB` (`1200`) | `27.12` / **`486.88 tok/s`** | `37.22` / **`58.76 tok/s`** |
+| `UD-Q3_K_XL` (`f16` KV, 29.4 GiB) | `18/41` / — | off / default | `10276 MiB` (`948`) | `11.42` / `253.42 tok/s` | `21.76` / `41.81 tok/s` |
+| `UD-Q3_K_XL` (`q8_0` KV, v0.1.1) | `19/41` / — | off / default | `10127 MiB` (`1122`) | `11.43` / `262.53 tok/s` | `23.48` / `45.22 tok/s` |
+| **A**: `static_partial` (MTP off) | **`19/40`** / — | off / `-t 6 -tb 10` | `10212 MiB` (`1227`) | `7.93` / **`263.86 tok/s`** | `24.02` / **`41.46 tok/s`** |
+| **B**: `static_partial` (MTP on) | `18/40` / — | `on (n=3)` / `-t 6 -tb 10` | `10533 MiB` (`926`) | `9.57` / `162.48 tok/s` | `16.99` / `34.02 tok/s` |
+| **C**: `dynamic_cache` (`share=0.95`) | `0/40` / `6528 MiB` | `on (n=3)` / `-t 6 -tb 10` | `10588 MiB` (`827`) | `5.66` / `49.27 tok/s` | `15.25` / `37.70 tok/s` |
+| **D**: `hybrid` (`share=0.50`) | `8/40` / `3520 MiB` | `on (n=3)` / `-t 6 -tb 10` | `10280 MiB` (`984`) | `6.23` / `67.43 tok/s` | `25.89` / `25.36 tok/s` |
+
+Контрольный замер потоков на `UD-Q3_K_XL` (`static_partial`, MTP off, `q8_0` KV): default `176.79 / 45.97 tok/s`, `-t 6 -tb 10` `259.23 / 45.07 tok/s`, **`-t 8 -tb 10` `274.93 / 46.41 tok/s`** (тёплый prefill / генерация).
+
+**Почему в `auto` выбраны `static_partial` и отключение MTP при CPU-оффлоаде MoE (12 ГБ VRAM + 16 ГБ RAM):**
+- **Prefill быстрее в 3.9×–9.6×**, чем с `--moe-cache-mib` (`263.86` против `67.43` `hybrid` / `49.27` `C2` / `27.45` `C1` tok/s), так как батч промпта не «вымывает» динамический кэш через все 40 слоёв.
+- **Отключение MTP при CPU-оффлоаде MoE убирает лишний трафик на CPU**: проверка 3 draft-токенов гоняет батчи через 22 CPU-слоя при acceptance `~44%`, замедляя и prefill (`263.86 → 162.48`), и генерацию (`41.46 → 34.02 tok/s`).
+- Ни одного срабатывания WDDM-свопа во всех прогонах (`827–1227 MiB` свободной VRAM).
 
 ## Быстрый старт (Quick Start)
 
@@ -238,7 +280,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 Глобальный флаг: `--config <path>`
 
 ### `dry-run <path>`
-Парсит `.gguf` файл (или папку), опрашивает NVML (или симулированный объём VRAM), выводит раскладку памяти (включая `gpu_moe_layers` / `total_moe_layers` и `gpu_moe_bytes` / `cpu_moe_bytes` для MoE-моделей) и готовую команду `llama-server`.
+Парсит `.gguf` файл (или папку), опрашивает NVML и телеметрию RAM/CPU хоста, выводит раскладку памяти (включая `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, `host_offload_bytes` vs `available_ram_bytes`) и готовую команду `llama-server`.
 
 Основные флаги:
 - `--gpu <index>` — индекс видеокарты
@@ -263,7 +305,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 | `GET /v1/models` | Список доступных моделей в формате OpenAI |
 | `POST /v1/chat/completions` | Прокси для chat completions (lazy load, hot-swap, SSE-стриминг, отмена при обрыве клиента) |
 | `POST /v1/completions` | Прокси для text completions |
-| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan` с полями `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `gpu`, `auto_yield`, `wddm_guard`) |
+| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan` с полями `gpu_moe_layers`, `total_moe_layers`, `gpu_moe_bytes`, `cpu_moe_bytes`, `mtp_enabled`, `mtp_draft_n_max`, `moe_cache_mib`, `moe_cache_cpu_share`, `threads`, `threads_batch`, `host_offload_mb`, `available_ram_mb`, `ram_warning`, `gpu`, `auto_yield`, `wddm_guard`) |
 | `POST /admin/unload[?force=true]` | Мягкая выгрузка модели (или принудительная с `?force=true`) |
 
 Настройки для любого OpenAI-совместимого клиента (IDE-агент, Python `openai` SDK и т.д.):

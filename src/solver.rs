@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::{FlashAttnMode, KvCacheType, SolverConfig};
+use crate::config::{EnableMtpMode, FlashAttnMode, KvCacheType, MoeStrategy, SolverConfig};
 use crate::gguf::GgufModelInfo;
+use crate::host::{HostInfo, HostTelemetry, RealHostTelemetry};
 use crate::vram::VramInfo;
 
 pub const MIB: u64 = 1024 * 1024;
@@ -19,6 +20,14 @@ pub const MOE_FULL_GPU_NGL: u32 = 999;
 /// Extra VRAM safety buffer reserved when placing a subset of MoE expert layers on GPU
 /// (`PartialMoeOffload`) to cover CUDA graph and working buffer growth.
 pub const PARTIAL_MOE_EXTRA_BUFFER_BYTES: u64 = 256 * MIB;
+/// Extra compute/state VRAM headroom reserved when built-in MTP (`--spec-type draft-mtp`) is enabled.
+pub const MTP_EXTRA_RESERVE_BYTES: u64 = 128 * MIB;
+/// Staging buffer reserved alongside `--moe-cache-mib`.
+pub const MOE_CACHE_STAGING_BYTES: u64 = 64 * MIB;
+/// Rounding step for `--moe-cache-mib`.
+pub const MOE_CACHE_GRANULARITY_MIB: u64 = 64;
+/// Minimum useful GPU MoE cache size in MiB.
+pub const MOE_CACHE_MIN_MIB: u64 = 512;
 
 const CONTEXT_CANDIDATES: &[u32] = &[
     131072, 98304, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 6144, 4096, 2048,
@@ -31,6 +40,15 @@ pub enum OffloadStrategy {
     PartialMoeOffload {
         gpu_moe_layers: u32,
         total_moe_layers: u32,
+    },
+    MoeDynamicCache {
+        cache_mib: u64,
+        total_moe_layers: u32,
+    },
+    HybridMoeCache {
+        gpu_moe_layers: u32,
+        total_moe_layers: u32,
+        cache_mib: u64,
     },
     MoeExpertsCpu,
     MoeAndPerLayerEmbdCpu,
@@ -80,6 +98,16 @@ pub struct SolveResult {
     pub total_moe_layers: u32,
     pub gpu_moe_bytes: u64,
     pub cpu_moe_bytes: u64,
+    pub mtp_enabled: bool,
+    pub mtp_draft_n_max: Option<u32>,
+    pub moe_cache_mib: Option<u64>,
+    pub moe_cache_cpu_share: Option<f32>,
+    pub threads: Option<u32>,
+    pub threads_batch: Option<u32>,
+    pub host_offload_bytes: u64,
+    pub host_active_moe_bytes: u64,
+    pub available_ram_bytes: u64,
+    pub ram_warning: Option<String>,
     pub strict_gpu_satisfied: bool,
     pub memory: MemoryBreakdown,
     pub warnings: Vec<String>,
@@ -253,6 +281,9 @@ struct ChosenPlan {
     total_moe_layers: u32,
     gpu_moe_bytes: u64,
     cpu_moe_bytes: u64,
+    mtp_enabled: bool,
+    moe_cache_mib: Option<u64>,
+    moe_cache_cpu_share: Option<f32>,
     strict_gpu_satisfied: bool,
 }
 
@@ -299,7 +330,7 @@ fn total_moe_layer_count(model: &GgufModelInfo) -> u32 {
     }
 }
 
-struct PartialMoeBudget {
+struct MoePlanBudget {
     effective_free_vram_bytes: u64,
     safety_margin_bytes: u64,
     cuda_overhead_bytes: u64,
@@ -308,13 +339,41 @@ struct PartialMoeBudget {
     parallel: u32,
 }
 
+fn should_enable_mtp(model: &GgufModelInfo, cfg: &SolverConfig, cpu_moe_layers: u32) -> bool {
+    if !model.has_mtp {
+        return false;
+    }
+    match cfg.enable_mtp {
+        EnableMtpMode::On => true,
+        EnableMtpMode::Auto => cpu_moe_layers == 0,
+        EnableMtpMode::Off => false,
+    }
+}
+
+fn build_blk_ot_rule(cpu_layer_indices: &[u32]) -> Option<String> {
+    if cpu_layer_indices.is_empty() {
+        return None;
+    }
+    let joined = cpu_layer_indices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("|");
+    Some(format!(r"blk\.({joined})\.ffn_.*_exps\.weight$=CPU"))
+}
+
+fn round_down_cache_mib(bytes: u64) -> u64 {
+    let mib = bytes / MIB;
+    (mib / MOE_CACHE_GRANULARITY_MIB) * MOE_CACHE_GRANULARITY_MIB
+}
+
 fn build_partial_moe_plan(
     model: &GgufModelInfo,
     cfg: &SolverConfig,
     ctx: u32,
     kv: KvCacheType,
     fa: FlashAttnMode,
-    budget: &PartialMoeBudget,
+    budget: &MoePlanBudget,
 ) -> Option<ChosenPlan> {
     if !model.is_moe() || !cfg.allow_moe_cpu_offload || model.moe_layer_bytes.is_empty() {
         return None;
@@ -329,35 +388,205 @@ fn build_partial_moe_plan(
     let base_gpu_weights = model
         .total_weights_bytes
         .saturating_sub(indexed_moe_total)
+        .saturating_sub(model.mtp_bytes)
         .saturating_sub(if ple_on_cpu {
             model.per_layer_embd_bytes
         } else {
             0
         });
 
-    let compute_bytes =
+    let kv_b = kv_cache_bytes(model, kv, ctx, budget.parallel);
+    let base_compute =
         estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, budget.parallel, fa)
             .saturating_add(PARTIAL_MOE_EXTRA_BUFFER_BYTES);
-    let usable = budget
+    let usable_base = budget
         .effective_free_vram_bytes
         .saturating_sub(budget.safety_margin_bytes)
         .saturating_sub(budget.cuda_overhead_bytes)
-        .saturating_sub(compute_bytes)
+        .saturating_sub(base_compute)
         .saturating_sub(budget.draft_bytes);
-    let kv_b = kv_cache_bytes(model, kv, ctx, budget.parallel);
     let fixed_needed = base_gpu_weights
         .saturating_add(kv_b)
         .saturating_add(budget.rec_bytes);
 
-    let mut remaining = usable.checked_sub(fixed_needed)?;
+    let mut remaining = usable_base.checked_sub(fixed_needed)?;
+
+    let effective_strategy = match cfg.moe_strategy {
+        MoeStrategy::Auto => MoeStrategy::StaticPartial,
+        other => other,
+    };
+
+    // MTP reservation:
+    // - `on`: force MTP whenever it fits in VRAM (keeps blk.<mtp> out of -ot).
+    // - `auto`: enable MTP ONLY when cpu_moe_layers == 0 (all MoE experts fit on GPU).
+    // - `off`: never enable MTP.
+    let mtp_total_reserve = model.mtp_bytes.saturating_add(MTP_EXTRA_RESERVE_BYTES);
+    let wants_mtp_before_split = match (model.has_mtp, cfg.enable_mtp) {
+        (true, EnableMtpMode::On) => true,
+        (true, EnableMtpMode::Auto) => {
+            effective_strategy == MoeStrategy::StaticPartial
+                && remaining >= indexed_moe_total.saturating_add(mtp_total_reserve)
+        }
+        _ => false,
+    };
+    let mtp_enabled = if wants_mtp_before_split && remaining >= mtp_total_reserve {
+        remaining -= mtp_total_reserve;
+        true
+    } else {
+        false
+    };
+
+    let active_mtp_weights = if mtp_enabled { model.mtp_bytes } else { 0 };
+    let active_compute = if mtp_enabled {
+        base_compute.saturating_add(MTP_EXTRA_RESERVE_BYTES)
+    } else {
+        base_compute
+    };
+    let total_moe_layers = model.moe_layer_bytes.len() as u32;
+    let unindexed_moe = model.unindexed_moe_bytes();
+
+    // Dynamic cache mode: put all main MoE layers on CPU, give safe VRAM remainder to --moe-cache-mib.
+    if effective_strategy == MoeStrategy::DynamicCache {
+        let cache_avail = remaining.saturating_sub(MOE_CACHE_STAGING_BYTES);
+        let auto_mib = round_down_cache_mib(cache_avail);
+        let cache_mib = match cfg.moe_cache_mib {
+            Some(manual) => manual.min(auto_mib),
+            None => auto_mib,
+        };
+        if cache_mib >= MOE_CACHE_MIN_MIB {
+            let cpu_indices: Vec<u32> = model.moe_layer_bytes.keys().copied().collect();
+            let cpu_moe_bytes = indexed_moe_total;
+            let mut override_tensors = Vec::new();
+            if mtp_enabled && !model.mtp_layer_indices.is_empty() {
+                if let Some(rule) = build_blk_ot_rule(&cpu_indices) {
+                    override_tensors.push(rule);
+                }
+            } else {
+                override_tensors.push(r"\.ffn_.*_exps\.weight$=CPU".to_string());
+            }
+            if ple_on_cpu {
+                override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
+            }
+            let cache_bytes = cache_mib.saturating_mul(MIB);
+            let weights_gpu_bytes = base_gpu_weights
+                .saturating_add(active_mtp_weights)
+                .saturating_add(cache_bytes);
+            let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
+                model.per_layer_embd_bytes
+            } else {
+                0
+            });
+            return Some(ChosenPlan {
+                strategy: OffloadStrategy::MoeDynamicCache {
+                    cache_mib,
+                    total_moe_layers,
+                },
+                ctx_size: ctx,
+                kv_type: kv,
+                flash_attn: fa,
+                ngl: MOE_FULL_GPU_NGL,
+                weights_gpu_bytes,
+                weights_cpu_bytes,
+                compute_buffer_bytes: active_compute.saturating_add(MOE_CACHE_STAGING_BYTES),
+                draft_model_bytes: budget.draft_bytes,
+                override_tensors,
+                gpu_moe_layers: 0,
+                total_moe_layers,
+                gpu_moe_bytes: cache_bytes.saturating_add(unindexed_moe),
+                cpu_moe_bytes,
+                mtp_enabled,
+                moe_cache_mib: Some(cache_mib),
+                moe_cache_cpu_share: Some(cfg.moe_cache_cpu_share.clamp(0.0, 1.0)),
+                strict_gpu_satisfied: true,
+            });
+        }
+    }
+
+    // Hybrid mode: ~50% of MoE VRAM budget -> static lower layers, ~50% -> --moe-cache-mib.
+    if effective_strategy == MoeStrategy::Hybrid {
+        let static_budget = remaining / 2;
+        let mut rem_static = static_budget;
+        let mut gpu_moe_layers = 0u32;
+        let mut gpu_moe_static_bytes = 0u64;
+        let mut cpu_moe_bytes = 0u64;
+        let mut cpu_layer_indices: Vec<u32> = Vec::new();
+
+        for (&layer_idx, &layer_bytes) in &model.moe_layer_bytes {
+            if cpu_layer_indices.is_empty() && rem_static >= layer_bytes {
+                rem_static -= layer_bytes;
+                gpu_moe_layers = gpu_moe_layers.saturating_add(1);
+                gpu_moe_static_bytes = gpu_moe_static_bytes.saturating_add(layer_bytes);
+            } else {
+                cpu_layer_indices.push(layer_idx);
+                cpu_moe_bytes = cpu_moe_bytes.saturating_add(layer_bytes);
+            }
+        }
+
+        let cache_avail = remaining
+            .saturating_sub(gpu_moe_static_bytes)
+            .saturating_sub(MOE_CACHE_STAGING_BYTES);
+        let auto_mib = round_down_cache_mib(cache_avail);
+        let cache_mib = match cfg.moe_cache_mib {
+            Some(manual) => manual.min(auto_mib),
+            None => auto_mib,
+        };
+
+        if !cpu_layer_indices.is_empty() && cache_mib >= MOE_CACHE_MIN_MIB {
+            let mut override_tensors = Vec::new();
+            if let Some(rule) = build_blk_ot_rule(&cpu_layer_indices) {
+                override_tensors.push(rule);
+            }
+            if ple_on_cpu {
+                override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
+            }
+            let cache_bytes = cache_mib.saturating_mul(MIB);
+            let weights_gpu_bytes = base_gpu_weights
+                .saturating_add(active_mtp_weights)
+                .saturating_add(gpu_moe_static_bytes)
+                .saturating_add(cache_bytes);
+            let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
+                model.per_layer_embd_bytes
+            } else {
+                0
+            });
+            return Some(ChosenPlan {
+                strategy: OffloadStrategy::HybridMoeCache {
+                    gpu_moe_layers,
+                    total_moe_layers,
+                    cache_mib,
+                },
+                ctx_size: ctx,
+                kv_type: kv,
+                flash_attn: fa,
+                ngl: MOE_FULL_GPU_NGL,
+                weights_gpu_bytes,
+                weights_cpu_bytes,
+                compute_buffer_bytes: active_compute.saturating_add(MOE_CACHE_STAGING_BYTES),
+                draft_model_bytes: budget.draft_bytes,
+                override_tensors,
+                gpu_moe_layers,
+                total_moe_layers,
+                gpu_moe_bytes: gpu_moe_static_bytes
+                    .saturating_add(unindexed_moe),
+                cpu_moe_bytes,
+                mtp_enabled,
+                moe_cache_mib: Some(cache_mib),
+                moe_cache_cpu_share: Some(cfg.moe_cache_cpu_share.clamp(0.0, 1.0)),
+                strict_gpu_satisfied: true,
+            });
+        }
+    }
+
+    // Static partial MoE offload (also used as graceful fallback when cache_mib < 512 MiB).
+    let mut rem = remaining;
     let mut gpu_moe_layers = 0u32;
     let mut gpu_moe_bytes = 0u64;
     let mut cpu_moe_bytes = 0u64;
     let mut cpu_layer_indices: Vec<u32> = Vec::new();
 
     for (&layer_idx, &layer_bytes) in &model.moe_layer_bytes {
-        if cpu_layer_indices.is_empty() && remaining >= layer_bytes {
-            remaining -= layer_bytes;
+        if cpu_layer_indices.is_empty() && rem >= layer_bytes {
+            rem -= layer_bytes;
             gpu_moe_layers = gpu_moe_layers.saturating_add(1);
             gpu_moe_bytes = gpu_moe_bytes.saturating_add(layer_bytes);
         } else {
@@ -366,32 +595,37 @@ fn build_partial_moe_plan(
         }
     }
 
-    if gpu_moe_layers == 0 {
+    if gpu_moe_layers == 0 && !mtp_enabled {
         return None;
     }
 
-    let total_moe_layers = model.moe_layer_bytes.len() as u32;
     let mut override_tensors = Vec::new();
-    if !cpu_layer_indices.is_empty() {
-        let joined = cpu_layer_indices
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join("|");
-        override_tensors.push(format!(r"blk\.({joined})\.ffn_.*_exps\.weight$=CPU"));
+    if let Some(rule) = build_blk_ot_rule(&cpu_layer_indices) {
+        override_tensors.push(rule);
     }
     if ple_on_cpu {
         override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
     }
 
-    let weights_gpu_bytes = base_gpu_weights.saturating_add(gpu_moe_bytes);
-    let weights_cpu_bytes = model.total_weights_bytes.saturating_sub(weights_gpu_bytes);
-    let unindexed_moe = model.unindexed_moe_bytes();
+    let weights_gpu_bytes = base_gpu_weights
+        .saturating_add(active_mtp_weights)
+        .saturating_add(gpu_moe_bytes);
+    let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
+        model.per_layer_embd_bytes
+    } else {
+        0
+    });
     let strategy = if cpu_layer_indices.is_empty() {
         if ple_on_cpu {
             OffloadStrategy::PerLayerEmbdCpu
         } else {
             OffloadStrategy::AllGpu
+        }
+    } else if gpu_moe_layers == 0 {
+        if ple_on_cpu {
+            OffloadStrategy::MoeAndPerLayerEmbdCpu
+        } else {
+            OffloadStrategy::MoeExpertsCpu
         }
     } else {
         OffloadStrategy::PartialMoeOffload {
@@ -413,13 +647,16 @@ fn build_partial_moe_plan(
         ngl,
         weights_gpu_bytes,
         weights_cpu_bytes,
-        compute_buffer_bytes: compute_bytes,
+        compute_buffer_bytes: active_compute,
         draft_model_bytes: budget.draft_bytes,
         override_tensors,
         gpu_moe_layers,
         total_moe_layers,
         gpu_moe_bytes: gpu_moe_bytes.saturating_add(unindexed_moe),
         cpu_moe_bytes,
+        mtp_enabled,
+        moe_cache_mib: None,
+        moe_cache_cpu_share: None,
         strict_gpu_satisfied: true,
     })
 }
@@ -503,11 +740,23 @@ pub fn enforce_flash_attn_invariant(
     }
 }
 
-/// Solves for the best GPU launch configuration without spilling into Windows WDDM swap.
+/// Solves for the best GPU launch configuration using live host RAM/CPU telemetry.
 pub fn solve(
     model: &GgufModelInfo,
     draft: Option<&GgufModelInfo>,
     vram: &VramInfo,
+    cfg: &SolverConfig,
+) -> SolveResult {
+    let host = RealHostTelemetry.query_host();
+    solve_with_host(model, draft, vram, &host, cfg)
+}
+
+/// Solves for the best GPU launch configuration using caller-supplied host telemetry (testable).
+pub fn solve_with_host(
+    model: &GgufModelInfo,
+    draft: Option<&GgufModelInfo>,
+    vram: &VramInfo,
+    host: &HostInfo,
     cfg: &SolverConfig,
 ) -> SolveResult {
     let mut warnings = Vec::new();
@@ -597,6 +846,9 @@ pub fn solve(
                         total_moe_layers,
                         gpu_moe_bytes: strat.gpu_moe_bytes,
                         cpu_moe_bytes: strat.cpu_moe_bytes,
+                        mtp_enabled: should_enable_mtp(model, cfg, 0),
+                        moe_cache_mib: None,
+                        moe_cache_cpu_share: None,
                         strict_gpu_satisfied: true,
                     });
                     break 'full_moe;
@@ -605,7 +857,7 @@ pub fn solve(
         }
     }
 
-    // 2. Try per-layer partial MoE expert offload (`PartialMoeOffload`) with +256 MiB reserve.
+    // 2. Try Solver v2 MoE strategies (`static_partial` / `dynamic_cache` / `hybrid`) with +256 MiB reserve.
     if chosen.is_none() {
         'partial_moe: for &ctx in &ctx_candidates {
             for &kv in &kv_prefs {
@@ -613,7 +865,7 @@ pub fn solve(
                 let draft_bytes = validated_draft
                     .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
                     .unwrap_or(0);
-                let budget = PartialMoeBudget {
+                let budget = MoePlanBudget {
                     effective_free_vram_bytes,
                     safety_margin_bytes,
                     cuda_overhead_bytes,
@@ -658,6 +910,7 @@ pub fn solve(
                     let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
                     let needed = strat
                         .weights_gpu_bytes
+                        .saturating_sub(model.mtp_bytes)
                         .saturating_add(kv_b)
                         .saturating_add(rec_bytes);
 
@@ -669,7 +922,7 @@ pub fn solve(
                             kv_type: kv,
                             flash_attn: fa,
                             ngl: MOE_FULL_GPU_NGL,
-                            weights_gpu_bytes: strat.weights_gpu_bytes,
+                            weights_gpu_bytes: strat.weights_gpu_bytes.saturating_sub(model.mtp_bytes),
                             weights_cpu_bytes: strat.weights_cpu_bytes,
                             compute_buffer_bytes: compute_bytes,
                             draft_model_bytes: draft_bytes,
@@ -678,6 +931,9 @@ pub fn solve(
                             total_moe_layers,
                             gpu_moe_bytes: strat.gpu_moe_bytes,
                             cpu_moe_bytes: strat.cpu_moe_bytes,
+                            mtp_enabled: false,
+                            moe_cache_mib: None,
+                            moe_cache_cpu_share: None,
                             strict_gpu_satisfied: true,
                         });
                         break 'cpu_moe;
@@ -782,6 +1038,9 @@ pub fn solve(
             total_moe_layers,
             gpu_moe_bytes: fit_moe_bytes,
             cpu_moe_bytes,
+            mtp_enabled: false,
+            moe_cache_mib: None,
+            moe_cache_cpu_share: None,
             strict_gpu_satisfied: !cfg.strict_gpu,
         }
     });
@@ -818,6 +1077,23 @@ pub fn solve(
         } => {
             warnings.push(format!(
                 "Partial MoE offload: {gpu_moe_layers}/{total_moe_layers} MoE expert layers kept on GPU (remaining layers offloaded via -ot, -ngl 999)"
+            ));
+        }
+        OffloadStrategy::MoeDynamicCache {
+            cache_mib,
+            total_moe_layers,
+        } => {
+            warnings.push(format!(
+                "Dynamic MoE GPU cache: {total_moe_layers} MoE expert layers on CPU with --moe-cache-mib {cache_mib}"
+            ));
+        }
+        OffloadStrategy::HybridMoeCache {
+            gpu_moe_layers,
+            total_moe_layers,
+            cache_mib,
+        } => {
+            warnings.push(format!(
+                "Hybrid MoE cache: {gpu_moe_layers}/{total_moe_layers} static MoE layers on GPU + --moe-cache-mib {cache_mib}"
             ));
         }
         OffloadStrategy::MoeExpertsCpu => {
@@ -890,9 +1166,76 @@ pub fn solve(
         "-np".to_string(),
         parallel.to_string(),
     ];
+    let host_offload_bytes = plan.weights_cpu_bytes;
+    let host_active_moe_bytes = plan.cpu_moe_bytes;
+    let available_ram_bytes = host.available_ram_bytes;
+    let ram_warning = if host_offload_bytes > 0 && available_ram_bytes > 0 {
+        let offload_mib = host_offload_bytes as f64 / MIB as f64;
+        let avail_mib = available_ram_bytes as f64 / MIB as f64;
+        if host_offload_bytes as f64 > 1.2 * available_ram_bytes as f64 {
+            let msg = format!(
+                "CPU offload ({offload_mib:.0} MiB) exceeds 1.2x available RAM ({avail_mib:.0} MiB); heavy SSD paging / Direct I/O threshold likely"
+            );
+            warnings.push(msg.clone());
+            Some(msg)
+        } else if host_offload_bytes > available_ram_bytes {
+            let msg = format!(
+                "CPU offload ({offload_mib:.0} MiB) exceeds available RAM ({avail_mib:.0} MiB); expect mmap page-ins on cold prompts"
+            );
+            warnings.push(msg.clone());
+            Some(msg)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (threads, threads_batch) = match (cfg.threads, cfg.threads_batch) {
+        (Some(t), Some(tb)) => (Some(t.max(1)), Some(tb.max(1))),
+        (manual_t, manual_tb) if cfg.auto_threads && host_offload_bytes > 0 => {
+            let phys = host.physical_cores.max(1);
+            let tb = manual_tb
+                .unwrap_or_else(|| host.logical_cores.saturating_sub(2).max(phys))
+                .max(phys);
+            // Empirical sweet spot on SMT CPUs (e.g. 6C/12T -> -t 8 -tb 10): physical cores + ~1/3 SMT.
+            let smt_bonus = host.logical_cores.saturating_sub(phys) / 3;
+            let auto_t = phys.saturating_add(smt_bonus).min(tb).max(phys);
+            let t = manual_t.unwrap_or(auto_t).max(1);
+            (Some(t), Some(tb.max(t)))
+        }
+        (manual_t, manual_tb) => (manual_t.map(|v| v.max(1)), manual_tb.map(|v| v.max(1))),
+    };
+
+    let mtp_draft_n_max = if plan.mtp_enabled {
+        Some(cfg.mtp_draft_n_max.max(1))
+    } else {
+        None
+    };
+
     if !plan.override_tensors.is_empty() {
         args.push("-ot".to_string());
         args.push(plan.override_tensors.join(","));
+    }
+    if let (Some(cache_mib), Some(share)) = (plan.moe_cache_mib, plan.moe_cache_cpu_share) {
+        args.push("--moe-cache-mib".to_string());
+        args.push(cache_mib.to_string());
+        args.push("--moe-cache-cpu-share".to_string());
+        args.push(format!("{share:.2}"));
+    }
+    if let Some(n_max) = mtp_draft_n_max {
+        args.push("--spec-type".to_string());
+        args.push("draft-mtp".to_string());
+        args.push("--spec-draft-n-max".to_string());
+        args.push(n_max.to_string());
+    }
+    if let Some(t) = threads {
+        args.push("-t".to_string());
+        args.push(t.to_string());
+    }
+    if let Some(tb) = threads_batch {
+        args.push("-tb".to_string());
+        args.push(tb.to_string());
     }
     if let (Some(dp), Some(dn)) = (&draft_path, draft_ngl) {
         args.push("-md".to_string());
@@ -919,6 +1262,16 @@ pub fn solve(
         total_moe_layers: plan.total_moe_layers,
         gpu_moe_bytes: plan.gpu_moe_bytes,
         cpu_moe_bytes: plan.cpu_moe_bytes,
+        mtp_enabled: plan.mtp_enabled,
+        mtp_draft_n_max,
+        moe_cache_mib: plan.moe_cache_mib,
+        moe_cache_cpu_share: plan.moe_cache_cpu_share,
+        threads,
+        threads_batch,
+        host_offload_bytes,
+        host_active_moe_bytes,
+        available_ram_bytes,
+        ram_warning,
         strict_gpu_satisfied: plan.strict_gpu_satisfied,
         memory: MemoryBreakdown {
             total_vram_bytes: vram.total_bytes,
@@ -998,6 +1351,9 @@ mod tests {
             expert_count: 0,
             expert_used_count: 0,
             nextn_predict_layers: 0,
+            has_mtp: false,
+            mtp_layer_indices: Vec::new(),
+            mtp_bytes: 0,
             tokenizer_model: Some("llama".into()),
             vocab_size: Some(128256),
             ssm: None,
@@ -1044,6 +1400,9 @@ mod tests {
             expert_count: 256,
             expert_used_count: 8,
             nextn_predict_layers: 1,
+            has_mtp: true,
+            mtp_layer_indices: vec![40],
+            mtp_bytes: 464 * MIB,
             tokenizer_model: Some("gpt2".into()),
             vocab_size: Some(248320),
             ssm: Some(SsmInfo {
@@ -1054,7 +1413,7 @@ mod tests {
                 time_step_rank: 32,
             }),
             tensor_count: 912,
-            total_weights_bytes: 40 * 300 * MIB + 11000 * MIB + 500 * MIB,
+            total_weights_bytes: 40 * 300 * MIB + 11000 * MIB + 500 * MIB + 464 * MIB,
             token_embd_bytes: 250 * MIB,
             per_layer_embd_bytes: 11000 * MIB,
             output_bytes: 250 * MIB,
@@ -1218,6 +1577,9 @@ mod tests {
         m.token_embd_bytes = 100 * MIB;
         m.output_bytes = 100 * MIB;
         m.per_layer_embd_bytes = 0; // Also verify -ot omits per_layer_token_embd when absent!
+        m.has_mtp = false;
+        m.mtp_layer_indices.clear();
+        m.mtp_bytes = 0;
         m.total_weights_bytes = 1600 * MIB;
 
         let cfg = SolverConfig {
@@ -1288,7 +1650,12 @@ mod tests {
         let compute_base = estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
         let kv_b = kv_cache_bytes(&m, KvCacheType::F16, 4096, 1);
         let rec_b = recurrent_state_bytes(&m, 1);
-        let skeleton = (m.total_weights_bytes - m.moe_expert_bytes - m.per_layer_embd_bytes) + kv_b + rec_b;
+        let skeleton = (m.total_weights_bytes
+            - m.moe_expert_bytes
+            - m.per_layer_embd_bytes
+            - m.mtp_bytes)
+            + kv_b
+            + rec_b;
         let free_tight = cfg.safety_margin_mb * MIB + cfg.cuda_overhead_mb * MIB + compute_base + skeleton + 100 * MIB;
         let vram = VramInfo {
             index: 0,
@@ -1298,7 +1665,11 @@ mod tests {
             free_bytes: free_tight,
             source: "mock".to_string(),
         };
-        let res = solve(&m, None, &vram, &cfg);
+        let cfg_off = SolverConfig {
+            enable_mtp: EnableMtpMode::Off,
+            ..cfg
+        };
+        let res = solve(&m, None, &vram, &cfg_off);
         assert!(res.strict_gpu_satisfied);
         assert_eq!(res.strategy, OffloadStrategy::MoeAndPerLayerEmbdCpu);
         assert_eq!(res.gpu_moe_layers, 0);
@@ -1309,6 +1680,115 @@ mod tests {
             arg_value(&res.args, "-ot"),
             Some(r"\.ffn_.*_exps\.weight$=CPU,per_layer_token_embd\.weight$=CPU")
         );
+    }
+
+    #[test]
+    fn solver_v2_strategies_mtp_auto_threads_and_ram_guard() {
+        use crate::host::MockHostTelemetry;
+        // Add real total_weights including MTP layer 40 (464 MiB) — already included by make_hybrid_moe().
+        let m = make_hybrid_moe();
+
+        let vram = MockVramProvider::from_mb("RTX 3080 Ti", 12288, 11100)
+            .query_gpu(0)
+            .unwrap();
+        // Simulate 16 GB system RAM host with 10 GB currently available and 6C/12T CPU.
+        let host = MockHostTelemetry::from_mb(16384, 10240, 6, 12).query_host();
+
+        // 1. static_partial with MTP ON keeps blk.40 OUT of -ot and emits draft-mtp + auto -t/-tb.
+        let cfg_static = SolverConfig {
+            target_context: 32768,
+            min_context: 4096,
+            kv_cache_preferences: vec![KvCacheType::Q8_0],
+            moe_strategy: MoeStrategy::StaticPartial,
+            enable_mtp: EnableMtpMode::On,
+            mtp_draft_n_max: 3,
+            auto_threads: true,
+            strict_gpu: true,
+            ..Default::default()
+        };
+        let r_static = solve_with_host(&m, None, &vram, &host, &cfg_static);
+        assert!(r_static.mtp_enabled);
+        assert_eq!(arg_value(&r_static.args, "--spec-type"), Some("draft-mtp"));
+        assert_eq!(arg_value(&r_static.args, "--spec-draft-n-max"), Some("3"));
+        assert_eq!(arg_value(&r_static.args, "-t"), Some("8")); // 6 + (12-6)/3
+        assert_eq!(arg_value(&r_static.args, "-tb"), Some("10")); // max(6, 12-2)
+        let ot_s = arg_value(&r_static.args, "-ot").unwrap();
+        assert!(!ot_s.contains("40"), "MTP layer 40 must not be in -ot: {ot_s}");
+        assert!(r_static.ram_warning.is_some());
+        assert!(r_static
+            .ram_warning
+            .as_deref()
+            .unwrap()
+            .contains("1.2x"));
+
+        // 2. dynamic_cache puts blk.0..39 on CPU (never blk.40!) and sizes --moe-cache-mib.
+        let cfg_dyn = SolverConfig {
+            moe_strategy: MoeStrategy::DynamicCache,
+            moe_cache_cpu_share: 0.95,
+            ..cfg_static.clone()
+        };
+        let r_dyn = solve_with_host(&m, None, &vram, &host, &cfg_dyn);
+        assert!(matches!(r_dyn.strategy, OffloadStrategy::MoeDynamicCache { .. }));
+        assert!(r_dyn.mtp_enabled);
+        let cache_mib = r_dyn.moe_cache_mib.expect("expected moe_cache_mib");
+        assert_eq!(cache_mib % MOE_CACHE_GRANULARITY_MIB, 0);
+        assert!(cache_mib >= MOE_CACHE_MIN_MIB);
+        assert_eq!(
+            arg_value(&r_dyn.args, "--moe-cache-mib"),
+            Some(cache_mib.to_string().as_str())
+        );
+        assert_eq!(arg_value(&r_dyn.args, "--moe-cache-cpu-share"), Some("0.95"));
+        let ot_d = arg_value(&r_dyn.args, "-ot").unwrap();
+        assert!(!ot_d.contains("40"), "MTP layer 40 must stay on GPU: {ot_d}");
+        assert!(ot_d.contains("39"));
+        assert!(r_dyn.memory.headroom_after_load_bytes >= 0);
+
+        // 3. hybrid splits ~50% static layers + ~50% --moe-cache-mib with MTP enabled.
+        let cfg_hyb = SolverConfig {
+            moe_strategy: MoeStrategy::Hybrid,
+            moe_cache_cpu_share: 0.5,
+            ..cfg_static.clone()
+        };
+        let r_hyb = solve_with_host(&m, None, &vram, &host, &cfg_hyb);
+        assert!(matches!(r_hyb.strategy, OffloadStrategy::HybridMoeCache { .. }));
+        assert!(r_hyb.gpu_moe_layers > 0 && r_hyb.gpu_moe_layers < 40);
+        assert!(r_hyb.moe_cache_mib.unwrap() >= MOE_CACHE_MIN_MIB);
+        assert_eq!(arg_value(&r_hyb.args, "--moe-cache-cpu-share"), Some("0.50"));
+        assert!(r_hyb.mtp_enabled);
+        let ot_h = arg_value(&r_hyb.args, "-ot").unwrap();
+        assert!(!ot_h.contains("40"));
+        assert!(r_hyb.memory.headroom_after_load_bytes >= 0);
+
+        // 4. enable_mtp = off omits --spec-type draft-mtp and frees mtp_bytes for more experts.
+        let cfg_nomtp = SolverConfig {
+            enable_mtp: EnableMtpMode::Off,
+            ..cfg_static.clone()
+        };
+        let r_nomtp = solve_with_host(&m, None, &vram, &host, &cfg_nomtp);
+        assert!(!r_nomtp.mtp_enabled);
+        assert!(arg_value(&r_nomtp.args, "--spec-type").is_none());
+        assert!(r_nomtp.gpu_moe_layers >= r_static.gpu_moe_layers);
+
+        // 5. enable_mtp = auto MUST stay OFF whenever any MoE layer is offloaded to CPU.
+        let cfg_auto = SolverConfig {
+            enable_mtp: EnableMtpMode::Auto,
+            moe_strategy: MoeStrategy::Auto,
+            ..cfg_static
+        };
+        let r_auto = solve_with_host(&m, None, &vram, &host, &cfg_auto);
+        assert!(matches!(r_auto.strategy, OffloadStrategy::PartialMoeOffload { .. }));
+        assert!(r_auto.gpu_moe_layers < r_auto.total_moe_layers);
+        assert!(!r_auto.mtp_enabled);
+        assert!(arg_value(&r_auto.args, "--spec-type").is_none());
+
+        // 6. When cpu_moe_layers == 0 (all MoE layers fit), enable_mtp = auto turns MTP ON.
+        let vram_big = MockVramProvider::from_mb("RTX 4090", 24576, 20000)
+            .query_gpu(0)
+            .unwrap();
+        let r_full = solve_with_host(&m, None, &vram_big, &host, &cfg_auto);
+        assert_eq!(r_full.gpu_moe_layers, r_full.total_moe_layers);
+        assert!(r_full.mtp_enabled);
+        assert_eq!(arg_value(&r_full.args, "--spec-type"), Some("draft-mtp"));
     }
 
     #[test]

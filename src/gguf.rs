@@ -4,7 +4,7 @@
 //! `tokenizer.ggml.tokens` via `BufReader::seek_relative`), and the `tensor_info` table.
 //! Supports multi-file split GGUF sets (`-NNNNN-of-MMMMM.gguf`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -153,6 +153,11 @@ pub struct GgufModelInfo {
     pub expert_count: u32,
     pub expert_used_count: u32,
     pub nextn_predict_layers: u32,
+    pub has_mtp: bool,
+    /// Block indices belonging to built-in MTP / nextn speculative prediction layers.
+    pub mtp_layer_indices: Vec<u32>,
+    /// Total byte size of all MTP / nextn tensors (attention, projections, norms, experts).
+    pub mtp_bytes: u64,
     pub tokenizer_model: Option<String>,
     pub vocab_size: Option<u64>,
     pub ssm: Option<SsmInfo>,
@@ -247,6 +252,24 @@ impl GgufModelInfo {
             })
             .collect();
 
+        let nextn_predict_layers = meta.nextn_predict_layers.unwrap_or(0);
+        let mut mtp_idx_set: BTreeSet<u32> = BTreeSet::new();
+        if nextn_predict_layers > 0 && block_count > nextn_predict_layers {
+            let start_idx = block_count - nextn_predict_layers;
+            for i in start_idx..block_count {
+                mtp_idx_set.insert(i);
+            }
+        }
+        for t in &tensors {
+            if is_mtp_tensor_name(&t.name) {
+                if let Some(layer_idx) = parse_block_index(&t.name) {
+                    if let Ok(idx_u32) = u32::try_from(layer_idx) {
+                        mtp_idx_set.insert(idx_u32);
+                    }
+                }
+            }
+        }
+
         let mut total_weights_bytes = 0u64;
         let mut token_embd_bytes = 0u64;
         let mut per_layer_embd_bytes = 0u64;
@@ -254,6 +277,7 @@ impl GgufModelInfo {
         let mut dense_layer_bytes = 0u64;
         let mut moe_expert_bytes = 0u64;
         let mut moe_layer_bytes: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut mtp_bytes = 0u64;
         let mut other_bytes = 0u64;
 
         for t in tensors {
@@ -278,6 +302,13 @@ impl GgufModelInfo {
                         });
                     }
                 }
+                if u32::try_from(layer_idx)
+                    .ok()
+                    .is_some_and(|idx_u32| mtp_idx_set.contains(&idx_u32))
+                {
+                    mtp_bytes = mtp_bytes.saturating_add(bytes);
+                    continue;
+                }
                 if is_routed_moe_expert(&t.name) {
                     moe_expert_bytes = moe_expert_bytes.saturating_add(bytes);
                     if is_overrideable_moe_expert_weight(&t.name) {
@@ -295,6 +326,8 @@ impl GgufModelInfo {
                         layer.dense_bytes = layer.dense_bytes.saturating_add(bytes);
                     }
                 }
+            } else if is_mtp_tensor_name(&t.name) {
+                mtp_bytes = mtp_bytes.saturating_add(bytes);
             } else if t.name.starts_with("per_layer_token_embd") || t.name.contains(".ple.") {
                 per_layer_embd_bytes = per_layer_embd_bytes.saturating_add(bytes);
             } else if t.name.starts_with("token_embd") {
@@ -306,6 +339,8 @@ impl GgufModelInfo {
             }
         }
 
+        let mtp_layer_indices: Vec<u32> = mtp_idx_set.into_iter().collect();
+        let has_mtp = !mtp_layer_indices.is_empty() || mtp_bytes > 0 || nextn_predict_layers > 0;
         let head_count_kv_per_layer = layers.iter().map(|l| l.head_count_kv).collect();
         let ssm = match (meta.ssm_conv_kernel, meta.ssm_state_size, meta.ssm_inner_size) {
             (Some(conv_kernel), Some(state_size), Some(inner_size)) => Some(SsmInfo {
@@ -335,7 +370,10 @@ impl GgufModelInfo {
             sliding_window: meta.sliding_window,
             expert_count: meta.expert_count.unwrap_or(0),
             expert_used_count: meta.expert_used_count.unwrap_or(0),
-            nextn_predict_layers: meta.nextn_predict_layers.unwrap_or(0),
+            nextn_predict_layers,
+            has_mtp,
+            mtp_layer_indices,
+            mtp_bytes,
             tokenizer_model: meta.tokenizer_model,
             vocab_size: meta.vocab_size,
             ssm,
@@ -537,6 +575,13 @@ fn parse_block_index(name: &str) -> Option<usize> {
     let rest = name.strip_prefix("blk.")?;
     let dot = rest.find('.')?;
     rest[..dot].parse().ok()
+}
+
+fn is_mtp_tensor_name(name: &str) -> bool {
+    name.contains(".nextn.")
+        || name.contains(".mtp.")
+        || name.starts_with("nextn.")
+        || name.starts_with("mtp.")
 }
 
 fn is_routed_moe_expert(name: &str) -> bool {
@@ -1272,6 +1317,53 @@ mod tests {
         assert_eq!(info.dense_layer_bytes, 50 * unit);
         let indexed_sum: u64 = info.moe_layer_bytes.values().copied().sum();
         assert_eq!(indexed_sum + info.unindexed_moe_bytes(), info.moe_expert_bytes);
+    }
+
+    #[test]
+    fn separates_mtp_layer_from_moe_layer_bytes_without_losing_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qwen4-mtp-test.gguf");
+
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "qwen4exp");
+        write_kv_u32(&mut kv, "qwen4exp.block_count", 3);
+        write_kv_u32(&mut kv, "qwen4exp.context_length", 32768);
+        write_kv_u32(&mut kv, "qwen4exp.embedding_length", 2048);
+        write_kv_u32(&mut kv, "qwen4exp.attention.head_count", 16);
+        write_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", 2);
+        write_kv_u32(&mut kv, "qwen4exp.expert_count", 64);
+        write_kv_u32(&mut kv, "qwen4exp.nextn_predict_layers", 1);
+
+        let mut t = Vec::new();
+        write_tensor_info(&mut t, "blk.0.ffn_gate_exps.weight", &[256, 100], 8, 0);
+        write_tensor_info(&mut t, "blk.1.ffn_gate_exps.weight", &[256, 100], 8, 0);
+        // Layer 2 is MTP/nextn: its experts + nextn projection MUST go to mtp_bytes, not moe_layer_bytes!
+        write_tensor_info(&mut t, "blk.2.ffn_gate_exps.weight", &[256, 150], 8, 0);
+        write_tensor_info(&mut t, "blk.2.nextn.eh_proj.weight", &[256, 20], 8, 0);
+        write_tensor_info(&mut t, "blk.2.attn_q.weight", &[256, 10], 8, 0);
+
+        fs::write(&path, build_gguf(3, 8, &kv, 5, &t)).unwrap();
+        let info = GgufModelInfo::parse(&path).unwrap();
+
+        let unit = (256u64 / 32) * 34;
+        assert!(info.has_mtp);
+        assert_eq!(info.mtp_layer_indices, vec![2]);
+        assert_eq!(info.mtp_bytes, (150 + 20 + 10) * unit);
+        assert_eq!(info.moe_layer_bytes.len(), 2);
+        assert!(info.moe_layer_bytes.contains_key(&0));
+        assert!(info.moe_layer_bytes.contains_key(&1));
+        assert!(!info.moe_layer_bytes.contains_key(&2));
+        assert_eq!(info.moe_expert_bytes, 200 * unit);
+        assert_eq!(
+            info.dense_layer_bytes
+                + info.moe_expert_bytes
+                + info.mtp_bytes
+                + info.token_embd_bytes
+                + info.per_layer_embd_bytes
+                + info.output_bytes
+                + info.other_bytes,
+            info.total_weights_bytes
+        );
     }
 
     #[test]

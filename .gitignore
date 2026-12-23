@@ -5,6 +5,7 @@
 config.toml
 vram_calibration.json
 REPORT.md
+BENCHMARK_*.md
 
 # Logs, temp files, and binaries
 logs/

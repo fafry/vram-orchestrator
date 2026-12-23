@@ -161,6 +161,30 @@ pub struct SolverConfig {
     pub allow_moe_cpu_offload: bool,
     #[serde(default = "default_true")]
     pub allow_embedding_cpu_offload: bool,
+    /// MoE GPU placement strategy when all routed experts do not fit in VRAM.
+    #[serde(default = "default_moe_strategy")]
+    pub moe_strategy: MoeStrategy,
+    /// Share of MoE cache misses computed by the CPU (`--moe-cache-cpu-share`, `0.0..=1.0`).
+    #[serde(default = "default_moe_cache_cpu_share")]
+    pub moe_cache_cpu_share: f32,
+    /// Optional manual cap for `--moe-cache-mib` (`None` = auto-sized from free VRAM).
+    #[serde(default)]
+    pub moe_cache_mib: Option<u64>,
+    /// Built-in MTP speculative decoding (`--spec-type draft-mtp`).
+    #[serde(default = "default_enable_mtp")]
+    pub enable_mtp: EnableMtpMode,
+    /// Maximum drafted tokens for MTP (`--spec-draft-n-max`).
+    #[serde(default = "default_mtp_draft_n_max")]
+    pub mtp_draft_n_max: u32,
+    /// Automatically compute `-t` and `-tb` from host physical/logical CPU cores when offloading to CPU.
+    #[serde(default = "default_true")]
+    pub auto_threads: bool,
+    /// Optional manual override for `-t` / `--threads`.
+    #[serde(default)]
+    pub threads: Option<u32>,
+    /// Optional manual override for `-tb` / `--threads-batch`.
+    #[serde(default)]
+    pub threads_batch: Option<u32>,
     /// VRAM (in bytes) expected to be freed by stopping the currently running model (Stage 2 hot-swap).
     #[serde(default)]
     pub reclaimable_vram_bytes: u64,
@@ -183,6 +207,14 @@ impl Default for SolverConfig {
             max_context: default_max_context(),
             allow_moe_cpu_offload: true,
             allow_embedding_cpu_offload: true,
+            moe_strategy: default_moe_strategy(),
+            moe_cache_cpu_share: default_moe_cache_cpu_share(),
+            moe_cache_mib: None,
+            enable_mtp: default_enable_mtp(),
+            mtp_draft_n_max: default_mtp_draft_n_max(),
+            auto_threads: true,
+            threads: None,
+            threads_batch: None,
             reclaimable_vram_bytes: 0,
         }
     }
@@ -204,7 +236,79 @@ pub struct ModelProfile {
     #[serde(default)]
     pub strict_gpu: Option<bool>,
     #[serde(default)]
+    pub moe_strategy: Option<MoeStrategy>,
+    #[serde(default)]
+    pub moe_cache_cpu_share: Option<f32>,
+    #[serde(default)]
+    pub moe_cache_mib: Option<u64>,
+    #[serde(default)]
+    pub enable_mtp: Option<EnableMtpMode>,
+    #[serde(default)]
+    pub mtp_draft_n_max: Option<u32>,
+    #[serde(default)]
+    pub auto_threads: Option<bool>,
+    #[serde(default)]
+    pub threads: Option<u32>,
+    #[serde(default)]
+    pub threads_batch: Option<u32>,
+    #[serde(default)]
     pub extra_args: Vec<String>,
+}
+
+impl ModelProfile {
+    /// Applies per-model overrides onto a cloned global `SolverConfig`.
+    pub fn apply_to_solver(&self, cfg: &mut SolverConfig) {
+        if let Some(c) = self.target_context {
+            cfg.target_context = c;
+        }
+        if let Some(c) = self.min_context {
+            cfg.min_context = c;
+        }
+        if let Some(s) = self.strict_gpu {
+            cfg.strict_gpu = s;
+        }
+        if let Some(ms) = self.moe_strategy {
+            cfg.moe_strategy = ms;
+        }
+        if let Some(share) = self.moe_cache_cpu_share {
+            cfg.moe_cache_cpu_share = share.clamp(0.0, 1.0);
+        }
+        if let Some(mib) = self.moe_cache_mib {
+            cfg.moe_cache_mib = Some(mib);
+        }
+        if let Some(mtp) = self.enable_mtp {
+            cfg.enable_mtp = mtp;
+        }
+        if let Some(n) = self.mtp_draft_n_max {
+            cfg.mtp_draft_n_max = n;
+        }
+        if let Some(at) = self.auto_threads {
+            cfg.auto_threads = at;
+        }
+        if let Some(t) = self.threads {
+            cfg.threads = Some(t);
+        }
+        if let Some(tb) = self.threads_batch {
+            cfg.threads_batch = Some(tb);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeStrategy {
+    Auto,
+    StaticPartial,
+    DynamicCache,
+    Hybrid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnableMtpMode {
+    Auto,
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +492,14 @@ fn collect_gguf_models(dir: &Path, depth: u32, out: &mut Vec<ModelProfile>) -> R
             target_context: None,
             min_context: None,
             strict_gpu: None,
+            moe_strategy: None,
+            moe_cache_cpu_share: None,
+            moe_cache_mib: None,
+            enable_mtp: None,
+            mtp_draft_n_max: None,
+            auto_threads: None,
+            threads: None,
+            threads_batch: None,
             extra_args: Vec::new(),
         });
     }
@@ -495,6 +607,22 @@ fn default_max_context() -> u32 {
     131072
 }
 
+fn default_moe_strategy() -> MoeStrategy {
+    MoeStrategy::Auto
+}
+
+fn default_moe_cache_cpu_share() -> f32 {
+    0.5
+}
+
+fn default_enable_mtp() -> EnableMtpMode {
+    EnableMtpMode::Auto
+}
+
+fn default_mtp_draft_n_max() -> u32 {
+    3
+}
+
 fn default_auto_yield_poll_sec() -> u64 {
     2
 }
@@ -600,6 +728,14 @@ mod tests {
                 target_context: Some(16384),
                 min_context: None,
                 strict_gpu: Some(true),
+                moe_strategy: None,
+                moe_cache_cpu_share: None,
+                moe_cache_mib: None,
+                enable_mtp: None,
+                mtp_draft_n_max: None,
+                auto_threads: None,
+                threads: None,
+                threads_batch: None,
                 extra_args: vec![],
             }],
             ..Default::default()

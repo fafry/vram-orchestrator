@@ -27,7 +27,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{AppConfig, ModelProfile};
 use crate::gguf::GgufModelInfo;
-use crate::solver::{solve, OffloadStrategy, SolveResult, MIB};
+use crate::host::{HostTelemetry, RealHostTelemetry};
+use crate::solver::{solve_with_host, OffloadStrategy, SolveResult, MIB};
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
@@ -87,6 +88,15 @@ pub struct AdminLaunchPlan {
     pub total_moe_layers: u32,
     pub gpu_moe_bytes: u64,
     pub cpu_moe_bytes: u64,
+    pub mtp_enabled: bool,
+    pub mtp_draft_n_max: Option<u32>,
+    pub moe_cache_mib: Option<u64>,
+    pub moe_cache_cpu_share: Option<f32>,
+    pub threads: Option<u32>,
+    pub threads_batch: Option<u32>,
+    pub host_offload_mb: f64,
+    pub available_ram_mb: f64,
+    pub ram_warning: Option<String>,
     pub draft_model: Option<String>,
     pub predicted_vram_mb: f64,
     pub actual_vram_mb: Option<f64>,
@@ -652,6 +662,8 @@ impl ActiveModelEntry {
         let moe_offload = matches!(
             self.plan.strategy,
             OffloadStrategy::PartialMoeOffload { .. }
+                | OffloadStrategy::MoeDynamicCache { .. }
+                | OffloadStrategy::HybridMoeCache { .. }
                 | OffloadStrategy::MoeExpertsCpu
                 | OffloadStrategy::MoeAndPerLayerEmbdCpu
         );
@@ -665,6 +677,15 @@ impl ActiveModelEntry {
             total_moe_layers: self.plan.total_moe_layers,
             gpu_moe_bytes: self.plan.gpu_moe_bytes,
             cpu_moe_bytes: self.plan.cpu_moe_bytes,
+            mtp_enabled: self.plan.mtp_enabled,
+            mtp_draft_n_max: self.plan.mtp_draft_n_max,
+            moe_cache_mib: self.plan.moe_cache_mib,
+            moe_cache_cpu_share: self.plan.moe_cache_cpu_share,
+            threads: self.plan.threads,
+            threads_batch: self.plan.threads_batch,
+            host_offload_mb: self.plan.host_offload_bytes as f64 / MIB as f64,
+            available_ram_mb: self.plan.available_ram_bytes as f64 / MIB as f64,
+            ram_warning: self.plan.ram_warning.clone(),
             draft_model: self
                 .plan
                 .draft_model_path
@@ -1010,15 +1031,8 @@ impl Supervisor {
         };
 
         let mut solver_cfg = self.config.solver.clone();
-        if let Some(c) = profile.target_context {
-            solver_cfg.target_context = c;
-        }
-        if let Some(c) = profile.min_context {
-            solver_cfg.min_context = c;
-        }
-        if let Some(s) = profile.strict_gpu {
-            solver_cfg.strict_gpu = s;
-        }
+        profile.apply_to_solver(&mut solver_cfg);
+        let host_info = RealHostTelemetry.query_host();
 
         // Apply WDDM auto-calibrated extra reserve for this architecture.
         let base_reserve_mb = solver_cfg.safety_margin_mb;
@@ -1036,7 +1050,8 @@ impl Supervisor {
                 .min(live_vram.used_bytes);
             let mut dry_cfg = solver_cfg.clone();
             dry_cfg.reclaimable_vram_bytes = reclaimable;
-            let dry_plan = solve(&model_info, draft_info.as_ref(), &live_vram, &dry_cfg);
+            let dry_plan =
+                solve_with_host(&model_info, draft_info.as_ref(), &live_vram, &host_info, &dry_cfg);
             if dry_cfg.strict_gpu
                 && (!dry_plan.strict_gpu_satisfied
                     || dry_plan.memory.headroom_after_load_bytes < 0)
@@ -1085,7 +1100,13 @@ impl Supervisor {
         solver_cfg.reclaimable_vram_bytes = 0;
         let fresh_vram = self.query_vram()?;
         let free_before_bytes = fresh_vram.free_bytes;
-        let final_plan = solve(&model_info, draft_info.as_ref(), &fresh_vram, &solver_cfg);
+        let final_plan = solve_with_host(
+            &model_info,
+            draft_info.as_ref(),
+            &fresh_vram,
+            &host_info,
+            &solver_cfg,
+        );
         if solver_cfg.strict_gpu
             && (!final_plan.strict_gpu_satisfied
                 || final_plan.memory.headroom_after_load_bytes < 0)
