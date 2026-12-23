@@ -22,6 +22,26 @@ All notable changes to `vram-orchestrator` are documented in this file.
   - Added `POST /admin/calibration/reset` (optional `?model=<id>` clears one model and its architecture override; without it clears all `overrides_mb`, `baseline_gen_tok_s`, and `clean_runs` and persists immediately).
   - Added up to 3 retry attempts (50 ms delay) on `std::fs::rename` `PermissionDenied` when saving `vram_calibration.json` on Windows.
 
+### Русский (v0.3.1)
+
+#### Исправлено
+- **Отвязка загрузки модели от HTTP-запроса и RAII-гарды (`src/proxy/routes.rs`, `src/supervisor/process.rs`, `src/main.rs`)**:
+  - Вызов `acquire_with_options` вынесен в отдельную задачу `tokio::spawn`, чтобы обрыв соединения или короткий таймаут HTTP-клиента во время холодного старта не отбрасывал future загрузки и не оставлял супервизор зависшим в `state = "loading"`.
+  - Добавлены `shutting_down` и `Supervisor::request_shutdown()`, подключённые к graceful shutdown Axum (включая выход из трея): `Game Lock`, `POST /admin/lock`, `POST /admin/unload` и остановка сервера мгновенно отменяют фоновую загрузку через `cancel_tx`.
+  - Добавлены RAII Drop-гарды (`LoadingPhaseGuard`, `SwitchingOutGuard`, `UnloadingToIdleGuard`), чтобы при внезапной отмене future или панике ни `state = "loading"`, ни `state = "unloading"`, ни `switching_out = true` не оставались зависшими.
+- **Послойный KV-кэш в `PartialLayers` и порядок деградации MoE (`src/solver.rs`)**:
+  - В fallback-цикле `PartialLayers` память KV-кэша и recurrent state теперь считается послойно (в обратном порядке с output-конца, как в `llama.cpp`), а не за все слои модели целиком.
+  - Для MoE-моделей внешний цикл переставлен на `ctx_candidates`: сохранение целевого контекста `desired_ctx` в `PartialMoeOffload` (с предпочтительным KV) имеет приоритет над агрессивным урезанием контекста до `min_ctx` / `q4_0` ради `AllGpu`.
+- **Полные имена процессов на Linux (`src/supervisor/autoyield.rs`)**: чтение `/proc/<pid>/exe` через `read_link` (`file_name()` с удалением суффикса `" (deleted)"`) и фолбэком на `/proc/<pid>/comm`, чтобы имена длиннее 15 байт не обрезались.
+- **Защита от гонки порта (`src/supervisor/process.rs`)**: до 2 ретраев выбора нового свободного порта, если `llama-server` завершился в первые 2 с из-за занятого порта (не ретраится при отмене через `cancel_rx`).
+- **Комментарий прокси (`src/proxy/routes.rs`)**: уточнён комментарий про пересылку заголовков (пересылается только `Accept`; `Authorization` намеренно не пробрасывается в локальный `llama-server` до внедрения `api_key` в `v0.4.0`).
+
+#### Добавлено
+- **Плавный спад калибровки WDDM и ручной сброс (`src/config.rs`, `src/supervisor/wddm.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`)**:
+  - Добавлены опциональные поля `[wddm_guard]` с `#[serde(default)]`: `decay_after_clean_runs = 5` и `decay_step_mb = 128`. Ведётся счётчик чистых запусков per-model (сбрасывается в `0` при любом `bump()`); при достижении `0` запись удаляется из `overrides_mb`.
+  - Добавлен эндпоинт `POST /admin/calibration/reset` (опциональный `?model=<id>` сбрасывает одну модель и её архитектурный override; без параметра очищает все `overrides_mb`, `baseline_gen_tok_s` и `clean_runs` с сохранением файла).
+  - Добавлен retry до 3 попыток с паузой `50 ms` при `ErrorKind::PermissionDenied` на `std::fs::rename` при сохранении `vram_calibration.json` на Windows.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added
