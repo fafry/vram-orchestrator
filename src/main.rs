@@ -10,12 +10,14 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use vram_orchestrator::config::{AppConfig, KvCacheType};
+use vram_orchestrator::doctor::{collect_doctor_report, format_doctor_text, probe_backend_binary};
 use vram_orchestrator::gguf::GgufModelInfo;
+use vram_orchestrator::host::RealHostTelemetry;
 use vram_orchestrator::proxy::{build_router, ProxyState};
 use vram_orchestrator::solver::{format_command, solve, OffloadStrategy, MIB};
-use vram_orchestrator::supervisor::{LlamaServerRunner, Supervisor};
+use vram_orchestrator::supervisor::{LlamaServerRunner, Supervisor, SystemProcessInspector};
 use vram_orchestrator::tray::{TrayConfigRuntime, TrayHandle};
-use vram_orchestrator::vram::{MockVramProvider, NvmlProvider, VramProvider};
+use vram_orchestrator::vram::{select_gpu_index, MockVramProvider, NvmlProvider, VramProvider};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -102,6 +104,13 @@ enum Commands {
         #[arg(long)]
         log_file: Option<PathBuf>,
     },
+
+    /// Inspect GPU/NVML, Host RAM/CPU, backend capabilities, and config/models readiness.
+    Doctor {
+        /// Output diagnostics as JSON (unredacted paths for automation).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn fmt_mib(bytes: u64) -> String {
@@ -147,7 +156,7 @@ async fn wait_for_shutdown_signal() {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_filter = match &cli.command {
-        Commands::DryRun { .. } => "warn",
+        Commands::DryRun { .. } | Commands::Doctor { .. } => "warn",
         Commands::Serve { .. } => "info",
     };
     let env_filter =
@@ -202,7 +211,7 @@ async fn main() -> Result<()> {
             kv,
         } => {
             if let Some(g) = gpu {
-                cfg.solver.gpu_index = g;
+                cfg.solver.gpu_index = Some(g);
             }
             if let Some(r_mb) = reclaimable_vram_mb {
                 cfg.solver.reclaimable_vram_bytes = r_mb.saturating_mul(MIB);
@@ -235,14 +244,17 @@ async fn main() -> Result<()> {
 
             let (vram, gpu_procs) = match mock_vram_mb {
                 Some(free_mb) => {
+                    let idx = cfg.solver.gpu_index.unwrap_or(0);
                     let total_mb = total_vram_mb.unwrap_or_else(|| free_mb.max(12288));
                     let p = MockVramProvider::from_mb("Simulated GPU", total_mb, free_mb);
-                    (p.query_gpu(cfg.solver.gpu_index)?, Vec::new())
+                    (p.query_gpu(idx)?, Vec::new())
                 }
                 None => {
-                    let info = NvmlProvider.query_gpu(cfg.solver.gpu_index)?;
+                    let gpus = NvmlProvider.list_gpus().unwrap_or_default();
+                    let idx = select_gpu_index(cfg.solver.gpu_index, &gpus);
+                    let info = NvmlProvider.query_gpu(idx)?;
                     let procs = NvmlProvider
-                        .query_graphics_processes(cfg.solver.gpu_index)
+                        .query_graphics_processes(idx)
                         .unwrap_or_default();
                     (info, procs)
                 }
@@ -499,6 +511,13 @@ async fn main() -> Result<()> {
                     "default backend binary path does not currently exist on disk"
                 );
             }
+            if cfg.auto_yield.enabled && cfg.auto_yield.min_free_vram_mb >= cfg.solver.safety_margin_mb {
+                warn!(
+                    min_free_vram_mb = cfg.auto_yield.min_free_vram_mb,
+                    safety_margin_mb = cfg.solver.safety_margin_mb,
+                    "auto_yield.min_free_vram_mb >= solver.safety_margin_mb; Auto-Yield may false-trigger on the loaded model after Ready"
+                );
+            }
 
             info!(addr = %bind_addr, model_count = models.len(), tray = tray_enabled, "starting vram-orchestrator (lazy loading enabled)");
             for m in &models {
@@ -511,6 +530,7 @@ async fn main() -> Result<()> {
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let idle_task = supervisor.spawn_idle_watcher(shutdown_rx.clone());
             let yield_task = supervisor.spawn_auto_yield_watcher(shutdown_rx.clone());
+            let preload_task = supervisor.spawn_preload_task(shutdown_rx.clone());
 
             let mut tray_handle = if tray_enabled {
                 let effective_log_file = log_file
@@ -568,8 +588,27 @@ async fn main() -> Result<()> {
             }
             let _ = idle_task.await;
             let _ = yield_task.await;
+            if let Some(t) = preload_task {
+                let _ = t.await;
+            }
             supervisor.shutdown().await;
             info!("orchestrator exited cleanly");
+        }
+
+        Commands::Doctor { json } => {
+            let report = collect_doctor_report(
+                &cfg,
+                cli.config.as_deref(),
+                &NvmlProvider,
+                &RealHostTelemetry,
+                &SystemProcessInspector,
+                probe_backend_binary,
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", format_doctor_text(&report));
+            }
         }
     }
 

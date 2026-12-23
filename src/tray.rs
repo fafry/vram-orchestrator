@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 
-use crate::supervisor::{AdminStatus, RuntimePhase, Supervisor};
+use crate::supervisor::{AdminStatus, GameLockMode, RuntimePhase, Supervisor};
 
 pub const ICON_SIZE: u32 = 32;
 pub const MAX_TOOLTIP_UTF16: usize = 127;
@@ -19,11 +19,15 @@ pub enum TrayVisualState {
     Loading,
     Unloading,
     Ready,
+    Locked,
     Warning,
 }
 
 impl TrayVisualState {
     pub fn from_status(status: &AdminStatus) -> Self {
+        if status.game_lock.locked {
+            return Self::Locked;
+        }
         if status.wddm_guard.spillover_suspected_on_current {
             return Self::Warning;
         }
@@ -54,6 +58,7 @@ impl TrayVisualState {
             Self::Loading => [245, 180, 35, 255],    // Amber / yellow
             Self::Unloading => [56, 189, 248, 255],  // Sky blue
             Self::Ready => [16, 185, 129, 255],      // Emerald green
+            Self::Locked => [147, 51, 234, 255],     // Purple (Game Lock)
             Self::Warning => [249, 115, 22, 255],    // Orange (Auto-Yield / WDDM)
         }
     }
@@ -64,6 +69,7 @@ impl TrayVisualState {
             Self::Loading => "Loading",
             Self::Unloading => "Unloading",
             Self::Ready => "Ready",
+            Self::Locked => "Locked",
             Self::Warning => "Warning",
         }
     }
@@ -125,21 +131,34 @@ pub fn render_tray_icon_rgba(state: TrayVisualState) -> Vec<u8> {
 
 /// Formats a compact Windows tooltip guaranteed to fit within 127 UTF-16 code units.
 pub fn format_tooltip(status: &AdminStatus) -> String {
-    let head = match (&status.state, &status.active_model) {
-        (RuntimePhase::Loading, _) => "Loading...".to_string(),
-        (RuntimePhase::Unloading, Some(m)) => format!("Unloading {}", m.id),
-        (RuntimePhase::Unloading, None) => "Unloading...".to_string(),
-        (RuntimePhase::Ready, Some(m)) => {
-            if status.wddm_guard.spillover_suspected_on_current {
-                format!("Ready {} [WDDM!]", m.id)
-            } else if m.yield_pending {
-                format!("Yielding {}", m.id)
-            } else {
-                format!("Ready {}", m.id)
-            }
+    let head = if status.game_lock.locked {
+        let mode = match status.game_lock.mode {
+            GameLockMode::Auto => "auto",
+            GameLockMode::Manual => "manual",
+            GameLockMode::None => "unknown",
+        };
+        if status.game_lock.reasons.is_empty() {
+            format!("Locked ({mode})")
+        } else {
+            format!("Locked ({mode}): {}", status.game_lock.reasons.join(", "))
         }
-        (RuntimePhase::Ready, None) => "Ready".to_string(),
-        (RuntimePhase::Idle, _) => "Idle".to_string(),
+    } else {
+        match (&status.state, &status.active_model) {
+            (RuntimePhase::Loading, _) => "Loading...".to_string(),
+            (RuntimePhase::Unloading, Some(m)) => format!("Unloading {}", m.id),
+            (RuntimePhase::Unloading, None) => "Unloading...".to_string(),
+            (RuntimePhase::Ready, Some(m)) => {
+                if status.wddm_guard.spillover_suspected_on_current {
+                    format!("Ready {} [WDDM!]", m.id)
+                } else if m.yield_pending {
+                    format!("Yielding {}", m.id)
+                } else {
+                    format!("Ready {}", m.id)
+                }
+            }
+            (RuntimePhase::Ready, None) => "Ready".to_string(),
+            (RuntimePhase::Idle, _) => "Idle".to_string(),
+        }
     };
 
     let vram_part = status
@@ -147,7 +166,7 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
         .as_ref()
         .map(|g| format!("VRAM: {:.1}/{:.1} GB", g.free_mb / 1024.0, g.total_mb / 1024.0));
 
-    let yield_part = if status.state == RuntimePhase::Idle {
+    let yield_part = if !status.game_lock.locked && status.state == RuntimePhase::Idle {
         status
             .auto_yield
             .triggering_process
@@ -158,6 +177,19 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
     };
 
     let mut parts = vec![head];
+    if !status.game_lock.locked
+        && status.state == RuntimePhase::Ready
+        && status.active_model.is_some()
+    {
+        if let Some(tps) = status.telemetry.last_gen_tok_s {
+            if tps.is_finite() && tps > 0.0 {
+                parts.push(format!("{tps:.1} tok/s"));
+            }
+        }
+    }
+    if let Some(cd) = status.game_lock.cooldown_remaining_sec {
+        parts.push(format!("cooldown: {cd}s"));
+    }
     if let Some(v) = vram_part {
         parts.push(v);
     }
@@ -169,21 +201,37 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
 
 /// Formats the disabled status header menu lines from live `AdminStatus`.
 pub fn format_menu_headers(status: &AdminStatus) -> (String, String) {
-    let line1 = match &status.active_model {
-        Some(m) => {
-            let phase = match status.state {
-                RuntimePhase::Loading => "Loading",
-                RuntimePhase::Unloading => "Unloading",
-                RuntimePhase::Ready => "Ready",
-                RuntimePhase::Idle => "Idle",
-            };
-            format!("Status: {phase} — {}", m.id)
+    let line1 = if status.game_lock.locked {
+        let mode = match status.game_lock.mode {
+            GameLockMode::Auto => "auto",
+            GameLockMode::Manual => "manual",
+            GameLockMode::None => "unknown",
+        };
+        if status.game_lock.reasons.is_empty() {
+            format!("Status: Locked ({mode})")
+        } else {
+            format!(
+                "Status: Locked ({mode}) — {}",
+                status.game_lock.reasons.join(", ")
+            )
         }
-        None => match status.state {
-            RuntimePhase::Loading => "Status: Loading...".to_string(),
-            RuntimePhase::Unloading => "Status: Unloading...".to_string(),
-            _ => "Status: Idle".to_string(),
-        },
+    } else {
+        match &status.active_model {
+            Some(m) => {
+                let phase = match status.state {
+                    RuntimePhase::Loading => "Loading",
+                    RuntimePhase::Unloading => "Unloading",
+                    RuntimePhase::Ready => "Ready",
+                    RuntimePhase::Idle => "Idle",
+                };
+                format!("Status: {phase} — {}", m.id)
+            }
+            None => match status.state {
+                RuntimePhase::Loading => "Status: Loading...".to_string(),
+                RuntimePhase::Unloading => "Status: Unloading...".to_string(),
+                _ => "Status: Idle".to_string(),
+            },
+        }
     };
     let reqs = status
         .active_model
@@ -326,6 +374,7 @@ mod win {
     const CMD_OPEN_STATUS: usize = 1003;
     const CMD_OPEN_LOGS: usize = 1004;
     const CMD_EXIT: usize = 1005;
+    const CMD_TOGGLE_GAME_LOCK: usize = 1006;
 
     struct TrayState {
         cfg: TrayConfigRuntime,
@@ -455,6 +504,18 @@ mod win {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, l2.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
+            let is_manual_locked =
+                status.game_lock.mode == crate::supervisor::GameLockMode::Manual
+                    && status.game_lock.locked;
+            let lock_label = if is_manual_locked {
+                "Снять Game Lock"
+            } else {
+                "Game Lock (Пауза GPU)"
+            };
+            let m_lock = to_wide_null(lock_label);
+            AppendMenuW(menu, MF_STRING, CMD_TOGGLE_GAME_LOCK, m_lock.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+
             let unload_flags = if model_loaded {
                 MF_STRING
             } else {
@@ -493,6 +554,22 @@ mod win {
 
     fn handle_command(hwnd: HWND, cmd_id: usize, state: &TrayState) {
         match cmd_id {
+            CMD_TOGGLE_GAME_LOCK => {
+                let is_manual_locked = {
+                    let st = state.cfg.supervisor.game_lock_status();
+                    st.locked && st.mode == crate::supervisor::GameLockMode::Manual
+                };
+                let sup = state.cfg.supervisor.clone();
+                state.cfg.rt_handle.spawn(async move {
+                    if is_manual_locked {
+                        let _ = sup.manual_unlock().await;
+                    } else {
+                        let _ = sup
+                            .manual_lock(None, Some("Tray manual lock".to_string()))
+                            .await;
+                    }
+                });
+            }
             CMD_UNLOAD => {
                 let sup = state.cfg.supervisor.clone();
                 state.cfg.rt_handle.spawn(async move {
@@ -702,7 +779,7 @@ mod win {
 mod tests {
     use super::*;
     use crate::supervisor::process::{AdminActiveModel, AdminGpuStatus, AdminWddmStatus};
-    use crate::supervisor::AutoYieldStatus;
+    use crate::supervisor::{AdminTelemetry, AutoYieldStatus, GameLockStatus};
     use std::collections::BTreeMap;
 
     fn sample_status(phase: RuntimePhase, model_id: Option<&str>, trigger: Option<&str>) -> AdminStatus {
@@ -719,6 +796,7 @@ mod tests {
             }),
             launch_plan: None,
             gpu: Some(AdminGpuStatus {
+                index: 0,
                 name: "RTX 3080 Ti".into(),
                 total_mb: 12288.0,
                 used_mb: 2662.4,
@@ -733,7 +811,16 @@ mod tests {
             },
             wddm_guard: AdminWddmStatus {
                 spillover_suspected_on_current: false,
+                spillover_reason: None,
                 calibration_overrides_mb: BTreeMap::new(),
+            },
+            telemetry: AdminTelemetry::default(),
+            game_lock: GameLockStatus {
+                locked: false,
+                mode: GameLockMode::None,
+                reasons: Vec::new(),
+                cooldown_remaining_sec: None,
+                expires_in_sec: None,
             },
         }
     }
@@ -745,6 +832,7 @@ mod tests {
             TrayVisualState::Loading,
             TrayVisualState::Unloading,
             TrayVisualState::Ready,
+            TrayVisualState::Locked,
             TrayVisualState::Warning,
         ];
         let mut center_pixels = Vec::new();
@@ -779,11 +867,38 @@ mod tests {
         assert!(tip2.encode_utf16().count() <= MAX_TOOLTIP_UTF16);
         assert!(tip2.contains("Idle"));
 
-        let st_short = sample_status(RuntimePhase::Ready, Some("qwen4-ok"), None);
+        let mut st_short = sample_status(RuntimePhase::Ready, Some("qwen4-ok"), None);
+        st_short.telemetry.last_gen_tok_s = Some(46.4);
         let tip3 = format_tooltip(&st_short);
         assert!(tip3.contains("qwen4-ok"));
+        assert!(tip3.contains("46.4 tok/s"), "got: {tip3}");
         assert!(tip3.contains("VRAM:"));
         assert!(tip3.encode_utf16().count() <= MAX_TOOLTIP_UTF16);
+
+        let mut st_auto_lock = sample_status(RuntimePhase::Idle, None, None);
+        st_auto_lock.game_lock = GameLockStatus {
+            locked: true,
+            mode: GameLockMode::Auto,
+            reasons: vec!["game.exe".into()],
+            cooldown_remaining_sec: Some(12),
+            expires_in_sec: None,
+        };
+        assert_eq!(TrayVisualState::from_status(&st_auto_lock), TrayVisualState::Locked);
+        let tip_auto = format_tooltip(&st_auto_lock);
+        assert!(tip_auto.contains("Locked (auto): game.exe"), "got: {tip_auto}");
+        assert!(tip_auto.contains("cooldown: 12s"), "got: {tip_auto}");
+
+        let mut st_manual_lock = sample_status(RuntimePhase::Idle, None, None);
+        st_manual_lock.game_lock = GameLockStatus {
+            locked: true,
+            mode: GameLockMode::Manual,
+            reasons: Vec::new(),
+            cooldown_remaining_sec: None,
+            expires_in_sec: None,
+        };
+        assert_eq!(TrayVisualState::from_status(&st_manual_lock), TrayVisualState::Locked);
+        let tip_manual = format_tooltip(&st_manual_lock);
+        assert!(tip_manual.contains("Locked (manual)"), "got: {tip_manual}");
     }
 
     #[test]

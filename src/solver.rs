@@ -114,6 +114,16 @@ pub struct SolveResult {
     pub args: Vec<String>,
 }
 
+/// Computes recommended `(threads, threads_batch)` for CPU-offloaded workloads.
+/// Uses physical cores + ~1/3 of SMT threads for `-t` and `logical - 2` (min physical) for `-tb`.
+pub fn compute_auto_threads(host: &HostInfo) -> (u32, u32) {
+    let phys = host.physical_cores.max(1);
+    let tb = host.logical_cores.saturating_sub(2).max(phys);
+    let smt_bonus = host.logical_cores.saturating_sub(phys) / 3;
+    let t = phys.saturating_add(smt_bonus).min(tb).max(phys);
+    (t, tb.max(t))
+}
+
 /// Exact KV cache size in bytes using `ggml` block sizing per non-recurrent layer.
 pub fn kv_cache_bytes(
     model: &GgufModelInfo,
@@ -1194,14 +1204,9 @@ pub fn solve_with_host(
     let (threads, threads_batch) = match (cfg.threads, cfg.threads_batch) {
         (Some(t), Some(tb)) => (Some(t.max(1)), Some(tb.max(1))),
         (manual_t, manual_tb) if cfg.auto_threads && host_offload_bytes > 0 => {
-            let phys = host.physical_cores.max(1);
-            let tb = manual_tb
-                .unwrap_or_else(|| host.logical_cores.saturating_sub(2).max(phys))
-                .max(phys);
-            // Empirical sweet spot on SMT CPUs (e.g. 6C/12T -> -t 8 -tb 10): physical cores + ~1/3 SMT.
-            let smt_bonus = host.logical_cores.saturating_sub(phys) / 3;
-            let auto_t = phys.saturating_add(smt_bonus).min(tb).max(phys);
-            let t = manual_t.unwrap_or(auto_t).max(1);
+            let (auto_t, auto_tb) = compute_auto_threads(host);
+            let tb = manual_tb.unwrap_or(auto_tb).max(host.physical_cores.max(1));
+            let t = manual_t.unwrap_or(auto_t.min(tb)).max(1);
             (Some(t), Some(tb.max(t)))
         }
         (manual_t, manual_tb) => (manual_t.map(|v| v.max(1)), manual_tb.map(|v| v.max(1))),

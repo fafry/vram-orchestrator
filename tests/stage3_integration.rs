@@ -323,6 +323,7 @@ async fn setup_stage3(
             calibration_step_mb: 256,
             max_extra_reserve_mb: 512,
             calibration_file: Some(cal_file.clone()),
+            ..Default::default()
         },
         models: models.clone(),
         ..Default::default()

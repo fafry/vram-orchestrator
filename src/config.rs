@@ -61,6 +61,23 @@ pub struct AutoYieldConfig {
     pub debounce_ticks: u32,
     #[serde(default = "default_ignore_processes")]
     pub ignore_processes: Vec<String>,
+    /// Block loading new models while a conflicting GPU process is active (Game Lock).
+    #[serde(default = "default_true")]
+    pub lock_on_conflict: bool,
+    /// Ignore non-allowlisted GPU processes using strictly less VRAM than this threshold (MiB),
+    /// unless listed in `force_lock_processes`.
+    #[serde(default = "default_min_vram_mb")]
+    pub min_vram_mb: u64,
+    /// Seconds to keep Auto-Lock active after all conflicting processes exit.
+    #[serde(default = "default_release_cooldown_sec")]
+    pub release_cooldown_sec: u64,
+    /// Case-insensitive executable names that trigger Auto-Lock immediately when running,
+    /// even before allocating `min_vram_mb`.
+    #[serde(default)]
+    pub force_lock_processes: Vec<String>,
+    /// Allow `X-Force-Load: true` header to bypass Auto-Lock (never bypasses Manual Lock).
+    #[serde(default = "default_true")]
+    pub allow_force_header: bool,
 }
 
 impl Default for AutoYieldConfig {
@@ -71,6 +88,11 @@ impl Default for AutoYieldConfig {
             min_free_vram_mb: default_min_free_vram_mb(),
             debounce_ticks: default_debounce_ticks(),
             ignore_processes: default_ignore_processes(),
+            lock_on_conflict: true,
+            min_vram_mb: default_min_vram_mb(),
+            release_cooldown_sec: default_release_cooldown_sec(),
+            force_lock_processes: Vec::new(),
+            allow_force_header: true,
         }
     }
 }
@@ -89,6 +111,18 @@ pub struct WddmGuardConfig {
     pub max_extra_reserve_mb: u64,
     #[serde(default = "default_calibration_file")]
     pub calibration_file: Option<PathBuf>,
+    /// Detect silent WDDM spillover from consecutive generation speed drops relative to baseline.
+    #[serde(default = "default_true")]
+    pub speed_drop_detection: bool,
+    /// Alert when generation speed falls below `baseline_gen_tok_s * speed_drop_ratio`.
+    #[serde(default = "default_speed_drop_ratio")]
+    pub speed_drop_ratio: f64,
+    /// Ignore short completions with fewer than this many predicted tokens.
+    #[serde(default = "default_speed_drop_min_tokens")]
+    pub speed_drop_min_tokens: u32,
+    /// Require this many consecutive slow completions before triggering `speed_drop`.
+    #[serde(default = "default_speed_drop_consecutive")]
+    pub speed_drop_consecutive: u32,
 }
 
 impl Default for WddmGuardConfig {
@@ -100,6 +134,10 @@ impl Default for WddmGuardConfig {
             calibration_step_mb: default_calibration_step_mb(),
             max_extra_reserve_mb: default_max_extra_reserve_mb(),
             calibration_file: default_calibration_file(),
+            speed_drop_detection: true,
+            speed_drop_ratio: default_speed_drop_ratio(),
+            speed_drop_min_tokens: default_speed_drop_min_tokens(),
+            speed_drop_consecutive: default_speed_drop_consecutive(),
         }
     }
 }
@@ -117,6 +155,12 @@ pub struct ServerConfig {
     pub idle_timeout_sec: u64,
     #[serde(default = "default_startup_timeout_sec")]
     pub startup_timeout_sec: u64,
+    /// Optional model ID to preload in background after `serve` starts.
+    #[serde(default)]
+    pub preload_model: Option<String>,
+    /// Delay before background preload begins (seconds).
+    #[serde(default = "default_preload_delay_sec")]
+    pub preload_delay_sec: u64,
 }
 
 impl Default for ServerConfig {
@@ -127,14 +171,17 @@ impl Default for ServerConfig {
             port: default_port(),
             idle_timeout_sec: default_idle_timeout_sec(),
             startup_timeout_sec: default_startup_timeout_sec(),
+            preload_model: None,
+            preload_delay_sec: default_preload_delay_sec(),
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SolverConfig {
+    /// Optional NVML GPU index (`None` = auto-select NVIDIA GPU with largest total VRAM).
     #[serde(default)]
-    pub gpu_index: u32,
+    pub gpu_index: Option<u32>,
     #[serde(default = "default_true")]
     pub strict_gpu: bool,
     #[serde(default = "default_safety_margin_mb", alias = "vram_reserve_mb")]
@@ -193,7 +240,7 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            gpu_index: 0,
+            gpu_index: None,
             strict_gpu: true,
             safety_margin_mb: default_safety_margin_mb(),
             cuda_overhead_mb: default_cuda_overhead_mb(),
@@ -635,6 +682,14 @@ fn default_debounce_ticks() -> u32 {
     2
 }
 
+fn default_min_vram_mb() -> u64 {
+    250
+}
+
+fn default_release_cooldown_sec() -> u64 {
+    15
+}
+
 fn default_ignore_processes() -> Vec<String> {
     [
         "dwm.exe",
@@ -688,6 +743,22 @@ fn default_max_extra_reserve_mb() -> u64 {
 
 fn default_calibration_file() -> Option<PathBuf> {
     Some(PathBuf::from("vram_calibration.json"))
+}
+
+fn default_preload_delay_sec() -> u64 {
+    15
+}
+
+fn default_speed_drop_ratio() -> f64 {
+    0.35
+}
+
+fn default_speed_drop_min_tokens() -> u32 {
+    32
+}
+
+fn default_speed_drop_consecutive() -> u32 {
+    2
 }
 
 #[cfg(test)]

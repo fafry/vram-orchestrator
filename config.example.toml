@@ -5,6 +5,9 @@ host = "127.0.0.1"
 port = 8080
 idle_timeout_sec = 300
 startup_timeout_sec = 180
+# Optional background preload after serve starts (skipped if Game Lock is active or a model is already loading/loaded):
+# preload_model = "example-model"
+preload_delay_sec = 15
 # Legacy fallback path if [backends] is empty:
 llama_server_path = "C:\\path\\to\\llama-server.exe"
 
@@ -13,10 +16,11 @@ llama_cpp = "C:\\path\\to\\llama-server.exe"
 # ik_llama = "C:\\path\\to\\ik-llama-server.exe"
 
 [solver]
-gpu_index = 0
+# Optional NVML GPU index. Omit to auto-select the NVIDIA GPU with maximum total VRAM (0 on single-GPU systems).
+# gpu_index = 0
 strict_gpu = true
 # Also accepted via alias `vram_reserve_mb`:
-safety_margin_mb = 384
+safety_margin_mb = 512
 cuda_overhead_mb = 320
 # RTX 20-30 invariant: solver always emits `-fa on`.
 flash_attn = "on"
@@ -35,8 +39,20 @@ allow_embedding_cpu_offload = true
 [auto_yield]
 enabled = true
 poll_interval_sec = 2
-min_free_vram_mb = 512
+# Keep safely below solver.safety_margin_mb to avoid self-yielding after model load.
+min_free_vram_mb = 256
 debounce_ticks = 2
+# Game Lock: block loading/switching models while a conflicting GPU process is active.
+lock_on_conflict = true
+# Ignore non-allowlisted GPU processes using less than this amount of VRAM (MiB).
+min_vram_mb = 250
+# Keep Auto-Lock active for N seconds after conflicting processes exit (launcher -> anticheat -> game guard).
+release_cooldown_sec = 15
+# Case-insensitive .exe names that trigger Auto-Lock immediately when running, even below min_vram_mb.
+force_lock_processes = []
+# Example: force_lock_processes = ["cs2.exe", "eldenring.exe", "cyberpunk2077.exe"]
+# Allow `X-Force-Load: true` HTTP header to bypass Auto-Lock (never bypasses manual /admin/lock).
+allow_force_header = true
 ignore_processes = [
     "dwm.exe",
     "explorer.exe",
@@ -74,6 +90,11 @@ overrun_tolerance_mb = 192
 calibration_step_mb = 256
 max_extra_reserve_mb = 2048
 calibration_file = "vram_calibration.json"
+# WDDM Guard 2.0: detect silent RAM spillover from consecutive generation speed drops vs EMA baseline.
+speed_drop_detection = true
+speed_drop_ratio = 0.35
+speed_drop_min_tokens = 32
+speed_drop_consecutive = 2
 
 [tray]
 # Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).

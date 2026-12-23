@@ -33,8 +33,9 @@ use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
 };
-use crate::supervisor::wddm::{check_spillover, CalibrationStore};
-use crate::vram::{VramInfo, VramProvider};
+use crate::supervisor::gamelock::{GameLockState, GameLockStatus, LockBlockInfo};
+use crate::supervisor::wddm::{check_spillover, CalibrationStore, TimingsSample};
+use crate::vram::{select_gpu_index, VramInfo, VramProvider};
 
 const STDERR_RING_CAPACITY: usize = 50;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -114,6 +115,7 @@ pub struct AdminGpuProcess {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminGpuStatus {
+    pub index: u32,
     pub name: String,
     pub total_mb: f64,
     pub used_mb: f64,
@@ -124,7 +126,17 @@ pub struct AdminGpuStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminWddmStatus {
     pub spillover_suspected_on_current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spillover_reason: Option<String>,
     pub calibration_overrides_mb: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AdminTelemetry {
+    pub last_prompt_tok_s: Option<f64>,
+    pub last_gen_tok_s: Option<f64>,
+    pub baseline_gen_tok_s: Option<f64>,
+    pub speed_drop_streak: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +147,20 @@ pub struct AdminStatus {
     pub gpu: Option<AdminGpuStatus>,
     pub auto_yield: AutoYieldStatus,
     pub wddm_guard: AdminWddmStatus,
+    pub telemetry: AdminTelemetry,
+    pub game_lock: GameLockStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualLockReport {
+    pub state: String,
+    pub locked: bool,
+    pub mode: crate::supervisor::gamelock::GameLockMode,
+    pub reasons: Vec<String>,
+    pub cooldown_remaining_sec: Option<u64>,
+    pub expires_in_sec: Option<u64>,
+    pub unloaded_model: Option<String>,
+    pub cancelled_load: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +172,8 @@ pub struct UnloadReport {
 #[derive(Debug)]
 pub enum SupervisorError {
     ModelNotFound(String),
+    GpuLocked(LockBlockInfo),
+    Cancelled { model_id: String, reason: String },
     InsufficientVram { model_id: String, reason: String },
     BackendStartFailed { model_id: String, reason: String },
     BackendTimeout {
@@ -161,6 +189,10 @@ impl std::fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModelNotFound(id) => write!(f, "model '{id}' not found in configuration"),
+            Self::GpuLocked(info) => write!(f, "{}", info.message()),
+            Self::Cancelled { model_id, reason } => {
+                write!(f, "load cancelled for model '{model_id}': {reason}")
+            }
             Self::InsufficientVram { model_id, reason } => {
                 write!(f, "insufficient VRAM for model '{model_id}': {reason}")
             }
@@ -193,6 +225,9 @@ pub struct BackendLaunchSpec {
     pub port: u16,
     pub args: Vec<String>,
     pub startup_timeout: Duration,
+    /// When set, pins `llama-server` to this NVML GPU via `CUDA_DEVICE_ORDER=PCI_BUS_ID`
+    /// and `CUDA_VISIBLE_DEVICES=<idx>`.
+    pub visible_gpu_index: Option<u32>,
 }
 
 #[async_trait]
@@ -208,6 +243,40 @@ pub trait RunningBackend: Send + Sync {
 #[async_trait]
 pub trait BackendRunner: Send + Sync {
     async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError>;
+
+    /// Starts the backend while listening for mid-load cancellation via `cancel_rx`.
+    /// Default implementation races `start()` against `cancel_rx` using `tokio::select!`.
+    async fn start_cancellable(
+        &self,
+        spec: &BackendLaunchSpec,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                Err(SupervisorError::Cancelled {
+                    model_id: spec.model_id.clone(),
+                    reason: "cancelled mid-load".to_string(),
+                })
+            }
+            res = self.start(spec) => res,
+        }
+    }
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    loop {
+        if rx.changed().await.is_err() {
+            // Sender dropped without cancelling; never fire spuriously.
+            std::future::pending::<()>().await;
+        }
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 pub trait ModelMetadataLoader: Send + Sync {
@@ -474,11 +543,33 @@ fn dump_log_tail(buf: &Arc<StdMutex<VecDeque<String>>>) -> String {
 #[async_trait]
 impl BackendRunner for LlamaServerRunner {
     async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        let (_tx, rx) = watch::channel(false);
+        self.start_cancellable(spec, rx).await
+    }
+
+    async fn start_cancellable(
+        &self,
+        spec: &BackendLaunchSpec,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        if *cancel_rx.borrow() {
+            return Err(SupervisorError::Cancelled {
+                model_id: spec.model_id.clone(),
+                reason: "cancelled before spawn".to_string(),
+            });
+        }
+
         let mut cmd = Command::new(&spec.executable);
         cmd.args(&spec.args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+
+        if let Some(gpu_idx) = spec.visible_gpu_index {
+            // Ensure NVML index ordering matches CUDA device selection on multi-GPU hosts.
+            cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+            cmd.env("CUDA_VISIBLE_DEVICES", gpu_idx.to_string());
+        }
 
         #[cfg(windows)]
         {
@@ -501,7 +592,7 @@ impl BackendRunner for LlamaServerRunner {
         })?;
         let pid = child.id();
 
-        let guard = match platform::ProcessGuard::attach(&child) {
+        let mut guard = match platform::ProcessGuard::attach(&child) {
             Ok(g) => g,
             Err(e) => {
                 let _ = child.kill().await;
@@ -544,6 +635,18 @@ impl BackendRunner for LlamaServerRunner {
         let deadline = Instant::now() + spec.startup_timeout;
 
         loop {
+            if *cancel_rx.borrow() {
+                info!(model = %spec.model_id, pid = ?pid, "load cancelled mid-flight; killing llama-server");
+                let _ = guard.terminate_and_wait(&mut child).await;
+                for task in log_tasks {
+                    task.abort();
+                }
+                return Err(SupervisorError::Cancelled {
+                    model_id: spec.model_id.clone(),
+                    reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                });
+            }
+
             match child.try_wait() {
                 Ok(Some(status)) => {
                     for task in log_tasks {
@@ -557,8 +660,7 @@ impl BackendRunner for LlamaServerRunner {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = guard.terminate_and_wait(&mut child).await;
                     return Err(SupervisorError::BackendStartFailed {
                         model_id: spec.model_id.clone(),
                         reason: format!("failed checking child status: {e}"),
@@ -566,7 +668,23 @@ impl BackendRunner for LlamaServerRunner {
                 }
             }
 
-            if let Ok(resp) = self.http.get(&health_url).send().await {
+            let health_res = tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    info!(model = %spec.model_id, pid = ?pid, "load cancelled during health poll; killing llama-server");
+                    let _ = guard.terminate_and_wait(&mut child).await;
+                    for task in log_tasks {
+                        task.abort();
+                    }
+                    return Err(SupervisorError::Cancelled {
+                        model_id: spec.model_id.clone(),
+                        reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                    });
+                }
+                resp = self.http.get(&health_url).send() => resp,
+            };
+
+            if let Ok(resp) = health_res {
                 if resp.status().is_success() {
                     info!(model = %spec.model_id, port = spec.port, pid = ?pid, "llama-server is ready");
                     return Ok(Box::new(LlamaServerProcess {
@@ -583,7 +701,6 @@ impl BackendRunner for LlamaServerRunner {
             }
 
             if Instant::now() >= deadline {
-                let mut guard = guard;
                 let _ = guard.terminate_and_wait(&mut child).await;
                 let tail = dump_log_tail(&log_ring);
                 return Err(SupervisorError::BackendTimeout {
@@ -593,7 +710,21 @@ impl BackendRunner for LlamaServerRunner {
                 });
             }
 
-            tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut cancel_rx) => {
+                    info!(model = %spec.model_id, pid = ?pid, "load cancelled while waiting to retry health; killing llama-server");
+                    let _ = guard.terminate_and_wait(&mut child).await;
+                    for task in log_tasks {
+                        task.abort();
+                    }
+                    return Err(SupervisorError::Cancelled {
+                        model_id: spec.model_id.clone(),
+                        reason: "cancelled mid-load by Game Lock or admin unload".to_string(),
+                    });
+                }
+                _ = tokio::time::sleep(HEALTH_POLL_INTERVAL) => {}
+            }
         }
     }
 }
@@ -705,6 +836,21 @@ struct RuntimeSnapshot {
     active_entry: Option<Arc<ActiveModelEntry>>,
     auto_yield: AutoYieldStatus,
     spillover_suspected_on_current: bool,
+    spillover_reason: Option<String>,
+    telemetry: AdminTelemetry,
+    game_lock: GameLockState,
+}
+
+struct CancelSlotGuard<'a> {
+    slot: &'a StdMutex<Option<watch::Sender<bool>>>,
+}
+
+impl Drop for CancelSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.take();
+        }
+    }
 }
 
 /// RAII guard holding one active-request slot on the currently loaded model.
@@ -760,6 +906,8 @@ impl Drop for ModelLease {
 
 pub struct Supervisor {
     config: AppConfig,
+    gpu_index: u32,
+    gpu_count: usize,
     models: BTreeMap<String, ModelProfile>,
     vram: Arc<dyn VramProvider>,
     runner: Arc<dyn BackendRunner>,
@@ -770,6 +918,7 @@ pub struct Supervisor {
     active: RwLock<Option<Arc<ActiveModelEntry>>>,
     runtime: StdRwLock<RuntimeSnapshot>,
     calibration: StdMutex<CalibrationStore>,
+    load_cancel_tx: StdMutex<Option<watch::Sender<bool>>>,
     yield_notify: Arc<Notify>,
     wddm_recheck_notify: Arc<Notify>,
     epoch: Instant,
@@ -823,9 +972,18 @@ impl Supervisor {
     ) -> Self {
         let calibration = CalibrationStore::load(config.wddm_guard.calibration_file.as_deref());
         let auto_yield = AutoYieldStatus::new(config.auto_yield.enabled);
+        let (gpu_index, gpu_count) = match vram.list_gpus() {
+            Ok(gpus) => (
+                select_gpu_index(config.solver.gpu_index, &gpus),
+                gpus.len(),
+            ),
+            Err(_) => (config.solver.gpu_index.unwrap_or(0), 1),
+        };
         let map = models.into_iter().map(|m| (m.id.clone(), m)).collect();
         Self {
             config,
+            gpu_index,
+            gpu_count,
             models: map,
             vram,
             runner,
@@ -839,8 +997,12 @@ impl Supervisor {
                 active_entry: None,
                 auto_yield,
                 spillover_suspected_on_current: false,
+                spillover_reason: None,
+                telemetry: AdminTelemetry::default(),
+                game_lock: GameLockState::Unlocked,
             }),
             calibration: StdMutex::new(calibration),
+            load_cancel_tx: StdMutex::new(None),
             yield_notify: Arc::new(Notify::new()),
             wddm_recheck_notify: Arc::new(Notify::new()),
             epoch: Instant::now(),
@@ -859,6 +1021,18 @@ impl Supervisor {
         self.epoch.elapsed().as_millis() as u64
     }
 
+    pub fn gpu_index(&self) -> u32 {
+        self.gpu_index
+    }
+
+    fn visible_gpu_env(&self) -> Option<u32> {
+        if self.gpu_count > 1 || self.gpu_index > 0 {
+            Some(self.gpu_index)
+        } else {
+            None
+        }
+    }
+
     fn set_phase(&self, phase: RuntimePhase, entry: Option<Arc<ActiveModelEntry>>) {
         if let Ok(mut rt) = self.runtime.write() {
             rt.phase = phase;
@@ -867,6 +1041,8 @@ impl Supervisor {
             }
             if phase == RuntimePhase::Idle {
                 rt.spillover_suspected_on_current = false;
+                rt.spillover_reason = None;
+                rt.telemetry.speed_drop_streak = 0;
             }
         }
     }
@@ -895,23 +1071,338 @@ impl Supervisor {
         entry.map(|e| e.snapshot(self.now_ms()))
     }
 
+    /// Fires the mid-load cancellation signal if a backend start is currently in flight.
+    /// Returns `true` if there was an active loading backend to signal.
+    pub fn cancel_active_load(&self) -> bool {
+        if let Ok(guard) = self.load_cancel_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(true);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn game_lock_status(&self) -> GameLockStatus {
+        let now = Instant::now();
+        self.runtime
+            .read()
+            .map(|rt| rt.game_lock.status_at(now))
+            .unwrap_or_else(|_| GameLockState::Unlocked.status_at(now))
+    }
+
+    fn check_lock_for_acquire(&self, force_load: bool) -> Result<(), SupervisorError> {
+        let now = Instant::now();
+        let res = self.runtime.read().ok().map(|rt| {
+            rt.game_lock
+                .check_acquire(now, force_load, self.config.auto_yield.allow_force_header)
+        });
+        if let Some(Err(block)) = res {
+            return Err(SupervisorError::GpuLocked(block));
+        }
+        Ok(())
+    }
+
+    fn reconcile_expired_lock_if_needed(&self) {
+        let now = Instant::now();
+        let (was_manual_expired, was_auto_expired) = match self.runtime.read() {
+            Ok(rt) => match &rt.game_lock {
+                GameLockState::ManualLocked {
+                    expires_at: Some(t),
+                    ..
+                } if now >= *t => (true, false),
+                GameLockState::AutoLocked {
+                    cooldown_until: Some(t),
+                    ..
+                } if now >= *t => (false, true),
+                _ => (false, false),
+            },
+            Err(_) => (false, false),
+        };
+        if !was_manual_expired && !was_auto_expired {
+            return;
+        }
+        if was_auto_expired {
+            if let Ok(mut rt) = self.runtime.write() {
+                if rt.game_lock.is_expired_at(now) {
+                    rt.game_lock = GameLockState::Unlocked;
+                }
+            }
+            return;
+        }
+        if was_manual_expired {
+            // If ManualLocked TTL expired while a game is running, transition directly into AutoLocked.
+            let next_auto = self.probe_auto_lock_triggers(None);
+            if let Ok(mut rt) = self.runtime.write() {
+                if matches!(rt.game_lock, GameLockState::ManualLocked { .. })
+                    && rt.game_lock.is_expired_at(now)
+                {
+                    if let Some((triggers, reason, proc_label)) = next_auto {
+                        rt.game_lock.enter_auto_lock(triggers);
+                        rt.auto_yield.record(AutoYieldEvent {
+                            triggered_at_unix: unix_timestamp_now(),
+                            reason,
+                            triggering_process: proc_label,
+                        });
+                    } else {
+                        rt.game_lock = GameLockState::Unlocked;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records inference timings from `llama-server` and runs WDDM Guard 2.0 speed-drop detection.
+    pub fn record_timings(&self, model_id: &str, sample: TimingsSample) {
+        let prompt_tps = sample
+            .prompt_per_second
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let gen_tps = sample
+            .predicted_per_second
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let predicted_n = sample.predicted_n.unwrap_or(0);
+
+        let cfg = &self.config.wddm_guard;
+        let min_tokens = cfg.speed_drop_min_tokens;
+        let consecutive_limit = cfg.speed_drop_consecutive.max(1);
+        let ratio = cfg.speed_drop_ratio.clamp(0.0, 1.0);
+
+        let (active_entry, already_spillover) = match self.runtime.read() {
+            Ok(rt) => (rt.active_entry.clone(), rt.spillover_suspected_on_current),
+            Err(_) => (None, false),
+        };
+
+        // Update raw telemetry values immediately.
+        let mut updated_baseline: Option<f64> = self
+            .calibration
+            .lock()
+            .ok()
+            .and_then(|c| c.baseline_gen_tok_s(model_id));
+        let mut trigger_spillover = false;
+        let mut new_streak: Option<u32> = None;
+
+        if let Some(tps) = gen_tps {
+            if predicted_n >= min_tokens {
+                let is_drop = cfg.enabled
+                    && cfg.speed_drop_detection
+                    && updated_baseline.is_some_and(|base| base > 0.0 && tps < base * ratio);
+
+                if is_drop {
+                    let streak = self
+                        .runtime
+                        .write()
+                        .ok()
+                        .map(|mut rt| {
+                            rt.telemetry.speed_drop_streak =
+                                rt.telemetry.speed_drop_streak.saturating_add(1);
+                            rt.telemetry.speed_drop_streak
+                        })
+                        .unwrap_or(0);
+                    new_streak = Some(streak);
+                    if streak >= consecutive_limit {
+                        trigger_spillover = true;
+                    }
+                } else {
+                    new_streak = Some(0);
+                    if !already_spillover {
+                        if let Ok(mut store) = self.calibration.lock() {
+                            let next = store.update_baseline(model_id, tps);
+                            store.save_atomic(cfg.calibration_file.as_deref());
+                            updated_baseline = Some(next);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut rt) = self.runtime.write() {
+            if let Some(p) = prompt_tps {
+                rt.telemetry.last_prompt_tok_s = Some(p);
+            }
+            if let Some(g) = gen_tps {
+                rt.telemetry.last_gen_tok_s = Some(g);
+            }
+            if updated_baseline.is_some() {
+                rt.telemetry.baseline_gen_tok_s = updated_baseline;
+            }
+            if let Some(s) = new_streak {
+                rt.telemetry.speed_drop_streak = s;
+            }
+            if trigger_spillover {
+                rt.spillover_suspected_on_current = true;
+                rt.spillover_reason = Some("speed_drop".to_string());
+            }
+        }
+
+        if trigger_spillover {
+            let (arch_key, already_bumped) = match active_entry.as_ref() {
+                Some(entry) => (
+                    entry.architecture.clone(),
+                    entry.spillover_suspected.swap(true, Ordering::AcqRel),
+                ),
+                None => (model_id.to_string(), false),
+            };
+            if !already_bumped {
+                let new_extra = self
+                    .calibration
+                    .lock()
+                    .ok()
+                    .map(|mut store| {
+                        let next = store.bump(&arch_key, cfg);
+                        store.save_atomic(cfg.calibration_file.as_deref());
+                        next
+                    })
+                    .unwrap_or(0);
+                warn!(
+                    model = %model_id,
+                    arch = %arch_key,
+                    gen_tok_s = ?gen_tps,
+                    baseline_tok_s = ?updated_baseline,
+                    ratio = ratio,
+                    consecutive = consecutive_limit,
+                    new_extra_reserve_mb = new_extra,
+                    "WDDM Guard 2.0 triggered by speed_drop — calibrated extra VRAM reserve"
+                );
+            }
+        }
+    }
+
+    /// Background preload helper used by `server.preload_model`.
+    /// Skips cleanly if Game Lock is active or a model is already loading/loaded.
+    pub async fn run_preload_once(&self, model_id: &str) -> bool {
+        if !self.has_model(model_id) {
+            warn!(model = %model_id, "preload skipped: model not found in config");
+            return false;
+        }
+        let lock_status = self.game_lock_status();
+        if lock_status.locked {
+            info!(
+                model = %model_id,
+                mode = lock_status.mode.as_str(),
+                reasons = ?lock_status.reasons,
+                "preload skipped: Game Lock is active"
+            );
+            return false;
+        }
+        let is_idle = self
+            .runtime
+            .read()
+            .map(|rt| rt.phase == RuntimePhase::Idle && rt.active_entry.is_none())
+            .unwrap_or(false);
+        if !is_idle {
+            info!(model = %model_id, "preload skipped: a model is already loaded or loading");
+            return false;
+        }
+        info!(model = %model_id, "starting background preload");
+        match self.acquire(model_id).await {
+            Ok(lease) => {
+                drop(lease);
+                info!(model = %model_id, "background preload completed");
+                true
+            }
+            Err(SupervisorError::GpuLocked(info)) => {
+                info!(
+                    model = %model_id,
+                    mode = info.mode.as_str(),
+                    reasons = ?info.reasons,
+                    "background preload skipped/cancelled by Game Lock"
+                );
+                false
+            }
+            Err(e) => {
+                warn!(model = %model_id, error = %e, "background preload failed");
+                false
+            }
+        }
+    }
+
+    /// Spawns the optional background `preload_model` task.
+    pub fn spawn_preload_task(
+        self: &Arc<Self>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> Option<JoinHandle<()>> {
+        let model_id = self
+            .config
+            .server
+            .preload_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let delay = Duration::from_secs(self.config.server.preload_delay_sec);
+        let sup = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            if !delay.is_zero() {
+                info!(
+                    model = %model_id,
+                    delay_sec = delay.as_secs(),
+                    "scheduled background preload"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                }
+            }
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let _ = sup.run_preload_once(&model_id).await;
+        }))
+    }
+
+    fn probe_auto_lock_triggers(
+        &self,
+        active_backend_pid: Option<u32>,
+    ) -> Option<(Vec<String>, String, Option<String>)> {
+        if !self.config.auto_yield.enabled || !self.config.auto_yield.lock_on_conflict {
+            return None;
+        }
+        let vram = self.vram.query_gpu(self.gpu_index).ok()?;
+        let procs = self
+            .vram
+            .query_graphics_processes(self.gpu_index)
+            .unwrap_or_default();
+        let eval = AutoYieldEvaluator::new(&self.config.auto_yield);
+        let report = eval.detect_conflicts(active_backend_pid, &vram, &procs, self.inspector.as_ref());
+        if report.has_conflict() {
+            let reason = report
+                .reason
+                .unwrap_or_else(|| format!("GPU conflict: {}", report.triggers.join(", ")));
+            Some((report.triggers, reason, report.triggering_process))
+        } else {
+            None
+        }
+    }
+
     /// Non-blocking administrative status snapshot for `GET /admin/status`.
     /// NEVER acquires `switch_lock` so it responds instantaneously even during a model load.
     pub fn admin_status(&self) -> AdminStatus {
-        let (phase, active_entry, auto_yield, spillover) = match self.runtime.read() {
-            Ok(rt) => (
-                rt.phase,
-                rt.active_entry.clone(),
-                rt.auto_yield.clone(),
-                rt.spillover_suspected_on_current,
-            ),
-            Err(_) => (
-                RuntimePhase::Idle,
-                None,
-                AutoYieldStatus::new(self.config.auto_yield.enabled),
-                false,
-            ),
-        };
+        let now = Instant::now();
+        let (phase, active_entry, auto_yield, spillover, spillover_reason, telemetry, game_lock) =
+            match self.runtime.read() {
+                Ok(rt) => (
+                    rt.phase,
+                    rt.active_entry.clone(),
+                    rt.auto_yield.clone(),
+                    rt.spillover_suspected_on_current,
+                    rt.spillover_reason.clone(),
+                    rt.telemetry.clone(),
+                    rt.game_lock.status_at(now),
+                ),
+                Err(_) => (
+                    RuntimePhase::Idle,
+                    None,
+                    AutoYieldStatus::new(self.config.auto_yield.enabled),
+                    false,
+                    None,
+                    AdminTelemetry::default(),
+                    GameLockState::Unlocked.status_at(now),
+                ),
+            };
 
         let now_ms = self.now_ms();
         let active_model = active_entry.as_ref().map(|e| {
@@ -931,12 +1422,12 @@ impl Supervisor {
         let ignore_eval = AutoYieldEvaluator::new(&self.config.auto_yield);
         let gpu = self
             .vram
-            .query_gpu(self.config.solver.gpu_index)
+            .query_gpu(self.gpu_index)
             .ok()
             .map(|info| {
                 let procs = self
                     .vram
-                    .query_graphics_processes(self.config.solver.gpu_index)
+                    .query_graphics_processes(self.gpu_index)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|p| {
@@ -952,6 +1443,7 @@ impl Supervisor {
                     })
                     .collect();
                 AdminGpuStatus {
+                    index: info.index,
                     name: info.name,
                     total_mb: info.total_bytes as f64 / MIB as f64,
                     used_mb: info.used_bytes as f64 / MIB as f64,
@@ -968,18 +1460,35 @@ impl Supervisor {
             auto_yield,
             wddm_guard: AdminWddmStatus {
                 spillover_suspected_on_current: spillover,
+                spillover_reason,
                 calibration_overrides_mb: self.calibration_snapshot(),
             },
+            telemetry,
+            game_lock,
         }
     }
 
     /// Acquires an active-request lease for `model_id`, lazily loading or hot-swapping as needed.
     pub async fn acquire(&self, model_id: &str) -> Result<ModelLease, SupervisorError> {
+        self.acquire_with_options(model_id, false).await
+    }
+
+    /// Acquires an active-request lease for `model_id`.
+    /// When `force_load` is `true` (via `X-Force-Load: true`), `AutoLocked` may be bypassed
+    /// if `auto_yield.allow_force_header` is enabled; `ManualLocked` is never bypassed.
+    pub async fn acquire_with_options(
+        &self,
+        model_id: &str,
+        force_load: bool,
+    ) -> Result<ModelLease, SupervisorError> {
         let profile = self
             .models
             .get(model_id)
             .cloned()
             .ok_or_else(|| SupervisorError::ModelNotFound(model_id.to_string()))?;
+
+        self.reconcile_expired_lock_if_needed();
+        self.check_lock_for_acquire(force_load)?;
 
         // Fast path: requested model is already active and not draining for a switch/yield.
         {
@@ -996,6 +1505,9 @@ impl Supervisor {
 
         // Slow path: serialize model load/switch transitions.
         let _switch_guard = self.switch_lock.lock().await;
+
+        self.reconcile_expired_lock_if_needed();
+        self.check_lock_for_acquire(force_load)?;
 
         // Double-checked locking after acquiring switch_lock.
         let old_entry = {
@@ -1147,12 +1659,54 @@ impl Supervisor {
             port,
             args,
             startup_timeout: Duration::from_secs(self.config.server.startup_timeout_sec.max(1)),
+            visible_gpu_index: self.visible_gpu_env(),
         };
 
-        self.set_phase(RuntimePhase::Loading, None);
-        let running = match self.runner.start(&spec).await {
-            Ok(r) => r,
+        // Atomically verify lock state and install the cancel channel so no Game Lock trigger
+        // can slip between the check and the start call.
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        {
+            let now = Instant::now();
+            let mut rt = self
+                .runtime
+                .write()
+                .map_err(|_| SupervisorError::GpuError("runtime state lock poisoned".into()))?;
+            if let Err(block) =
+                rt.game_lock
+                    .check_acquire(now, force_load, self.config.auto_yield.allow_force_header)
+            {
+                return Err(SupervisorError::GpuLocked(block));
+            }
+            if let Ok(mut slot) = self.load_cancel_tx.lock() {
+                *slot = Some(cancel_tx);
+            }
+            rt.phase = RuntimePhase::Loading;
+        }
+        let cancel_guard = CancelSlotGuard {
+            slot: &self.load_cancel_tx,
+        };
+
+        let running = match self.runner.start_cancellable(&spec, cancel_rx).await {
+            Ok(r) => {
+                drop(cancel_guard);
+                r
+            }
+            Err(SupervisorError::Cancelled { model_id, reason }) => {
+                drop(cancel_guard);
+                self.set_phase(RuntimePhase::Idle, None);
+                if let Err(block) = self.runtime.read().ok().map_or(Ok(()), |rt| {
+                    rt.game_lock.check_acquire(
+                        Instant::now(),
+                        force_load,
+                        self.config.auto_yield.allow_force_header,
+                    )
+                }) {
+                    return Err(SupervisorError::GpuLocked(block));
+                }
+                return Err(SupervisorError::Cancelled { model_id, reason });
+            }
             Err(e) => {
+                drop(cancel_guard);
                 self.set_phase(RuntimePhase::Idle, None);
                 return Err(e);
             }
@@ -1205,7 +1759,7 @@ impl Supervisor {
         if !self.config.wddm_guard.enabled {
             return;
         }
-        let Ok(after_vram) = self.vram.query_gpu(self.config.solver.gpu_index) else {
+        let Ok(after_vram) = self.vram.query_gpu(self.gpu_index) else {
             return;
         };
         let predicted = entry.plan.memory.total_projected_bytes;
@@ -1228,6 +1782,7 @@ impl Supervisor {
                     || rt.active_entry.is_none()
                 {
                     rt.spillover_suspected_on_current = true;
+                    rt.spillover_reason = Some("vram_check".to_string());
                 }
             }
             if !already_bumped {
@@ -1326,42 +1881,184 @@ impl Supervisor {
         false
     }
 
-    /// Performs a single Auto-Yield polling tick using the provided evaluator.
+    /// Performs a single Auto-Yield + Game Lock polling tick using the provided evaluator.
+    /// Runs even when no model is loaded so active games lock out new requests immediately.
     pub async fn run_auto_yield_tick(&self, evaluator: &mut AutoYieldEvaluator) -> bool {
         if !self.config.auto_yield.enabled {
             return false;
         }
-        let (loaded, pid) = {
+
+        let now = Instant::now();
+        let active_pid = {
             let guard = self.active.read().await;
-            match guard.as_ref() {
-                Some(e) => (true, e.pid),
-                None => (false, None),
-            }
+            guard.as_ref().and_then(|e| e.pid)
         };
-        if !loaded {
+
+        // Handle ManualLocked state (skip auto transitions while active; reconcile when expired).
+        let (phase, manual_active, manual_expired) = match self.runtime.read() {
+            Ok(rt) => {
+                let (ma, me) = match &rt.game_lock {
+                    GameLockState::ManualLocked { .. } if !rt.game_lock.is_expired_at(now) => {
+                        (true, false)
+                    }
+                    GameLockState::ManualLocked { .. } => (false, true),
+                    _ => (false, false),
+                };
+                (rt.phase, ma, me)
+            }
+            Err(_) => (RuntimePhase::Idle, false, false),
+        };
+        if manual_active {
             evaluator.reset();
             return false;
         }
-        let Ok(vram) = self.vram.query_gpu(self.config.solver.gpu_index) else {
+
+        let Ok(vram) = self.vram.query_gpu(self.gpu_index) else {
             return false;
         };
         let procs = self
             .vram
-            .query_graphics_processes(self.config.solver.gpu_index)
+            .query_graphics_processes(self.gpu_index)
             .unwrap_or_default();
 
-        if let Some(decision) =
-            evaluator.evaluate(loaded, pid, &vram, &procs, self.inspector.as_ref())
-        {
-            return self
-                .trigger_auto_yield(decision.reason, decision.triggering_process)
-                .await;
+        // Suppress the free VRAM floor check while our own backend is loading/unloading weights.
+        let check_low_vram = !matches!(phase, RuntimePhase::Loading | RuntimePhase::Unloading);
+        let report = evaluator.detect_conflicts_with_options(
+            active_pid,
+            &vram,
+            &procs,
+            self.inspector.as_ref(),
+            check_low_vram,
+        );
+        let has_conflict = report.has_conflict();
+        let lock_on_conflict = self.config.auto_yield.lock_on_conflict;
+
+        if has_conflict {
+            let (in_auto_cooldown, triggers_for_reset) = match self.runtime.read() {
+                Ok(rt) => match &rt.game_lock {
+                    GameLockState::AutoLocked {
+                        cooldown_until: Some(_),
+                        ..
+                    } => (true, Some(report.triggers.clone())),
+                    _ => (false, None),
+                },
+                Err(_) => (false, None),
+            };
+
+            // During cooldown or right after ManualLocked TTL expired, re-lock immediately
+            // without debounce so launcher -> anticheat -> game transitions cannot slip through.
+            if (in_auto_cooldown || manual_expired) && lock_on_conflict {
+                let triggers = triggers_for_reset.unwrap_or_else(|| report.triggers.clone());
+                let reason = report
+                    .reason
+                    .unwrap_or_else(|| format!("GPU conflict: {}", triggers.join(", ")));
+                let proc_label = report.triggering_process;
+                if let Ok(mut rt) = self.runtime.write() {
+                    rt.game_lock.enter_auto_lock(triggers);
+                    rt.auto_yield.record(AutoYieldEvent {
+                        triggered_at_unix: unix_timestamp_now(),
+                        reason: reason.clone(),
+                        triggering_process: proc_label.clone(),
+                    });
+                }
+                evaluator.reset();
+                self.cancel_active_load();
+                return self.trigger_auto_yield(reason, proc_label).await;
+            }
+
+            if let Some(decision) = evaluator.evaluate_report(report) {
+                if lock_on_conflict {
+                    if let Ok(mut rt) = self.runtime.write() {
+                        rt.game_lock.enter_auto_lock(decision.triggers);
+                    }
+                    // Immediately abort any mid-flight backend load (spawn -> health ready).
+                    self.cancel_active_load();
+                }
+                return self
+                    .trigger_auto_yield(decision.reason, decision.triggering_process)
+                    .await;
+            }
+            return false;
+        }
+
+        // No conflicts on this tick: reset debounce and advance cooldown / expiry.
+        evaluator.reset();
+        let cooldown = Duration::from_secs(self.config.auto_yield.release_cooldown_sec);
+        if let Ok(mut rt) = self.runtime.write() {
+            if rt.game_lock.on_conflicts_cleared(now, cooldown) {
+                info!("Game Lock released (no active conflicting GPU processes)");
+            }
         }
         false
     }
 
+    /// Enables `ManualLocked` (with optional TTL in minutes and optional reason), cancels any
+    /// in-flight model load immediately, and unloads any currently running backend.
+    pub async fn manual_lock(&self, minutes: Option<u64>, reason: Option<String>) -> ManualLockReport {
+        let now = Instant::now();
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.game_lock.enter_manual_lock(minutes, reason, now);
+        }
+        let cancelled_load = self.cancel_active_load();
+
+        // Force-unload any active model immediately (also waits cleanly for a cancelled load to drop switch_lock).
+        let unload = self.manual_unload(true).await;
+        let status = self.game_lock_status();
+        info!(
+            mode = status.mode.as_str(),
+            expires_in_sec = ?status.expires_in_sec,
+            cancelled_load,
+            unloaded_model = ?unload.unloaded_model,
+            "manual Game Lock enabled"
+        );
+        ManualLockReport {
+            state: status.state_label().to_string(),
+            locked: status.locked,
+            mode: status.mode,
+            reasons: status.reasons,
+            cooldown_remaining_sec: status.cooldown_remaining_sec,
+            expires_in_sec: status.expires_in_sec,
+            unloaded_model: unload.unloaded_model,
+            cancelled_load,
+        }
+    }
+
+    /// Removes `ManualLocked` and returns the actual current lock state (`unlocked` or
+    /// `auto_locked` if a conflicting game/3D process is still running).
+    pub async fn manual_unlock(&self) -> GameLockStatus {
+        let was_manual = self
+            .runtime
+            .read()
+            .map(|rt| matches!(rt.game_lock, GameLockState::ManualLocked { .. }))
+            .unwrap_or(false);
+
+        if was_manual {
+            let active_pid = self.active.read().await.as_ref().and_then(|e| e.pid);
+            let next_auto = self.probe_auto_lock_triggers(active_pid);
+            if let Ok(mut rt) = self.runtime.write() {
+                if matches!(rt.game_lock, GameLockState::ManualLocked { .. }) {
+                    if let Some((triggers, reason, proc_label)) = next_auto {
+                        rt.game_lock.enter_auto_lock(triggers);
+                        rt.auto_yield.record(AutoYieldEvent {
+                            triggered_at_unix: unix_timestamp_now(),
+                            reason,
+                            triggering_process: proc_label,
+                        });
+                        info!("manual Game Lock removed; active conflict kept GPU in AutoLocked");
+                    } else {
+                        rt.game_lock = GameLockState::Unlocked;
+                        info!("manual Game Lock removed; GPU is now unlocked");
+                    }
+                }
+            }
+        }
+        self.game_lock_status()
+    }
+
     /// Manual unload used by `POST /admin/unload[?force=true]`.
     pub async fn manual_unload(&self, force: bool) -> UnloadReport {
+        // Immediately abort any mid-flight backend load before waiting on switch_lock.
+        self.cancel_active_load();
         let _switch_guard = self.switch_lock.lock().await;
         let entry = {
             let guard = self.active.read().await;
@@ -1530,7 +2227,7 @@ impl Supervisor {
 
     fn query_vram(&self) -> Result<VramInfo, SupervisorError> {
         self.vram
-            .query_gpu(self.config.solver.gpu_index)
+            .query_gpu(self.gpu_index)
             .map_err(|e| SupervisorError::GpuError(format!("{e:#}")))
     }
 
@@ -1540,13 +2237,13 @@ impl Supervisor {
         }
         let initial_free = self
             .vram
-            .query_gpu(self.config.solver.gpu_index)
+            .query_gpu(self.gpu_index)
             .map(|i| i.free_bytes)
             .unwrap_or(0);
         let deadline = Instant::now() + self.opts.vram_settle_timeout;
         let mut prev_free: Option<u64> = None;
         while Instant::now() < deadline {
-            if let Ok(info) = self.vram.query_gpu(self.config.solver.gpu_index) {
+            if let Ok(info) = self.vram.query_gpu(self.gpu_index) {
                 if info.free_bytes >= expected_free.saturating_sub(256 * MIB) {
                     return;
                 }

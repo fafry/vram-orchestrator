@@ -1,14 +1,16 @@
 pub mod autoyield;
+pub mod gamelock;
 pub mod process;
 pub mod wddm;
 
 pub use autoyield::{
-    AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector, SystemProcessInspector,
-    YieldDecision,
+    AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ConflictReport, ProcessInspector,
+    SystemProcessInspector, YieldDecision,
 };
+pub use gamelock::{GameLockMode, GameLockState, GameLockStatus, LockBlockInfo};
 pub use process::{
-    ActiveModelState, AdminStatus, BackendLaunchSpec, BackendRunner, LlamaServerRunner, ModelLease,
-    ModelMetadataLoader, RunningBackend, RuntimePhase, Supervisor, SupervisorError,
-    SupervisorOptions, UnloadReport,
+    ActiveModelState, AdminStatus, AdminTelemetry, BackendLaunchSpec, BackendRunner,
+    LlamaServerRunner, ManualLockReport, ModelLease, ModelMetadataLoader, RunningBackend,
+    RuntimePhase, Supervisor, SupervisorError, SupervisorOptions, UnloadReport,
 };
-pub use wddm::{check_spillover, CalibrationStore, SpilloverReport};
+pub use wddm::{check_spillover, CalibrationStore, SpilloverReport, TimingsSample};

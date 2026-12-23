@@ -33,11 +33,33 @@ pub struct VramInfo {
 pub trait VramProvider: Send + Sync {
     fn query_gpu(&self, index: u32) -> Result<VramInfo>;
 
+    /// Lists all detected NVIDIA GPUs (default returns only index 0 via `query_gpu`).
+    fn list_gpus(&self) -> Result<Vec<VramInfo>> {
+        Ok(vec![self.query_gpu(0)?])
+    }
+
+    /// Returns the NVIDIA driver version string if available.
+    fn driver_version(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Lists running graphics/3D processes on the GPU (used for Auto-Yield in Stage 3).
     /// Processes reporting `UsedGpuMemory::Unavailable` on Windows WDDM are preserved with `None`.
     fn query_graphics_processes(&self, _index: u32) -> Result<Vec<GpuProcess>> {
         Ok(Vec::new())
     }
+}
+
+/// Picks the GPU index to use: explicit `configured` index, otherwise the GPU with the
+/// largest total VRAM (ties broken by lowest index; fallback `0` if list is empty).
+pub fn select_gpu_index(configured: Option<u32>, gpus: &[VramInfo]) -> u32 {
+    if let Some(idx) = configured {
+        return idx;
+    }
+    gpus.iter()
+        .max_by(|a, b| a.total_bytes.cmp(&b.total_bytes).then_with(|| b.index.cmp(&a.index)))
+        .map(|g| g.index)
+        .unwrap_or(0)
 }
 
 pub struct NvmlProvider;
@@ -68,6 +90,41 @@ impl VramProvider for NvmlProvider {
             used_bytes: mem.used,
             source: "nvml".to_string(),
         })
+    }
+
+    fn list_gpus(&self) -> Result<Vec<VramInfo>> {
+        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
+        let count = nvml
+            .device_count()
+            .context("failed to query NVML device count")?;
+        let mut gpus = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let device = nvml
+                .device_by_index(index)
+                .with_context(|| format!("failed to get NVML device #{index}"))?;
+            let name = device
+                .name()
+                .unwrap_or_else(|_| format!("GPU #{index}"))
+                .trim()
+                .to_string();
+            let mem = device
+                .memory_info()
+                .with_context(|| format!("failed to read memory info on GPU #{index}"))?;
+            gpus.push(VramInfo {
+                index,
+                name,
+                total_bytes: mem.total,
+                free_bytes: mem.free,
+                used_bytes: mem.used,
+                source: "nvml".to_string(),
+            });
+        }
+        Ok(gpus)
+    }
+
+    fn driver_version(&self) -> Result<Option<String>> {
+        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
+        Ok(nvml.sys_driver_version().ok())
     }
 
     fn query_graphics_processes(&self, index: u32) -> Result<Vec<GpuProcess>> {
@@ -142,5 +199,30 @@ mod tests {
     fn unavailable_wddm_gpu_memory_keeps_process() {
         assert_eq!(map_used_gpu_memory(UsedGpuMemory::Used(512 * MIB)), Some(512 * MIB));
         assert_eq!(map_used_gpu_memory(UsedGpuMemory::Unavailable), None);
+    }
+
+    #[test]
+    fn select_gpu_index_picks_explicit_or_largest_vram() {
+        let gpus = vec![
+            VramInfo {
+                index: 0,
+                name: "RTX 3060".into(),
+                total_bytes: 6144 * MIB,
+                free_bytes: 5000 * MIB,
+                used_bytes: 1144 * MIB,
+                source: "mock".into(),
+            },
+            VramInfo {
+                index: 1,
+                name: "RTX 3080 Ti".into(),
+                total_bytes: 12288 * MIB,
+                free_bytes: 10000 * MIB,
+                used_bytes: 2288 * MIB,
+                source: "mock".into(),
+            },
+        ];
+        assert_eq!(select_gpu_index(None, &gpus), 1);
+        assert_eq!(select_gpu_index(Some(0), &gpus), 0);
+        assert_eq!(select_gpu_index(None, &[]), 0);
     }
 }

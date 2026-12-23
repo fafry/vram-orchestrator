@@ -1,4 +1,5 @@
 pub mod config;
+pub mod doctor;
 pub mod gguf;
 pub mod host;
 pub mod proxy;

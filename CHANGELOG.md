@@ -2,6 +2,29 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.3.0] - 2026-12-24
+
+### Added
+- **Game Lock & Cancel Mid-Load (`src/supervisor/gamelock.rs`, `src/supervisor/autoyield.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`, `src/tray.rs`)**:
+  - Thread-safe `GameLockState` (`Unlocked`, `AutoLocked`, `ManualLocked`) with `release_cooldown_sec` (default `15s`) against launcher → anti-cheat → game reload loops and optional TTL for manual lock.
+  - `[auto_yield]` options: `lock_on_conflict = true`, `min_vram_mb = 250`, `release_cooldown_sec = 15`, `force_lock_processes = []` (checked via WinAPI `CreateToolhelp32Snapshot` on Windows, zero external tools), and `allow_force_header = true`.
+  - Mid-load cancellation via `watch::channel` + `tokio::select!` in `LlamaServerRunner::start_cancellable`, killing `llama-server` immediately on Game Lock / `/admin/lock` / `/admin/unload` and unblocking waiting clients with `503`.
+  - OpenAI-compatible `503 Service Unavailable` + `Retry-After` (`type`/`code: "gpu_locked"`, `mode`, `reasons`), `X-Force-Load: true` bypass (for `AutoLocked` only), `POST /admin/lock`, `POST /admin/unlock`, and `game_lock` in `GET /admin/status`.
+  - Native tray **Locked** icon (purple `#9333EA`), **Game Lock** toggle menu item, and reason/cooldown tooltip.
+- **WDDM Guard 2.0 & live `tok/s` telemetry (`src/proxy/routes.rs`, `src/supervisor/wddm.rs`, `src/supervisor/process.rs`, `src/tray.rs`)**:
+  - Zero-buffering `SseTimingsInspector` for streaming SSE (handles lines split across TCP chunks) and JSON `timings` parser for non-stream responses (`prompt_per_second`, `predicted_per_second`, `predicted_n`).
+  - `[wddm_guard]` options: `speed_drop_detection = true`, `speed_drop_ratio = 0.35`, `speed_drop_min_tokens = 32`, `speed_drop_consecutive = 2`.
+  - Persistent per-model `baseline_gen_tok_s` (EMA, `alpha = 0.2`) in `vram_calibration.json` (backward-compatible with existing files). Triggers `spillover_suspected_on_current = true` (`spillover_reason = "speed_drop"`) and bumps `extra_reserve_mb` after consecutive slow responses.
+  - Added `telemetry` (`last_prompt_tok_s`, `last_gen_tok_s`, `baseline_gen_tok_s`, `speed_drop_streak`) in `GET /admin/status` and live `{tok/s}` in the tray tooltip.
+- **Background Preload (`src/config.rs`, `src/supervisor/process.rs`, `src/main.rs`)**: optional `server.preload_model` and `server.preload_delay_sec = 15`; skipped automatically when Game Lock is active or a model is already loading/loaded, cancellable mid-load.
+- **Multi-GPU selection (`src/vram.rs`, `src/config.rs`, `src/supervisor/process.rs`)**: `solver.gpu_index: Option<u32>` defaults to auto-selecting the NVIDIA GPU with maximum total VRAM (`0` on single-GPU systems), propagates `CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<idx>` on multi-GPU hosts, and exposes `gpu.index` in `GET /admin/status`.
+- **Diagnostic CLI `doctor [--json]` (`src/doctor.rs`, `src/main.rs`)**: reports NVML driver/GPUs/processes, host RAM/CPU and `-t`/`-tb` formula, backend binary version and `--help` flag support, `config.toml` validation warnings, and per-model `dry-run` plans. Text output masks the user's home directory to `<USER_HOME>`.
+- **Hygiene**: added `REPORT*.md` to `.gitignore`.
+
+### Fixed
+- Suppressed the `auto_yield.min_free_vram_mb` free-VRAM floor trigger during `Loading` / `Unloading` phases so the orchestrator never cancels its own `llama-server` mid-load while allocating VRAM (foreign named processes and `force_lock_processes` still cancel immediately).
+- Added a startup and `doctor` warning when `auto_yield.enabled && auto_yield.min_free_vram_mb >= solver.safety_margin_mb`, and updated `config.example.toml` defaults to `min_free_vram_mb = 256` vs `safety_margin_mb = 512`.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
