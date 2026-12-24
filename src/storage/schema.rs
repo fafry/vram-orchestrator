@@ -240,7 +240,17 @@ pub struct StoredBenchmarkEntry {
     pub prefill_tps_median: Option<f64>,
     pub ttft_ms_median: Option<f64>,
     pub peak_vram_mb: Option<f64>,
+    #[serde(default)]
+    pub baseline_vram_mb: Option<f64>,
+    #[serde(default)]
+    pub vram_delta_mb: Option<f64>,
+    #[serde(default)]
+    pub min_free_vram_mb: Option<f64>,
     pub peak_ram_mb: Option<f64>,
+    #[serde(default)]
+    pub min_free_ram_mb: Option<f64>,
+    #[serde(default)]
+    pub ram_thrashing_warning: bool,
     pub startup_time_ms: Option<f64>,
     pub background_load_warning: bool,
     pub score: Option<f64>,
@@ -282,7 +292,12 @@ impl StoredBenchmarkEntry {
             prefill_tps_median: res.prefill_tps_median,
             ttft_ms_median: res.ttft_ms_median,
             peak_vram_mb: res.peak_vram_mb,
+            baseline_vram_mb: res.baseline_vram_mb,
+            vram_delta_mb: res.vram_delta_mb,
+            min_free_vram_mb: res.min_free_vram_mb,
             peak_ram_mb: res.peak_ram_mb,
+            min_free_ram_mb: res.min_free_ram_mb,
+            ram_thrashing_warning: res.ram_thrashing_warning,
             startup_time_ms: res.startup_time_ms,
             background_load_warning: res.background_load_warning,
             score,

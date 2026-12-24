@@ -934,6 +934,7 @@ impl AutoTuner {
                 .base_solver_cfg
                 .gpu_index
                 .or(req.hardware.selected_gpu_index),
+            api_key: None,
         };
 
         let bench_spec = BenchmarkSpec {

@@ -139,6 +139,73 @@ pub fn compute_auto_threads(host: &HostInfo) -> (u32, u32) {
     (t, tb.max(t))
 }
 
+const DEFAULT_SWA_BATCH_FALLBACK: u32 = 512;
+
+/// Optional backend CLI feature flags discovered via `probe_backend_binary`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SolveCapabilities {
+    /// Backend supports `--cache-type-k-draft` and `--cache-type-v-draft`.
+    pub draft_kv_types: bool,
+    /// Backend supports `--kv-unified` (shared KV pool across `-np` slots).
+    pub kv_unified: bool,
+}
+
+/// Returns `true` when `layer_idx` uses Sliding Window Attention (SWA) on `model`.
+///
+/// Follows architecture interleaving rules when known (`gemma2`: 1:1 alternating,
+/// `gemma3`/`gemma3n`: 5 SWA : 1 full attention); otherwise treats all attention layers
+/// as SWA when `model.sliding_window` is set.
+pub fn is_swa_layer(model: &GgufModelInfo, layer_idx: u32) -> bool {
+    if model.sliding_window.is_none_or(|sw| sw == 0) {
+        return false;
+    }
+    let arch = model.architecture.to_ascii_lowercase();
+    if arch == "gemma2" {
+        layer_idx.is_multiple_of(2)
+    } else if arch == "gemma3" || arch == "gemma3n" {
+        !(layer_idx + 1).is_multiple_of(6)
+    } else {
+        true
+    }
+}
+
+/// Effective KV sequence length for one layer, capping SWA layers at `sliding_window + batch_size`.
+pub fn effective_layer_ctx_len(
+    model: &GgufModelInfo,
+    layer_idx: u32,
+    ctx_size: u32,
+    batch_size: u32,
+) -> u32 {
+    if is_swa_layer(model, layer_idx) {
+        if let Some(sw) = model.sliding_window {
+            return ctx_size.min(sw.saturating_add(batch_size));
+        }
+    }
+    ctx_size
+}
+
+/// Exact KV cache size in bytes for a single layer using `ggml` block sizing and SWA cap.
+pub fn layer_kv_cache_bytes_with_batch(
+    model: &GgufModelInfo,
+    layer: &crate::gguf::LayerFootprint,
+    kv_type: KvCacheType,
+    ctx_size: u32,
+    parallel: u32,
+    batch_size: u32,
+) -> u64 {
+    if layer.is_recurrent || layer.head_count_kv == 0 {
+        return 0;
+    }
+    let eff_ctx = effective_layer_ctx_len(model, layer.index, ctx_size, batch_size);
+    let k_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.key_length));
+    let v_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.value_length));
+    kv_type
+        .bytes_for_elements(k_elems)
+        .saturating_add(kv_type.bytes_for_elements(v_elems))
+        .saturating_mul(u64::from(eff_ctx))
+        .saturating_mul(u64::from(parallel.max(1)))
+}
+
 /// Exact KV cache size in bytes for a single layer using `ggml` block sizing.
 pub fn layer_kv_cache_bytes(
     model: &GgufModelInfo,
@@ -147,16 +214,31 @@ pub fn layer_kv_cache_bytes(
     ctx_size: u32,
     parallel: u32,
 ) -> u64 {
-    if layer.is_recurrent || layer.head_count_kv == 0 {
-        return 0;
+    layer_kv_cache_bytes_with_batch(
+        model,
+        layer,
+        kv_type,
+        ctx_size,
+        parallel,
+        DEFAULT_SWA_BATCH_FALLBACK,
+    )
+}
+
+/// Exact KV cache size in bytes using `ggml` block sizing per non-recurrent layer and SWA cap.
+pub fn kv_cache_bytes_with_batch(
+    model: &GgufModelInfo,
+    kv_type: KvCacheType,
+    ctx_size: u32,
+    parallel: u32,
+    batch_size: u32,
+) -> u64 {
+    let mut total = 0u64;
+    for layer in &model.layers {
+        total = total.saturating_add(layer_kv_cache_bytes_with_batch(
+            model, layer, kv_type, ctx_size, parallel, batch_size,
+        ));
     }
-    let k_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.key_length));
-    let v_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.value_length));
-    kv_type
-        .bytes_for_elements(k_elems)
-        .saturating_add(kv_type.bytes_for_elements(v_elems))
-        .saturating_mul(u64::from(ctx_size))
-        .saturating_mul(u64::from(parallel.max(1)))
+    total
 }
 
 /// Exact KV cache size in bytes using `ggml` block sizing per non-recurrent layer.
@@ -166,20 +248,7 @@ pub fn kv_cache_bytes(
     ctx_size: u32,
     parallel: u32,
 ) -> u64 {
-    let mut bytes_per_token = 0u64;
-    for layer in &model.layers {
-        if layer.is_recurrent || layer.head_count_kv == 0 {
-            continue;
-        }
-        let k_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.key_length));
-        let v_elems = u64::from(layer.head_count_kv).saturating_mul(u64::from(model.value_length));
-        bytes_per_token = bytes_per_token
-            .saturating_add(kv_type.bytes_for_elements(k_elems))
-            .saturating_add(kv_type.bytes_for_elements(v_elems));
-    }
-    bytes_per_token
-        .saturating_mul(u64::from(ctx_size))
-        .saturating_mul(u64::from(parallel.max(1)))
+    kv_cache_bytes_with_batch(model, kv_type, ctx_size, parallel, DEFAULT_SWA_BATCH_FALLBACK)
 }
 
 /// Conservative upper-bound VRAM estimate for a single recurrent / SSM layer state (FP32).
@@ -318,9 +387,28 @@ pub fn estimate_draft_model_bytes(
     ctx_size: u32,
     parallel: u32,
 ) -> u64 {
+    estimate_draft_model_bytes_with_batch(
+        draft,
+        kv_type,
+        ctx_size,
+        parallel,
+        DEFAULT_SWA_BATCH_FALLBACK,
+    )
+}
+
+/// Computes draft model VRAM reservation using explicit `batch_size` for SWA capping.
+pub fn estimate_draft_model_bytes_with_batch(
+    draft: &GgufModelInfo,
+    kv_type: KvCacheType,
+    ctx_size: u32,
+    parallel: u32,
+    batch_size: u32,
+) -> u64 {
     draft
         .total_weights_bytes
-        .saturating_add(kv_cache_bytes(draft, kv_type, ctx_size, parallel))
+        .saturating_add(kv_cache_bytes_with_batch(
+            draft, kv_type, ctx_size, parallel, batch_size,
+        ))
         .saturating_add(recurrent_state_bytes(draft, parallel))
         .saturating_add(64 * MIB)
 }
@@ -436,6 +524,33 @@ pub fn build_blk_ot_rule(cpu_layer_indices: &[u32]) -> Option<String> {
     Some(format!(r"blk\.({joined})\.ffn_.*_exps\.weight$=CPU"))
 }
 
+/// Builds an `-ot` rule that pins all tensors of disabled MTP/nextn layers (e.g. `blk.40.*`) to CPU.
+pub fn build_mtp_ot_rule(mtp_layer_indices: &[u32]) -> Option<String> {
+    if mtp_layer_indices.is_empty() {
+        return None;
+    }
+    let joined = mtp_layer_indices
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("|");
+    Some(format!(r"blk\.({joined})\..*=CPU"))
+}
+
+fn push_disabled_mtp_override(
+    model: &GgufModelInfo,
+    mtp_enabled: bool,
+    override_tensors: &mut Vec<String>,
+) {
+    if !mtp_enabled && model.mtp_bytes > 0 {
+        if let Some(rule) = build_mtp_ot_rule(&model.mtp_layer_indices) {
+            if !override_tensors.contains(&rule) {
+                override_tensors.push(rule);
+            }
+        }
+    }
+}
+
 fn round_down_cache_mib(bytes: u64) -> u64 {
     let mib = bytes / MIB;
     (mib / MOE_CACHE_GRANULARITY_MIB) * MOE_CACHE_GRANULARITY_MIB
@@ -469,7 +584,7 @@ fn build_partial_moe_plan(
             0
         });
 
-    let kv_b = kv_cache_bytes(model, kv, ctx, budget.parallel);
+    let kv_b = kv_cache_bytes_with_batch(model, kv, ctx, budget.parallel, cfg.batch_size);
     let base_compute =
         estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, budget.parallel, fa)
             .saturating_add(PARTIAL_MOE_EXTRA_BUFFER_BYTES);
@@ -569,15 +684,18 @@ fn build_partial_moe_plan(
             if ple_on_cpu {
                 override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
             }
+            push_disabled_mtp_override(model, mtp_enabled, &mut override_tensors);
             let cache_bytes = cache_mib.saturating_mul(MIB);
             let weights_gpu_bytes = base_gpu_weights
                 .saturating_add(active_mtp_weights)
                 .saturating_add(cache_bytes);
-            let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
-                model.per_layer_embd_bytes
-            } else {
-                0
-            });
+            let weights_cpu_bytes = cpu_moe_bytes
+                .saturating_add(if ple_on_cpu {
+                    model.per_layer_embd_bytes
+                } else {
+                    0
+                })
+                .saturating_add(if mtp_enabled { 0 } else { model.mtp_bytes });
             return Some(ChosenPlan {
                 strategy: OffloadStrategy::MoeDynamicCache {
                     cache_mib,
@@ -644,16 +762,19 @@ fn build_partial_moe_plan(
             if ple_on_cpu {
                 override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
             }
+            push_disabled_mtp_override(model, mtp_enabled, &mut override_tensors);
             let cache_bytes = cache_mib.saturating_mul(MIB);
             let weights_gpu_bytes = base_gpu_weights
                 .saturating_add(active_mtp_weights)
                 .saturating_add(gpu_moe_static_bytes)
                 .saturating_add(cache_bytes);
-            let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
-                model.per_layer_embd_bytes
-            } else {
-                0
-            });
+            let weights_cpu_bytes = cpu_moe_bytes
+                .saturating_add(if ple_on_cpu {
+                    model.per_layer_embd_bytes
+                } else {
+                    0
+                })
+                .saturating_add(if mtp_enabled { 0 } else { model.mtp_bytes });
             return Some(ChosenPlan {
                 strategy: OffloadStrategy::HybridMoeCache {
                     gpu_moe_layers,
@@ -713,15 +834,18 @@ fn build_partial_moe_plan(
     if ple_on_cpu {
         override_tensors.push(r"per_layer_token_embd\.weight$=CPU".to_string());
     }
+    push_disabled_mtp_override(model, mtp_enabled, &mut override_tensors);
 
     let weights_gpu_bytes = base_gpu_weights
         .saturating_add(active_mtp_weights)
         .saturating_add(gpu_moe_bytes);
-    let weights_cpu_bytes = cpu_moe_bytes.saturating_add(if ple_on_cpu {
-        model.per_layer_embd_bytes
-    } else {
-        0
-    });
+    let weights_cpu_bytes = cpu_moe_bytes
+        .saturating_add(if ple_on_cpu {
+            model.per_layer_embd_bytes
+        } else {
+            0
+        })
+        .saturating_add(if mtp_enabled { 0 } else { model.mtp_bytes });
     let strategy = if cpu_layer_indices.is_empty() {
         if ple_on_cpu {
             OffloadStrategy::PerLayerEmbdCpu
@@ -880,8 +1004,32 @@ pub fn solve_with_options(
     host: &HostInfo,
     cfg: &SolverConfig,
 ) -> SolveResult {
+    solve_with_capabilities(
+        model,
+        draft,
+        mmproj,
+        vram,
+        host,
+        cfg,
+        SolveCapabilities::default(),
+    )
+}
+
+/// Solves for the best GPU launch configuration honoring probed backend CLI capabilities
+/// (`--cache-type-k-draft`/`--cache-type-v-draft` and `--kv-unified`).
+pub fn solve_with_capabilities(
+    model: &GgufModelInfo,
+    draft: Option<&GgufModelInfo>,
+    mmproj: Option<&MmprojSpec>,
+    vram: &VramInfo,
+    host: &HostInfo,
+    cfg: &SolverConfig,
+    caps: SolveCapabilities,
+) -> SolveResult {
     let mut warnings = Vec::new();
     let parallel = cfg.parallel.max(1);
+    let use_kv_unified = parallel > 1 && caps.kv_unified;
+    let effective_kv_parallel = if use_kv_unified { 1 } else { parallel };
     let total_layers = model.block_count;
     let safety_margin_bytes = cfg.safety_margin_mb.saturating_mul(MIB);
     let cuda_overhead_bytes = cfg.cuda_overhead_mb.saturating_mul(MIB);
@@ -925,6 +1073,14 @@ pub fn solve_with_options(
     let mut forced_fa_warning = false;
     let mut chosen: Option<ChosenPlan> = None;
 
+    let draft_kv_for = |kv: KvCacheType| -> KvCacheType {
+        if caps.draft_kv_types {
+            kv
+        } else {
+            KvCacheType::F16
+        }
+    };
+
     let full_gpu_moe_strategies: Vec<&WeightStrategy> = strategies
         .iter()
         .filter(|s| {
@@ -952,10 +1108,25 @@ pub fn solve_with_options(
             for strat in &full_gpu_moe_strategies {
                 for &kv in &kv_prefs {
                     let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
-                    let compute_bytes =
-                        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa);
+                    let mtp_on = should_enable_mtp(model, cfg, 0);
+                    let compute_bytes = estimate_compute_buffer_bytes(
+                        model,
+                        ctx,
+                        cfg.ubatch_size,
+                        parallel,
+                        fa,
+                    )
+                    .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
                     let draft_bytes = validated_draft
-                        .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                        .map(|d| {
+                            estimate_draft_model_bytes_with_batch(
+                                d,
+                                draft_kv_for(kv),
+                                ctx,
+                                effective_kv_parallel,
+                                cfg.batch_size,
+                            )
+                        })
                         .unwrap_or(0);
                     let usable = effective_free_vram_bytes
                         .saturating_sub(safety_margin_bytes)
@@ -963,15 +1134,28 @@ pub fn solve_with_options(
                         .saturating_sub(compute_bytes)
                         .saturating_sub(draft_bytes)
                         .saturating_sub(mmproj_vram_bytes);
-                    let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
-                    let needed = strat
-                        .weights_gpu_bytes
-                        .saturating_add(kv_b)
-                        .saturating_add(rec_bytes);
+                    let kv_b = kv_cache_bytes_with_batch(
+                        model,
+                        kv,
+                        ctx,
+                        effective_kv_parallel,
+                        cfg.batch_size,
+                    );
+                    let (weights_gpu, weights_cpu) = if !mtp_on && model.mtp_bytes > 0 {
+                        (
+                            strat.weights_gpu_bytes.saturating_sub(model.mtp_bytes),
+                            strat.weights_cpu_bytes.saturating_add(model.mtp_bytes),
+                        )
+                    } else {
+                        (strat.weights_gpu_bytes, strat.weights_cpu_bytes)
+                    };
+                    let needed = weights_gpu.saturating_add(kv_b).saturating_add(rec_bytes);
 
                     if needed <= usable {
                         forced_fa_warning = forced;
-                        let ngl = if strat.override_tensors.is_empty() {
+                        let mut override_tensors = strat.override_tensors.clone();
+                        push_disabled_mtp_override(model, mtp_on, &mut override_tensors);
+                        let ngl = if override_tensors.is_empty() {
                             total_layers
                         } else {
                             MOE_FULL_GPU_NGL
@@ -982,16 +1166,16 @@ pub fn solve_with_options(
                             kv_type: kv,
                             flash_attn: fa,
                             ngl,
-                            weights_gpu_bytes: strat.weights_gpu_bytes,
-                            weights_cpu_bytes: strat.weights_cpu_bytes,
+                            weights_gpu_bytes: weights_gpu,
+                            weights_cpu_bytes: weights_cpu,
                             compute_buffer_bytes: compute_bytes,
                             draft_model_bytes: draft_bytes,
-                            override_tensors: strat.override_tensors.clone(),
+                            override_tensors,
                             gpu_moe_layers: strat.gpu_moe_layers,
                             total_moe_layers,
                             gpu_moe_bytes: strat.gpu_moe_bytes,
                             cpu_moe_bytes: strat.cpu_moe_bytes,
-                            mtp_enabled: should_enable_mtp(model, cfg, 0),
+                            mtp_enabled: mtp_on,
                             moe_cache_mib: None,
                             moe_cache_cpu_share: None,
                             gpu_kv_bytes_override: None,
@@ -1007,7 +1191,15 @@ pub fn solve_with_options(
             for &kv in &kv_prefs {
                 let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
                 let draft_bytes = validated_draft
-                    .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                    .map(|d| {
+                        estimate_draft_model_bytes_with_batch(
+                            d,
+                            draft_kv_for(kv),
+                            ctx,
+                            effective_kv_parallel,
+                            cfg.batch_size,
+                        )
+                    })
                     .unwrap_or(0);
                 let budget = MoePlanBudget {
                     total_vram_bytes: vram.total_bytes,
@@ -1018,7 +1210,7 @@ pub fn solve_with_options(
                     draft_bytes,
                     mmproj_vram_bytes,
                     rec_bytes,
-                    parallel,
+                    parallel: effective_kv_parallel,
                 };
                 if let Some(p) = build_partial_moe_plan(model, cfg, ctx, kv, fa, &budget) {
                     forced_fa_warning = forced;
@@ -1034,7 +1226,15 @@ pub fn solve_with_options(
                     let compute_bytes =
                         estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa);
                     let draft_bytes = validated_draft
-                        .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                        .map(|d| {
+                            estimate_draft_model_bytes_with_batch(
+                                d,
+                                draft_kv_for(kv),
+                                ctx,
+                                effective_kv_parallel,
+                                cfg.batch_size,
+                            )
+                        })
                         .unwrap_or(0);
                     let usable = effective_free_vram_bytes
                         .saturating_sub(safety_margin_bytes)
@@ -1042,26 +1242,32 @@ pub fn solve_with_options(
                         .saturating_sub(compute_bytes)
                         .saturating_sub(draft_bytes)
                         .saturating_sub(mmproj_vram_bytes);
-                    let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
-                    let needed = strat
-                        .weights_gpu_bytes
-                        .saturating_sub(model.mtp_bytes)
-                        .saturating_add(kv_b)
-                        .saturating_add(rec_bytes);
+                    let kv_b = kv_cache_bytes_with_batch(
+                        model,
+                        kv,
+                        ctx,
+                        effective_kv_parallel,
+                        cfg.batch_size,
+                    );
+                    let weights_gpu = strat.weights_gpu_bytes.saturating_sub(model.mtp_bytes);
+                    let weights_cpu = strat.weights_cpu_bytes.saturating_add(model.mtp_bytes);
+                    let needed = weights_gpu.saturating_add(kv_b).saturating_add(rec_bytes);
 
                     if needed <= usable {
                         forced_fa_warning = forced;
+                        let mut override_tensors = strat.override_tensors.clone();
+                        push_disabled_mtp_override(model, false, &mut override_tensors);
                         chosen = Some(ChosenPlan {
                             strategy: strat.kind.clone(),
                             ctx_size: ctx,
                             kv_type: kv,
                             flash_attn: fa,
                             ngl: MOE_FULL_GPU_NGL,
-                            weights_gpu_bytes: strat.weights_gpu_bytes.saturating_sub(model.mtp_bytes),
-                            weights_cpu_bytes: strat.weights_cpu_bytes,
+                            weights_gpu_bytes: weights_gpu,
+                            weights_cpu_bytes: weights_cpu,
                             compute_buffer_bytes: compute_bytes,
                             draft_model_bytes: draft_bytes,
-                            override_tensors: strat.override_tensors.clone(),
+                            override_tensors,
                             gpu_moe_layers: strat.gpu_moe_layers,
                             total_moe_layers,
                             gpu_moe_bytes: strat.gpu_moe_bytes,
@@ -1084,10 +1290,25 @@ pub fn solve_with_options(
             for &ctx in &ctx_candidates {
                 for &kv in &kv_prefs {
                     let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
-                    let compute_bytes =
-                        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa);
+                    let mtp_on = should_enable_mtp(model, cfg, 0);
+                    let compute_bytes = estimate_compute_buffer_bytes(
+                        model,
+                        ctx,
+                        cfg.ubatch_size,
+                        parallel,
+                        fa,
+                    )
+                    .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
                     let draft_bytes = validated_draft
-                        .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
+                        .map(|d| {
+                            estimate_draft_model_bytes_with_batch(
+                                d,
+                                draft_kv_for(kv),
+                                ctx,
+                                effective_kv_parallel,
+                                cfg.batch_size,
+                            )
+                        })
                         .unwrap_or(0);
                     let usable = effective_free_vram_bytes
                         .saturating_sub(safety_margin_bytes)
@@ -1095,15 +1316,28 @@ pub fn solve_with_options(
                         .saturating_sub(compute_bytes)
                         .saturating_sub(draft_bytes)
                         .saturating_sub(mmproj_vram_bytes);
-                    let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
-                    let needed = strat
-                        .weights_gpu_bytes
-                        .saturating_add(kv_b)
-                        .saturating_add(rec_bytes);
+                    let kv_b = kv_cache_bytes_with_batch(
+                        model,
+                        kv,
+                        ctx,
+                        effective_kv_parallel,
+                        cfg.batch_size,
+                    );
+                    let (weights_gpu, weights_cpu) = if !mtp_on && model.mtp_bytes > 0 {
+                        (
+                            strat.weights_gpu_bytes.saturating_sub(model.mtp_bytes),
+                            strat.weights_cpu_bytes.saturating_add(model.mtp_bytes),
+                        )
+                    } else {
+                        (strat.weights_gpu_bytes, strat.weights_cpu_bytes)
+                    };
+                    let needed = weights_gpu.saturating_add(kv_b).saturating_add(rec_bytes);
 
                     if needed <= usable {
                         forced_fa_warning = forced;
-                        let ngl = if strat.override_tensors.is_empty() {
+                        let mut override_tensors = strat.override_tensors.clone();
+                        push_disabled_mtp_override(model, mtp_on, &mut override_tensors);
+                        let ngl = if override_tensors.is_empty() {
                             total_layers
                         } else {
                             MOE_FULL_GPU_NGL
@@ -1114,16 +1348,16 @@ pub fn solve_with_options(
                             kv_type: kv,
                             flash_attn: fa,
                             ngl,
-                            weights_gpu_bytes: strat.weights_gpu_bytes,
-                            weights_cpu_bytes: strat.weights_cpu_bytes,
+                            weights_gpu_bytes: weights_gpu,
+                            weights_cpu_bytes: weights_cpu,
                             compute_buffer_bytes: compute_bytes,
                             draft_model_bytes: draft_bytes,
-                            override_tensors: strat.override_tensors.clone(),
+                            override_tensors,
                             gpu_moe_layers: strat.gpu_moe_layers,
                             total_moe_layers,
                             gpu_moe_bytes: strat.gpu_moe_bytes,
                             cpu_moe_bytes: strat.cpu_moe_bytes,
-                            mtp_enabled: should_enable_mtp(model, cfg, 0),
+                            mtp_enabled: mtp_on,
                             moe_cache_mib: None,
                             moe_cache_cpu_share: None,
                             gpu_kv_bytes_override: None,
@@ -1154,7 +1388,15 @@ pub fn solve_with_options(
         let compute_bytes =
             estimate_compute_buffer_bytes(model, fallback_ctx, cfg.ubatch_size, parallel, fa);
         let draft_bytes = validated_draft
-            .map(|d| estimate_draft_model_bytes(d, fallback_kv, fallback_ctx, parallel))
+            .map(|d| {
+                estimate_draft_model_bytes_with_batch(
+                    d,
+                    draft_kv_for(fallback_kv),
+                    fallback_ctx,
+                    effective_kv_parallel,
+                    cfg.batch_size,
+                )
+            })
             .unwrap_or(0);
         let usable = effective_free_vram_bytes
             .saturating_sub(safety_margin_bytes)
@@ -1191,7 +1433,14 @@ pub fn solve_with_options(
                 } else {
                     layer.dense_bytes.saturating_add(layer.moe_expert_bytes)
                 };
-                let l_kv = layer_kv_cache_bytes(model, layer, fallback_kv, fallback_ctx, parallel);
+                let l_kv = layer_kv_cache_bytes_with_batch(
+                    model,
+                    layer,
+                    fallback_kv,
+                    fallback_ctx,
+                    effective_kv_parallel,
+                    cfg.batch_size,
+                );
                 let l_rec = layer_recurrent_state_bytes(model, layer, parallel);
                 let next_total = fixed_non_layer
                     .saturating_add(gpu_layer_bytes)
@@ -1239,6 +1488,10 @@ pub fn solve_with_options(
             ));
         }
 
+        let mut fallback_ot = base_strat.override_tensors.clone();
+        if fit_ngl > 0 {
+            push_disabled_mtp_override(model, false, &mut fallback_ot);
+        }
         ChosenPlan {
             strategy: OffloadStrategy::PartialLayers {
                 gpu_layers: fit_ngl,
@@ -1252,7 +1505,7 @@ pub fn solve_with_options(
             weights_cpu_bytes: weights_cpu,
             compute_buffer_bytes: effective_compute_bytes,
             draft_model_bytes: draft_bytes,
-            override_tensors: base_strat.override_tensors.clone(),
+            override_tensors: fallback_ot,
             gpu_moe_layers: fit_moe_layers,
             total_moe_layers,
             gpu_moe_bytes: fit_moe_bytes,
@@ -1332,9 +1585,15 @@ pub fn solve_with_options(
         _ => {}
     }
 
-    let kv_b = plan
-        .gpu_kv_bytes_override
-        .unwrap_or_else(|| kv_cache_bytes(model, plan.kv_type, plan.ctx_size, parallel));
+    let kv_b = plan.gpu_kv_bytes_override.unwrap_or_else(|| {
+        kv_cache_bytes_with_batch(
+            model,
+            plan.kv_type,
+            plan.ctx_size,
+            effective_kv_parallel,
+            cfg.batch_size,
+        )
+    });
     let rec_b = plan.gpu_rec_bytes_override.unwrap_or(rec_bytes);
     let usable_for_model = effective_free_vram_bytes
         .saturating_sub(safety_margin_bytes)
@@ -1363,7 +1622,8 @@ pub fn solve_with_options(
     }
 
     let draft_path = validated_draft.map(|d| d.path.clone());
-    let draft_ngl = validated_draft.map(|d| d.block_count);
+    // Pass 999 so the draft model's output.weight stays on GPU too (fixes off-by-one).
+    let draft_ngl = validated_draft.map(|_| MOE_FULL_GPU_NGL);
 
     // Final invariant: quantized V-cache must never be emitted without Flash Attention enabled.
     let (final_fa, _) = enforce_flash_attn_invariant(plan.kv_type, plan.kv_type, plan.flash_attn);
@@ -1469,11 +1729,20 @@ pub fn solve_with_options(
         args.push("-tb".to_string());
         args.push(tb.to_string());
     }
+    if use_kv_unified {
+        args.push("--kv-unified".to_string());
+    }
     if let (Some(dp), Some(dn)) = (&draft_path, draft_ngl) {
         args.push("-md".to_string());
         args.push(dp.to_string_lossy().into_owned());
         args.push("-ngld".to_string());
         args.push(dn.to_string());
+        if caps.draft_kv_types {
+            args.push("--cache-type-k-draft".to_string());
+            args.push(plan.kv_type.as_cli_value().to_string());
+            args.push("--cache-type-v-draft".to_string());
+            args.push(plan.kv_type.as_cli_value().to_string());
+        }
     }
     if let Some(mp) = mmproj {
         args.push("--mmproj".to_string());
@@ -1925,7 +2194,7 @@ mod tests {
         assert_eq!(res.cpu_moe_bytes, m.moe_expert_bytes);
         assert_eq!(
             arg_value(&res.args, "-ot"),
-            Some(r"\.ffn_.*_exps\.weight$=CPU,per_layer_token_embd\.weight$=CPU")
+            Some(r"\.ffn_.*_exps\.weight$=CPU,per_layer_token_embd\.weight$=CPU,blk\.(40)\..*=CPU")
         );
     }
 
@@ -2178,7 +2447,7 @@ mod tests {
             Some(Path::new("draft-ok.gguf"))
         );
         assert!(r3.memory.draft_model_bytes > 512 * MIB);
-        assert_eq!(arg_value(&r3.args, "-ngld"), Some("8"));
+        assert_eq!(arg_value(&r3.args, "-ngld"), Some("999"));
     }
 
     #[test]

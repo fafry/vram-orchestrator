@@ -1459,6 +1459,7 @@ async fn main() -> Result<()> {
                 args,
                 startup_timeout: std::time::Duration::from_secs(cfg.server.startup_timeout_sec.max(1)),
                 visible_gpu_index: solver_cfg.gpu_index.or(hw.selected_gpu_index),
+                api_key: None,
             };
 
             let spec = BenchmarkSpec {

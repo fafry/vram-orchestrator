@@ -42,7 +42,8 @@ use crate::performance::{
     ConfidenceLevel, PerfFeatures, PerformanceModel, PerformancePrediction, PredictionMethod,
 };
 use crate::solver::{
-    compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
+    compute_auto_threads, solve_with_capabilities, solve_with_options, MmprojSpec,
+    OffloadStrategy, SolveCapabilities, SolveResult, MIB,
 };
 use crate::storage::{
     compute_model_fingerprint, total_shard_file_bytes, ProfileKey, ProfileStore,
@@ -562,6 +563,8 @@ pub struct AdminGpuProcess {
     pub pid: u32,
     pub name: Option<String>,
     pub used_vram_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub ignored: bool,
 }
 
@@ -806,7 +809,7 @@ impl std::fmt::Display for SupervisorError {
 
 impl std::error::Error for SupervisorError {}
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BackendLaunchSpec {
     pub model_id: String,
     pub backend_name: String,
@@ -817,6 +820,86 @@ pub struct BackendLaunchSpec {
     /// When set, pins `llama-server` to this NVML GPU via `CUDA_DEVICE_ORDER=PCI_BUS_ID`
     /// and `CUDA_VISIBLE_DEVICES=<idx>`.
     pub visible_gpu_index: Option<u32>,
+    /// Optional ephemeral per-launch `--api-key` passed to `llama-server` (never logged or serialized).
+    pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for BackendLaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendLaunchSpec")
+            .field("model_id", &self.model_id)
+            .field("backend_name", &self.backend_name)
+            .field("executable", &self.executable)
+            .field("port", &self.port)
+            .field("args", &redact_cli_args_for_log(&self.args))
+            .field("startup_timeout", &self.startup_timeout)
+            .field("visible_gpu_index", &self.visible_gpu_index)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// Generates a 256-bit cryptographically secure hex API key using the OS CSPRNG.
+pub fn generate_ephemeral_api_key() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    fill_os_random(&mut bytes)?;
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+    }
+    let len = u32::try_from(buf.len()).context("random buffer length overflow")?;
+    // SAFETY: `buf` is valid writable memory of `len` bytes.
+    let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), len) };
+    if ok == 0 {
+        anyhow::bail!("OS CSPRNG (SystemFunction036) failed");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> Result<()> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom")
+        .context("failed to open /dev/urandom for ephemeral API key")?;
+    f.read_exact(buf)
+        .context("failed to read random bytes from /dev/urandom")?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn fill_os_random(_buf: &mut [u8]) -> Result<()> {
+    anyhow::bail!("CSPRNG unavailable on this platform")
+}
+
+/// Redacts `--api-key <secret>` values before emitting CLI args to logs.
+pub fn redact_cli_args_for_log(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for a in args {
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if a == "--api-key" {
+            out.push(a.clone());
+            redact_next = true;
+        } else if a.starts_with("--api-key=") {
+            out.push("--api-key=<redacted>".to_string());
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
 }
 
 #[async_trait]
@@ -824,6 +907,10 @@ pub trait RunningBackend: Send + Sync {
     fn base_url(&self) -> &str;
     fn port(&self) -> u16;
     fn pid(&self) -> Option<u32> {
+        None
+    }
+    /// Returns the ephemeral bearer key configured on this backend process, if any.
+    fn api_key(&self) -> Option<&str> {
         None
     }
     /// Non-blocking check whether the underlying backend process has exited unexpectedly.
@@ -855,6 +942,23 @@ pub trait BackendRunner: Send + Sync {
             }
             res = self.start(spec) => res,
         }
+    }
+
+    /// Starts the backend while writing its OS PID into `pid_out` immediately after spawn
+    /// (before model loading finishes) so resource monitors never misclassify it as foreign.
+    async fn start_cancellable_with_pid(
+        &self,
+        spec: &BackendLaunchSpec,
+        cancel_rx: watch::Receiver<bool>,
+        pid_out: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        let res = self.start_cancellable(spec, cancel_rx).await;
+        if let Ok(ref b) = res {
+            if let Some(pid) = b.pid() {
+                pid_out.store(pid, Ordering::Release);
+            }
+        }
+        res
     }
 }
 
@@ -1082,6 +1186,7 @@ pub struct LlamaServerProcess {
     base_url: String,
     port: u16,
     pid: Option<u32>,
+    api_key: Option<String>,
     child: Option<Child>,
     /// Cached exit reason once `try_wait()` observes child termination.
     exit_reason: Option<String>,
@@ -1102,6 +1207,10 @@ impl RunningBackend for LlamaServerProcess {
 
     fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
     }
 
     fn check_exited(&mut self) -> Option<String> {
@@ -1138,6 +1247,83 @@ impl RunningBackend for LlamaServerProcess {
         }
         Ok(())
     }
+}
+
+const MAX_CHILD_LOG_LINE_BYTES: usize = 64 * 1024;
+
+/// Reads lines from an async byte stream without failing on non-UTF-8 / CP1251 bytes,
+/// capping any single stored line at `MAX_CHILD_LOG_LINE_BYTES`.
+pub async fn read_lossy_line<R>(reader: &mut BufReader<R>, buf: &mut Vec<u8>) -> std::io::Result<Option<String>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(None);
+            }
+            break;
+        }
+        saw_any = true;
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            let space = MAX_CHILD_LOG_LINE_BYTES.saturating_sub(buf.len());
+            if space > 0 {
+                let take = chunk.len().min(space);
+                buf.extend_from_slice(&chunk[..take]);
+                if chunk.len() > space {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            let chunk_len = available.len();
+            let space = MAX_CHILD_LOG_LINE_BYTES.saturating_sub(buf.len());
+            if space > 0 {
+                let take = chunk_len.min(space);
+                buf.extend_from_slice(&available[..take]);
+                if chunk_len > space {
+                    truncated = true;
+                }
+            } else {
+                truncated = true;
+            }
+            reader.consume(chunk_len);
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let mut line = String::from_utf8_lossy(buf).into_owned();
+    if truncated {
+        line.push_str("...[truncated]");
+    }
+    Ok(Some(line))
+}
+
+/// Returns `true` when a `llama-server` stderr line looks like a real warning or error.
+pub fn stderr_line_is_warning(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    [
+        "error",
+        "warn",
+        "oom",
+        "failed",
+        "cuda error",
+        "out of memory",
+        "exception",
+        "fatal",
+        "assert",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn push_log_line(buf: &Arc<StdMutex<VecDeque<String>>>, line: String) {
@@ -1197,10 +1383,37 @@ impl BackendRunner for LlamaServerRunner {
     async fn start_cancellable(
         &self,
         spec: &BackendLaunchSpec,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        self.start_cancellable_inner(spec, cancel_rx, None).await
+    }
+
+    async fn start_cancellable_with_pid(
+        &self,
+        spec: &BackendLaunchSpec,
+        cancel_rx: watch::Receiver<bool>,
+        pid_out: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+        self.start_cancellable_inner(spec, cancel_rx, Some(pid_out))
+            .await
+    }
+}
+
+impl LlamaServerRunner {
+    async fn start_cancellable_inner(
+        &self,
+        spec: &BackendLaunchSpec,
         mut cancel_rx: watch::Receiver<bool>,
+        pid_out: Option<Arc<std::sync::atomic::AtomicU32>>,
     ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         let mut current_port = spec.port;
         let mut current_args = spec.args.clone();
+        if let Some(ref key) = spec.api_key {
+            if !key.is_empty() && !current_args.iter().any(|a| a == "--api-key" || a.starts_with("--api-key=")) {
+                current_args.push("--api-key".to_string());
+                current_args.push(key.clone());
+            }
+        }
         let mut attempt = 0u32;
 
         loop {
@@ -1237,7 +1450,7 @@ impl BackendRunner for LlamaServerRunner {
                 attempt = attempt + 1,
                 "spawning llama-server"
             );
-            debug!(args = ?current_args, "llama-server arguments");
+            debug!(args = ?redact_cli_args_for_log(&current_args), "llama-server arguments");
 
             let spawn_started_at = Instant::now();
             let mut child = cmd.spawn().map_err(|e| SupervisorError::BackendStartFailed {
@@ -1245,6 +1458,9 @@ impl BackendRunner for LlamaServerRunner {
                 reason: format!("failed to spawn '{}': {e}", spec.executable.display()),
             })?;
             let pid = child.id();
+            if let (Some(out), Some(p)) = (&pid_out, pid) {
+                out.store(p, Ordering::Release);
+            }
 
             let mut guard = match platform::ProcessGuard::attach(&child) {
                 Ok(g) => g,
@@ -1265,8 +1481,9 @@ impl BackendRunner for LlamaServerRunner {
                 let ring = Arc::clone(&log_ring);
                 let mid = spec.model_id.clone();
                 log_tasks.push(tokio::spawn(async move {
-                    let mut lines = BufReader::new(stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
+                    let mut reader = BufReader::new(stdout);
+                    let mut buf = Vec::with_capacity(512);
+                    while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
                         debug!(model = %mid, target = "llama_stdout", "{line}");
                         push_log_line(&ring, line);
                     }
@@ -1276,9 +1493,14 @@ impl BackendRunner for LlamaServerRunner {
                 let ring = Arc::clone(&log_ring);
                 let mid = spec.model_id.clone();
                 log_tasks.push(tokio::spawn(async move {
-                    let mut lines = BufReader::new(stderr).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        warn!(model = %mid, target = "llama_stderr", "{line}");
+                    let mut reader = BufReader::new(stderr);
+                    let mut buf = Vec::with_capacity(512);
+                    while let Ok(Some(line)) = read_lossy_line(&mut reader, &mut buf).await {
+                        if stderr_line_is_warning(&line) {
+                            warn!(model = %mid, target = "llama_stderr", "{line}");
+                        } else {
+                            debug!(model = %mid, target = "llama_stderr", "{line}");
+                        }
                         push_log_line(&ring, line);
                     }
                 }));
@@ -1342,6 +1564,13 @@ impl BackendRunner for LlamaServerRunner {
                     }
                 }
 
+                let mut health_req = self.http.get(&health_url);
+                if let Some(ref key) = spec.api_key {
+                    if let Ok(mut hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+                        hv.set_sensitive(true);
+                        health_req = health_req.header(reqwest::header::AUTHORIZATION, hv);
+                    }
+                }
                 let health_res = tokio::select! {
                     biased;
                     _ = wait_for_cancel(&mut cancel_rx) => {
@@ -1355,7 +1584,7 @@ impl BackendRunner for LlamaServerRunner {
                             reason: "cancelled mid-load by Game Lock, admin unload, or shutdown".to_string(),
                         });
                     }
-                    resp = self.http.get(&health_url).send() => resp,
+                    resp = health_req.send() => resp,
                 };
 
                 if let Ok(resp) = health_res {
@@ -1365,6 +1594,7 @@ impl BackendRunner for LlamaServerRunner {
                             base_url,
                             port: current_port,
                             pid,
+                            api_key: spec.api_key.clone(),
                             child: Some(child),
                             exit_reason: None,
                             guard: Some(guard),
@@ -1421,6 +1651,7 @@ struct ActiveModelEntry {
     base_url: String,
     port: u16,
     pid: Option<u32>,
+    api_key: Option<String>,
     started_at: Instant,
     plan: SolveResult,
     base_reserve_mb: u64,
@@ -1655,6 +1886,7 @@ impl Drop for UnloadingToIdleGuard<'_> {
 /// swapped, yielded, or idle-unloaded until the stream completes or the client disconnects.
 pub struct ModelLease {
     state: ActiveModelState,
+    api_key: Option<String>,
     active_requests: Arc<AtomicUsize>,
     last_finished_ms: Arc<AtomicU64>,
     drain_notify: Arc<Notify>,
@@ -1678,6 +1910,10 @@ impl ModelLease {
         self.state.port
     }
 
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     pub fn state(&self) -> &ActiveModelState {
         &self.state
     }
@@ -1687,17 +1923,41 @@ impl Drop for ModelLease {
     fn drop(&mut self) {
         let now_ms = self.epoch.elapsed().as_millis() as u64;
         self.last_finished_ms.store(now_ms, Ordering::Release);
-        let prev = self.active_requests.fetch_sub(1, Ordering::AcqRel);
+        // Dekker pair with `trigger_auto_yield` requires SeqCst so `yield_notify` cannot be lost.
+        let prev = self.active_requests.fetch_sub(1, Ordering::SeqCst);
         // Trigger post-first-request WDDM measurement via background notification (panic-free in Drop).
         if !self.first_request_checked.swap(true, Ordering::AcqRel) {
             self.wddm_recheck_notify.notify_one();
         }
         if prev <= 1 {
             self.drain_notify.notify_waiters();
-            if self.yield_pending.load(Ordering::Acquire) {
+            if self.yield_pending.load(Ordering::SeqCst) {
                 self.yield_notify.notify_one();
             }
         }
+    }
+}
+
+fn self_backend_supports_api_key(
+    cached_flags: &BTreeMap<String, BTreeMap<String, bool>>,
+    backend_name: &str,
+) -> bool {
+    cached_flags
+        .get(backend_name)
+        .and_then(|f| f.get("--api-key"))
+        .copied()
+        .unwrap_or(false)
+}
+
+fn solve_caps_for_backend(
+    cached_flags: &BTreeMap<String, BTreeMap<String, bool>>,
+    backend_name: &str,
+) -> SolveCapabilities {
+    let flags = cached_flags.get(backend_name);
+    let has = |k: &str| flags.and_then(|f| f.get(k)).copied().unwrap_or(false);
+    SolveCapabilities {
+        draft_kv_types: has("--cache-type-k-draft") && has("--cache-type-v-draft"),
+        kv_unified: has("--kv-unified"),
     }
 }
 
@@ -1707,7 +1967,9 @@ pub struct Supervisor {
     gpu_count: usize,
     cached_driver_version: Option<String>,
     cached_backend_versions: BTreeMap<String, Option<String>>,
+    cached_backend_flags: BTreeMap<String, BTreeMap<String, bool>>,
     cached_backend_exe_names: Vec<String>,
+    admin_telemetry_cache: StdMutex<Option<(Instant, Option<AdminGpuStatus>, AdminHostStatus)>>,
     cached_models_info: StdRwLock<BTreeMap<String, AdminModelInfo>>,
     cached_model_meta: StdRwLock<BTreeMap<String, (GgufModelInfo, u64)>>,
     cached_predictions: StdRwLock<BTreeMap<String, (usize, AdminModelPrediction)>>,
@@ -1794,15 +2056,18 @@ impl Supervisor {
         };
         let cached_driver_version = vram.driver_version().ok().flatten();
         let mut cached_backend_versions = BTreeMap::new();
+        let mut cached_backend_flags = BTreeMap::new();
         let mut cached_backend_exe_names = Vec::new();
         if config.backends.is_empty() {
-            let ver = config
+            let probe = config
                 .server
                 .llama_server_path
                 .exists()
-                .then(|| probe_backend_binary("default", &config.server.llama_server_path).version)
-                .flatten();
+                .then(|| probe_backend_binary("default", &config.server.llama_server_path));
+            let ver = probe.as_ref().and_then(|p| p.version.clone());
+            let flags = probe.map(|p| p.supported_flags).unwrap_or_default();
             cached_backend_versions.insert("default".to_string(), ver);
+            cached_backend_flags.insert("default".to_string(), flags);
             if let Some(fname) = config
                 .server
                 .llama_server_path
@@ -1813,11 +2078,13 @@ impl Supervisor {
             }
         } else {
             for (name, path) in &config.backends {
-                let ver = path
+                let probe = path
                     .exists()
-                    .then(|| probe_backend_binary(name, path).version)
-                    .flatten();
+                    .then(|| probe_backend_binary(name, path));
+                let ver = probe.as_ref().and_then(|p| p.version.clone());
+                let flags = probe.map(|p| p.supported_flags).unwrap_or_default();
                 cached_backend_versions.insert(name.clone(), ver);
+                cached_backend_flags.insert(name.clone(), flags);
                 if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                     let lower = fname.to_ascii_lowercase();
                     if !cached_backend_exe_names.contains(&lower) {
@@ -1828,8 +2095,18 @@ impl Supervisor {
         }
         let presets = config.resolved_presets();
         let catalog = ModelCatalog::new(&config, models.clone());
-        let hf_client = HfClient::from_config(&config.discovery)
-            .unwrap_or_else(|_| HfClient::from_config(&crate::config::DiscoveryConfig::default()).expect("default HfClient"));
+        let hf_client = match HfClient::from_config(&config.discovery) {
+            Ok(c) => c,
+            Err(e) => {
+                error!(
+                    endpoint = %config.discovery.hf_endpoint,
+                    error = %e,
+                    "invalid discovery.hf_endpoint rejected (SSRF protection); falling back to default https://huggingface.co"
+                );
+                HfClient::from_config(&crate::config::DiscoveryConfig::default())
+                    .expect("default HfClient")
+            }
+        };
         let downloader = DownloadManager::new(
             hf_client.clone(),
             catalog.clone(),
@@ -1851,7 +2128,9 @@ impl Supervisor {
             gpu_count,
             cached_driver_version,
             cached_backend_versions,
+            cached_backend_flags,
             cached_backend_exe_names,
+            admin_telemetry_cache: StdMutex::new(None),
             cached_models_info: StdRwLock::new(cached_info_map),
             cached_model_meta: StdRwLock::new(BTreeMap::new()),
             cached_predictions: StdRwLock::new(BTreeMap::new()),
@@ -2592,6 +2871,9 @@ impl Supervisor {
                         predicted_vram_mb,
                         timestamp_utc: chrono::Utc::now().to_rfc3339(),
                     };
+                    let api_key = self_backend_supports_api_key(&sup.cached_backend_flags, &backend_name)
+                        .then(generate_ephemeral_api_key)
+                        .and_then(Result::ok);
                     let launch_spec = BackendLaunchSpec {
                         model_id: model_id.clone(),
                         backend_name,
@@ -2602,6 +2884,7 @@ impl Supervisor {
                             sup.config.server.startup_timeout_sec.max(1),
                         ),
                         visible_gpu_index: solver_cfg.gpu_index.or(hardware.selected_gpu_index),
+                        api_key,
                     };
                     let bench_spec = BenchmarkSpec {
                         prompt_tokens_target: 256,
@@ -3114,8 +3397,19 @@ impl Supervisor {
             if seq <= written_seq.load(Ordering::Acquire) {
                 return;
             }
-            CalibrationStore::write_serialized_atomic(&path, &serialized);
-            written_seq.store(seq, Ordering::Release);
+            match CalibrationStore::write_serialized_atomic_checked(&path, &serialized) {
+                Ok(()) => {
+                    written_seq.store(seq, Ordering::Release);
+                }
+                Err(e) => {
+                    error!(
+                        dst = %path.display(),
+                        seq,
+                        error = %e,
+                        "failed to persist VRAM calibration atomically; written_seq not advanced"
+                    );
+                }
+            }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             Some(handle.spawn_blocking(write_fn))
@@ -3761,55 +4055,7 @@ impl Supervisor {
         });
         let launch_plan = active_entry.as_ref().map(|e| e.build_launch_plan_status());
 
-        let ignore_eval = AutoYieldEvaluator::new(&self.config.auto_yield);
-        let driver_version = self.cached_driver_version.clone();
-        let gpu = self
-            .vram
-            .query_gpu(self.gpu_index)
-            .ok()
-            .map(|info| {
-                let temperature_c = self.vram.temperature_c(self.gpu_index).ok().flatten();
-                let procs = self
-                    .vram
-                    .query_graphics_processes(self.gpu_index)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|p| {
-                        let name = self.inspector.process_name(p.pid);
-                        let ignored = name.as_deref().is_some_and(|n| ignore_eval.is_ignored(n))
-                            || active_entry.as_ref().is_some_and(|e| e.pid == Some(p.pid));
-                        AdminGpuProcess {
-                            pid: p.pid,
-                            name,
-                            used_vram_mb: p.used_memory_bytes.map(|b| b as f64 / MIB as f64),
-                            ignored,
-                        }
-                    })
-                    .collect();
-                let vram_tier = VramTier::from_vram_bytes(info.total_bytes);
-                AdminGpuStatus {
-                    index: info.index,
-                    name: info.name,
-                    total_mb: info.total_bytes as f64 / MIB as f64,
-                    used_mb: info.used_bytes as f64 / MIB as f64,
-                    free_mb: info.free_bytes as f64 / MIB as f64,
-                    vram_tier,
-                    driver_version,
-                    temperature_c,
-                    processes: procs,
-                }
-            });
-
-        let host_info = RealHostTelemetry.query_host();
-        let (auto_threads_t, auto_threads_tb) = compute_auto_threads(&host_info);
-        let host = AdminHostStatus {
-            ram_total_mb: host_info.total_ram_bytes as f64 / MIB as f64,
-            ram_free_mb: host_info.available_ram_bytes as f64 / MIB as f64,
-            physical_cores: host_info.physical_cores,
-            logical_cores: host_info.logical_cores,
-            auto_threads_t,
-            auto_threads_tb,
-        };
+        let (gpu, host) = self.query_admin_telemetry_cached(active_entry.as_ref().and_then(|e| e.pid));
 
         let auth_enabled = self
             .config
@@ -4202,20 +4448,7 @@ impl Supervisor {
             });
         }
 
-        // 3. Recompute final plan on real live free VRAM (reclaimable = 0).
-        solver_cfg.reclaimable_vram_bytes = 0;
-        let fresh_vram = self.query_vram()?;
-        let free_before_bytes = fresh_vram.free_bytes;
-        let mut final_plan = solve_with_options(
-            &model_info,
-            draft_info.as_ref(),
-            mmproj_spec.as_ref(),
-            &fresh_vram,
-            &host_info,
-            &solver_cfg,
-        );
-
-        // 4. Resolve backend binary, check compatible TunedProfile auto-apply, allocate port, assemble args.
+        // 3. Resolve backend binary and recompute final plan on real live free VRAM (reclaimable = 0).
         let (backend_name, executable) = self
             .config
             .resolve_backend(profile.backend.as_deref())
@@ -4223,6 +4456,21 @@ impl Supervisor {
                 model_id: model_id.to_string(),
                 reason: e.to_string(),
             })?;
+        solver_cfg.reclaimable_vram_bytes = 0;
+        let fresh_vram = self.query_vram()?;
+        let free_before_bytes = fresh_vram.free_bytes;
+        let solve_caps = solve_caps_for_backend(&self.cached_backend_flags, &backend_name);
+        let mut final_plan = solve_with_capabilities(
+            &model_info,
+            draft_info.as_ref(),
+            mmproj_spec.as_ref(),
+            &fresh_vram,
+            &host_info,
+            &solver_cfg,
+            solve_caps,
+        );
+
+        // 4. Check compatible TunedProfile auto-apply, allocate port, assemble args.
 
         let mut tuned_profile_id: Option<String> = None;
         let mut tuned_speedup_pct: Option<f64> = None;
@@ -4305,6 +4553,9 @@ impl Supervisor {
 
         let args = TuningConfig::apply_to_launch_args(&final_plan, port, &profile.extra_args);
 
+        let api_key = self_backend_supports_api_key(&self.cached_backend_flags, &backend_name)
+            .then(generate_ephemeral_api_key)
+            .and_then(Result::ok);
         let spec = BackendLaunchSpec {
             model_id: model_id.to_string(),
             backend_name: backend_name.clone(),
@@ -4313,6 +4564,7 @@ impl Supervisor {
             args,
             startup_timeout: Duration::from_secs(self.config.server.startup_timeout_sec.max(1)),
             visible_gpu_index: self.visible_gpu_env(),
+            api_key,
         };
 
         // Atomically verify shutdown/lock state and install the cancel channel so no Game Lock
@@ -4376,6 +4628,7 @@ impl Supervisor {
         let base_url = running.base_url().to_string();
         let actual_port = running.port();
         let pid = running.pid();
+        let running_api_key = running.api_key().map(String::from);
 
         let entry = Arc::new(ActiveModelEntry {
             model_id: model_id.to_string(),
@@ -4384,6 +4637,7 @@ impl Supervisor {
             base_url,
             port: actual_port,
             pid,
+            api_key: running_api_key,
             started_at: Instant::now(),
             plan: final_plan,
             base_reserve_mb,
@@ -4410,6 +4664,31 @@ impl Supervisor {
         // 5. Post-start WDDM spillover check & reserve auto-calibration.
         self.check_and_calibrate_wddm(&entry).await;
 
+        // 6. TOCTOU guard: re-verify shutdown / Game Lock before committing Ready state.
+        let aborted_err: Option<SupervisorError> = if self.shutting_down.load(Ordering::Acquire) {
+            Some(SupervisorError::Cancelled {
+                model_id: model_id.to_string(),
+                reason: "orchestrator entered shutdown while model finished loading".to_string(),
+            })
+        } else if let Ok(rt) = self.runtime.read() {
+            match rt.game_lock.check_acquire(
+                Instant::now(),
+                force_load,
+                self.config.auto_yield.allow_force_header,
+            ) {
+                Ok(()) => None,
+                Err(block) => Some(SupervisorError::GpuLocked(block)),
+            }
+        } else {
+            None
+        };
+        if let Some(err) = aborted_err {
+            warn!(model = %model_id, pid = ?pid, error = %err, "TOCTOU guard caught lock/shutdown after load; stopping freshly started backend");
+            stop_entry(&entry).await;
+            drop(loading_guard);
+            return Err(err);
+        }
+
         let lease = self.create_lease(&entry);
         {
             let mut w = self.active.write().await;
@@ -4426,7 +4705,10 @@ impl Supervisor {
         if !self.config.wddm_guard.enabled {
             return;
         }
-        let Ok(after_vram) = self.vram.query_gpu(self.gpu_index) else {
+        let vram = Arc::clone(&self.vram);
+        let gpu_idx = self.gpu_index;
+        let Ok(Ok(after_vram)) = tokio::task::spawn_blocking(move || vram.query_gpu(gpu_idx)).await
+        else {
             return;
         };
         let predicted = entry.plan.memory.total_projected_bytes;
@@ -4505,8 +4787,9 @@ impl Supervisor {
             let Some(entry) = guard.as_ref() else {
                 return false;
             };
-            entry.yield_pending.store(true, Ordering::Release);
-            let active = entry.active_requests.load(Ordering::Acquire);
+            // Dekker pair with `ModelLease::drop` requires SeqCst so `yield_notify` cannot be lost.
+            entry.yield_pending.store(true, Ordering::SeqCst);
+            let active = entry.active_requests.load(Ordering::SeqCst);
             if active > 0 {
                 info!(
                     model = %entry.model_id,
@@ -4540,10 +4823,10 @@ impl Supervisor {
             let Some(entry) = w.as_ref() else {
                 return false;
             };
-            if !entry.yield_pending.load(Ordering::Acquire) {
+            if !entry.yield_pending.load(Ordering::SeqCst) {
                 return false;
             }
-            if entry.active_requests.load(Ordering::Acquire) > 0 {
+            if entry.active_requests.load(Ordering::SeqCst) > 0 {
                 return false;
             }
             entry.switching_out.store(true, Ordering::Release);
@@ -4591,26 +4874,33 @@ impl Supervisor {
             return false;
         }
 
-        let Ok(vram) = self.vram.query_gpu(self.gpu_index) else {
-            return false;
+        let vram_prov = Arc::clone(&self.vram);
+        let insp = Arc::clone(&self.inspector);
+        let gpu_idx = self.gpu_index;
+        let exclude_backend_exes = matches!(phase, RuntimePhase::Loading | RuntimePhase::Optimizing)
+            && !self.cached_backend_exe_names.is_empty();
+        let backend_exes = if exclude_backend_exes {
+            self.cached_backend_exe_names.clone()
+        } else {
+            Vec::new()
         };
-        let procs = self
-            .vram
-            .query_graphics_processes(self.gpu_index)
-            .unwrap_or_default();
-        let procs: Vec<_> = if phase == RuntimePhase::Optimizing && !self.cached_backend_exe_names.is_empty() {
-            procs
-                .into_iter()
-                .filter(|p| {
-                    let Some(name) = self.inspector.process_name(p.pid) else {
+        let Ok(Some((vram, procs))) = tokio::task::spawn_blocking(move || {
+            let vram = vram_prov.query_gpu(gpu_idx).ok()?;
+            let mut procs = vram_prov.query_graphics_processes(gpu_idx).unwrap_or_default();
+            if !backend_exes.is_empty() {
+                procs.retain(|p| {
+                    let Some(name) = insp.process_name(p.pid) else {
                         return true;
                     };
                     let lower = name.to_ascii_lowercase();
-                    !self.cached_backend_exe_names.iter().any(|exe| exe == &lower)
-                })
-                .collect()
-        } else {
-            procs
+                    !backend_exes.iter().any(|exe| exe == &lower)
+                });
+            }
+            Some((vram, procs))
+        })
+        .await
+        else {
+            return false;
         };
 
         // Suppress the free VRAM floor check while our own backend is loading/unloading/optimizing weights.
@@ -4952,11 +5242,78 @@ impl Supervisor {
         drop(switch_guard);
     }
 
+    fn query_admin_telemetry_cached(
+        &self,
+        active_pid: Option<u32>,
+    ) -> (Option<AdminGpuStatus>, AdminHostStatus) {
+        const TTL: Duration = Duration::from_millis(500);
+        if let Ok(cache) = self.admin_telemetry_cache.lock() {
+            if let Some((ts, ref gpu, ref host)) = *cache {
+                if ts.elapsed() < TTL {
+                    return (gpu.clone(), host.clone());
+                }
+            }
+        }
+
+        let ignore_eval = AutoYieldEvaluator::new(&self.config.auto_yield);
+        let driver_version = self.cached_driver_version.clone();
+        let gpu = self.vram.query_gpu(self.gpu_index).ok().map(|info| {
+            let temperature_c = self.vram.temperature_c(self.gpu_index).ok().flatten();
+            let procs = self
+                .vram
+                .query_all_processes(self.gpu_index)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    let name = self.inspector.process_name(p.pid);
+                    let ignored = name.as_deref().is_some_and(|n| ignore_eval.is_ignored(n))
+                        || active_pid.is_some_and(|apid| apid == p.pid);
+                    AdminGpuProcess {
+                        pid: p.pid,
+                        name,
+                        used_vram_mb: p.used_memory_bytes.map(|b| b as f64 / MIB as f64),
+                        kind: Some(p.kind.as_str().to_string()),
+                        ignored,
+                    }
+                })
+                .collect();
+            let vram_tier = VramTier::from_vram_bytes(info.total_bytes);
+            AdminGpuStatus {
+                index: info.index,
+                name: info.name,
+                total_mb: info.total_bytes as f64 / MIB as f64,
+                used_mb: info.used_bytes as f64 / MIB as f64,
+                free_mb: info.free_bytes as f64 / MIB as f64,
+                vram_tier,
+                driver_version,
+                temperature_c,
+                processes: procs,
+            }
+        });
+
+        let host_info = RealHostTelemetry.query_host();
+        let (auto_threads_t, auto_threads_tb) = compute_auto_threads(&host_info);
+        let host = AdminHostStatus {
+            ram_total_mb: host_info.total_ram_bytes as f64 / MIB as f64,
+            ram_free_mb: host_info.available_ram_bytes as f64 / MIB as f64,
+            physical_cores: host_info.physical_cores,
+            logical_cores: host_info.logical_cores,
+            auto_threads_t,
+            auto_threads_tb,
+        };
+
+        if let Ok(mut cache) = self.admin_telemetry_cache.lock() {
+            *cache = Some((Instant::now(), gpu.clone(), host.clone()));
+        }
+        (gpu, host)
+    }
+
     fn create_lease(&self, entry: &Arc<ActiveModelEntry>) -> ModelLease {
         entry.active_requests.fetch_add(1, Ordering::AcqRel);
         let state = entry.snapshot(self.now_ms());
         ModelLease {
             state,
+            api_key: entry.api_key.clone(),
             active_requests: Arc::clone(&entry.active_requests),
             last_finished_ms: Arc::clone(&entry.last_finished_ms),
             drain_notify: Arc::clone(&entry.drain_notify),

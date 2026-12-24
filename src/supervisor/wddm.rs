@@ -224,23 +224,38 @@ impl CalibrationStore {
         }
     }
 
-    /// Writes already-serialized calibration JSON atomically via a temporary file + rename.
-    /// Retries `PermissionDenied` up to 3 attempts (50 ms pause) for transient Windows AV/indexer locks.
-    /// Call from a blocking thread (`tokio::task::spawn_blocking`) or synchronous unit tests.
-    pub fn write_serialized_atomic(path: &Path, serialized: &str) {
-        let tmp = path.with_extension("json.tmp");
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    warn!(dir = %parent.display(), error = %e, "failed to create calibration directory");
-                    return;
-                }
+    /// Writes already-serialized calibration JSON atomically via a unique temporary file
+    /// (`.tmp.<pid>.<seq>`), `sync_all()`, and rename with 3x `PermissionDenied` retry.
+    /// Returns `Ok(())` only after the atomic rename completes.
+    pub fn write_serialized_atomic_checked(path: &Path, serialized: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json");
+        let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
+        let tmp = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                std::fs::create_dir_all(parent)?;
+                parent.join(tmp_name)
+            }
+            _ => std::path::PathBuf::from(tmp_name),
+        };
+
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            if let Err(e) = file.write_all(serialized.as_bytes()).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
             }
         }
-        if let Err(e) = std::fs::write(&tmp, serialized) {
-            warn!(tmp = %tmp.display(), error = %e, "failed to write temp calibration file");
-            return;
-        }
+
         let mut last_err = None;
         for attempt in 0..3 {
             match std::fs::rename(&tmp, path) {
@@ -254,7 +269,7 @@ impl CalibrationStore {
                         dst = %path.display(),
                         attempt = attempt + 1,
                         error = %e,
-                        "calibration rename hit PermissionDenied; retrying after 50ms"
+                        "atomic rename hit PermissionDenied; retrying after 50ms"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     last_err = Some(e);
@@ -266,8 +281,16 @@ impl CalibrationStore {
             }
         }
         if let Some(e) = last_err {
-            warn!(tmp = %tmp.display(), dst = %path.display(), error = %e, "failed to atomically rename calibration file");
             let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Writes already-serialized calibration JSON atomically, logging any error.
+    pub fn write_serialized_atomic(path: &Path, serialized: &str) {
+        if let Err(e) = Self::write_serialized_atomic_checked(path, serialized) {
+            warn!(dst = %path.display(), error = %e, "failed to atomically persist file");
         }
     }
 

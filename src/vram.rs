@@ -1,10 +1,94 @@
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::{Context, Result};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::enums::device::UsedGpuMemory;
+use nvml_wrapper::error::NvmlError;
 use nvml_wrapper::Nvml;
 use serde::Serialize;
 
 const MIB: u64 = 1024 * 1024;
+
+/// Origin of a GPU process reported by NVML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuProcessKind {
+    Graphics,
+    Compute,
+    Both,
+}
+
+impl GpuProcessKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphics => "graphics",
+            Self::Compute => "compute",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// GPU process record enriched with its NVML queue source (`graphics`, `compute`, or `both`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DetailedGpuProcess {
+    pub pid: u32,
+    pub used_memory_bytes: Option<u64>,
+    pub kind: GpuProcessKind,
+}
+
+fn merge_used_memory(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Merges NVML graphics and compute process lists, deduplicating by PID and taking the max memory.
+pub fn merge_gpu_processes_detailed(
+    graphics: &[GpuProcess],
+    compute: &[GpuProcess],
+) -> Vec<DetailedGpuProcess> {
+    let mut map: BTreeMap<u32, DetailedGpuProcess> = BTreeMap::new();
+    for p in graphics {
+        map.entry(p.pid)
+            .and_modify(|e| {
+                e.used_memory_bytes = merge_used_memory(e.used_memory_bytes, p.used_memory_bytes);
+            })
+            .or_insert(DetailedGpuProcess {
+                pid: p.pid,
+                used_memory_bytes: p.used_memory_bytes,
+                kind: GpuProcessKind::Graphics,
+            });
+    }
+    for p in compute {
+        map.entry(p.pid)
+            .and_modify(|e| {
+                e.used_memory_bytes = merge_used_memory(e.used_memory_bytes, p.used_memory_bytes);
+                if e.kind == GpuProcessKind::Graphics {
+                    e.kind = GpuProcessKind::Both;
+                }
+            })
+            .or_insert(DetailedGpuProcess {
+                pid: p.pid,
+                used_memory_bytes: p.used_memory_bytes,
+                kind: GpuProcessKind::Compute,
+            });
+    }
+    map.into_values().collect()
+}
+
+/// Merges graphics and compute lists into deduplicated [`GpuProcess`] entries.
+pub fn merge_gpu_processes(graphics: &[GpuProcess], compute: &[GpuProcess]) -> Vec<GpuProcess> {
+    merge_gpu_processes_detailed(graphics, compute)
+        .into_iter()
+        .map(|p| GpuProcess {
+            pid: p.pid,
+            used_memory_bytes: p.used_memory_bytes,
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GpuProcess {
@@ -57,6 +141,18 @@ pub trait VramProvider: Send + Sync {
     fn query_graphics_processes(&self, _index: u32) -> Result<Vec<GpuProcess>> {
         Ok(Vec::new())
     }
+
+    /// Lists running CUDA compute processes on the GPU (PyTorch, ComfyUI, Blender CUDA, Ollama, etc.).
+    fn query_compute_processes(&self, _index: u32) -> Result<Vec<GpuProcess>> {
+        Ok(Vec::new())
+    }
+
+    /// Lists merged graphics + compute processes, deduplicated by PID with max memory and source kind.
+    fn query_all_processes(&self, index: u32) -> Result<Vec<DetailedGpuProcess>> {
+        let g = self.query_graphics_processes(index).unwrap_or_default();
+        let c = self.query_compute_processes(index).unwrap_or_default();
+        Ok(merge_gpu_processes_detailed(&g, &c))
+    }
 }
 
 /// Picks the GPU index to use: explicit `configured` index, otherwise the GPU with the
@@ -71,65 +167,69 @@ pub fn select_gpu_index(configured: Option<u32>, gpus: &[VramInfo]) -> u32 {
         .unwrap_or(0)
 }
 
+static NVML_CACHE: OnceLock<Mutex<Option<Nvml>>> = OnceLock::new();
+
+fn should_reinit_nvml(err: &NvmlError) -> bool {
+    matches!(
+        err,
+        NvmlError::Uninitialized
+            | NvmlError::DriverNotLoaded
+            | NvmlError::GpuLost
+            | NvmlError::Unknown
+            | NvmlError::OperatingSystem
+            | NvmlError::ResetRequired
+    )
+}
+
 pub struct NvmlProvider;
+
+impl NvmlProvider {
+    /// Runs `f` with a process-wide cached `Nvml` handle, lazily initializing once and
+    /// reinitializing only when the driver reports a fatal handle error.
+    fn with_nvml<T, F>(f: F) -> Result<T>
+    where
+        F: Fn(&Nvml) -> std::result::Result<T, NvmlError>,
+    {
+        let cell = NVML_CACHE.get_or_init(|| Mutex::new(None));
+        let mut guard = cell
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let nvml = Nvml::init()
+                    .context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
+                *guard = Some(nvml);
+            }
+            let nvml_ref = guard.as_ref().expect("NVML handle initialized");
+            match f(nvml_ref) {
+                Ok(val) => return Ok(val),
+                Err(err) if attempt == 0 && should_reinit_nvml(&err) => {
+                    *guard = None;
+                    continue;
+                }
+                Err(err) => return Err(anyhow::Error::new(err)),
+            }
+        }
+        anyhow::bail!("NVML handle reinitialization exhausted")
+    }
+}
 
 impl VramProvider for NvmlProvider {
     fn query_gpu(&self, index: u32) -> Result<VramInfo> {
-        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
-        let device = nvml
-            .device_by_index(index)
-            .with_context(|| format!("failed to get NVML device #{index}"))?;
-
-        let name = device
-            .name()
-            .unwrap_or_else(|_| format!("GPU #{index}"))
-            .trim()
-            .to_string();
-
-        // nvml-wrapper v0.10 MemoryInfo reports total/free/used in bytes (u64).
-        let mem = device
-            .memory_info()
-            .with_context(|| format!("failed to read memory info on GPU #{index}"))?;
-        let compute_capability = device
-            .cuda_compute_capability()
-            .ok()
-            .map(|cc| (cc.major, cc.minor));
-
-        Ok(VramInfo {
-            index,
-            vendor: "NVIDIA".to_string(),
-            name,
-            total_bytes: mem.total,
-            free_bytes: mem.free,
-            used_bytes: mem.used,
-            compute_capability,
-            source: "nvml".to_string(),
-        })
-    }
-
-    fn list_gpus(&self) -> Result<Vec<VramInfo>> {
-        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
-        let count = nvml
-            .device_count()
-            .context("failed to query NVML device count")?;
-        let mut gpus = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let device = nvml
-                .device_by_index(index)
-                .with_context(|| format!("failed to get NVML device #{index}"))?;
+        Self::with_nvml(|nvml| {
+            let device = nvml.device_by_index(index)?;
             let name = device
                 .name()
                 .unwrap_or_else(|_| format!("GPU #{index}"))
                 .trim()
                 .to_string();
-            let mem = device
-                .memory_info()
-                .with_context(|| format!("failed to read memory info on GPU #{index}"))?;
+            let mem = device.memory_info()?;
             let compute_capability = device
                 .cuda_compute_capability()
                 .ok()
                 .map(|cc| (cc.major, cc.minor));
-            gpus.push(VramInfo {
+            Ok(VramInfo {
                 index,
                 vendor: "NVIDIA".to_string(),
                 name,
@@ -138,41 +238,115 @@ impl VramProvider for NvmlProvider {
                 used_bytes: mem.used,
                 compute_capability,
                 source: "nvml".to_string(),
-            });
-        }
-        Ok(gpus)
+            })
+        })
+        .with_context(|| format!("failed to query NVML device #{index}"))
+    }
+
+    fn list_gpus(&self) -> Result<Vec<VramInfo>> {
+        Self::with_nvml(|nvml| {
+            let count = nvml.device_count()?;
+            let mut gpus = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let device = nvml.device_by_index(index)?;
+                let name = device
+                    .name()
+                    .unwrap_or_else(|_| format!("GPU #{index}"))
+                    .trim()
+                    .to_string();
+                let mem = device.memory_info()?;
+                let compute_capability = device
+                    .cuda_compute_capability()
+                    .ok()
+                    .map(|cc| (cc.major, cc.minor));
+                gpus.push(VramInfo {
+                    index,
+                    vendor: "NVIDIA".to_string(),
+                    name,
+                    total_bytes: mem.total,
+                    free_bytes: mem.free,
+                    used_bytes: mem.used,
+                    compute_capability,
+                    source: "nvml".to_string(),
+                });
+            }
+            Ok(gpus)
+        })
+        .context("failed to list NVML devices")
     }
 
     fn driver_version(&self) -> Result<Option<String>> {
-        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
-        Ok(nvml.sys_driver_version().ok())
+        Self::with_nvml(|nvml| Ok(nvml.sys_driver_version().ok()))
     }
 
     fn temperature_c(&self, index: u32) -> Result<Option<u32>> {
-        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
-        let device = nvml
-            .device_by_index(index)
-            .with_context(|| format!("failed to get NVML device #{index}"))?;
-        Ok(device.temperature(TemperatureSensor::Gpu).ok())
+        Self::with_nvml(|nvml| {
+            let device = nvml.device_by_index(index)?;
+            Ok(device.temperature(TemperatureSensor::Gpu).ok())
+        })
+        .with_context(|| format!("failed to query temperature on GPU #{index}"))
     }
 
     fn query_graphics_processes(&self, index: u32) -> Result<Vec<GpuProcess>> {
-        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
-        let device = nvml
-            .device_by_index(index)
-            .with_context(|| format!("failed to get NVML device #{index}"))?;
-
-        let procs = device
-            .running_graphics_processes()
-            .with_context(|| format!("failed to query graphics processes on GPU #{index}"))?;
-
-        Ok(procs
+        let detailed = self.query_all_processes(index)?;
+        Ok(detailed
             .into_iter()
             .map(|p| GpuProcess {
                 pid: p.pid,
-                used_memory_bytes: map_used_gpu_memory(p.used_gpu_memory),
+                used_memory_bytes: p.used_memory_bytes,
             })
             .collect())
+    }
+
+    fn query_compute_processes(&self, index: u32) -> Result<Vec<GpuProcess>> {
+        Self::with_nvml(|nvml| {
+            let device = nvml.device_by_index(index)?;
+            let procs = device.running_compute_processes()?;
+            Ok(procs
+                .into_iter()
+                .map(|p| GpuProcess {
+                    pid: p.pid,
+                    used_memory_bytes: map_used_gpu_memory(p.used_gpu_memory),
+                })
+                .collect())
+        })
+        .with_context(|| format!("failed to query compute processes on GPU #{index}"))
+    }
+
+    fn query_all_processes(&self, index: u32) -> Result<Vec<DetailedGpuProcess>> {
+        Self::with_nvml(|nvml| {
+            let device = nvml.device_by_index(index)?;
+            let g_res = device.running_graphics_processes();
+            let c_res = device.running_compute_processes();
+
+            if let (Err(ge), Err(ce)) = (&g_res, &c_res) {
+                if should_reinit_nvml(ge) {
+                    return Err(NvmlError::Unknown);
+                }
+                if should_reinit_nvml(ce) {
+                    return Err(NvmlError::Unknown);
+                }
+            }
+
+            let graphics: Vec<GpuProcess> = g_res
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| GpuProcess {
+                    pid: p.pid,
+                    used_memory_bytes: map_used_gpu_memory(p.used_gpu_memory),
+                })
+                .collect();
+            let compute: Vec<GpuProcess> = c_res
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| GpuProcess {
+                    pid: p.pid,
+                    used_memory_bytes: map_used_gpu_memory(p.used_gpu_memory),
+                })
+                .collect();
+            Ok(merge_gpu_processes_detailed(&graphics, &compute))
+        })
+        .with_context(|| format!("failed to query GPU processes on GPU #{index}"))
     }
 }
 

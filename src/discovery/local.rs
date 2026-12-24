@@ -310,11 +310,28 @@ pub fn scan_local_dirs(
             return;
         }
 
-        let slug = slugify_model_id(raw_name);
-        if merged.contains_key(&slug) {
-            // Config entry (or earlier discovered entry with same slug) takes precedence.
-            return;
-        }
+        let base_slug = slugify_model_id(raw_name);
+        let slug = if let Some(existing) = merged.get(&base_slug) {
+            if existing.source == ModelSource::Config {
+                // Manual config entry takes precedence for this slug.
+                return;
+            }
+            // Disambiguate colliding discovered models deterministically (never drop silently).
+            let parent_slug = parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(slugify_model_id)
+                .filter(|s| !s.is_empty());
+            let mut candidate = parent_slug
+                .map(|p| format!("{base_slug}-{p}"))
+                .unwrap_or_else(|| format!("{base_slug}-{}", short_path_hash(&canonical)));
+            if merged.contains_key(&candidate) {
+                candidate = format!("{base_slug}-{}", short_path_hash(&canonical));
+            }
+            candidate
+        } else {
+            base_slug
+        };
 
         let mmproj_path = match_mmproj_for_model(raw_name, mmprojs_by_dir.get(parent));
         let total_bytes: u64 = shards
@@ -577,6 +594,14 @@ fn mtime_unix_sec(md: &fs::Metadata) -> u64 {
 
 fn canonicalize_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn short_path_hash(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    format!("{:02x}{:02x}", digest[0], digest[1])
 }
 
 /// Selects the best matching `mmproj*.gguf` in the same directory for a model.

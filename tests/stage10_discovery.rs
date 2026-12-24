@@ -414,7 +414,7 @@ async fn hf_client_reads_remote_gguf_via_range_and_falls_back_when_unavailable()
         hf_token_env: "VRAM_TEST_NO_TOKEN_ENV_VAR_XYZ".to_string(),
         ..Default::default()
     };
-    let hf = HfClient::from_config(&dcfg).unwrap();
+    let hf = HfClient::from_config_insecure_local(&dcfg).unwrap();
 
     let search = hf.search_models("mockmodel", 5).await.unwrap();
     assert_eq!(search.len(), 1);
@@ -527,7 +527,7 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
         ..Default::default()
     };
     let catalog = ModelCatalog::new(&cfg, Vec::new());
-    let hf = HfClient::from_config(&cfg.discovery).unwrap();
+    let hf = HfClient::from_config_insecure_local(&cfg.discovery).unwrap();
     let vram: Arc<dyn VramProvider> = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
     let mgr = DownloadManager::new(hf, catalog.clone(), vram, None).unwrap();
 
@@ -653,7 +653,7 @@ async fn downloader_cancels_in_flight_stream() {
         ..Default::default()
     };
     let catalog = ModelCatalog::new(&cfg, Vec::new());
-    let hf = HfClient::from_config(&cfg.discovery).unwrap();
+    let hf = HfClient::from_config_insecure_local(&cfg.discovery).unwrap();
     let vram: Arc<dyn VramProvider> = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
     let mgr = DownloadManager::new(hf, catalog, vram, None).unwrap();
 

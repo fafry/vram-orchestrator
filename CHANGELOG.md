@@ -2,6 +2,54 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.9.3] - 2026-12-24
+
+### Security
+- **HTTP Proxy, Web UI, Backend & Installers (`src/proxy/routes.rs`, `src/supervisor/process.rs`, `src/doctor.rs`, `scripts/`)**:
+  - Added DNS rebinding protection (`Host` header allowlist for `127.0.0.1`, `localhost`, `[::1]` on loopback/protected routes; rejects others with `403 Forbidden`).
+  - Rejected `/admin/*` requests carrying `X-Forwarded-For` or `Forwarded` headers when `admin_localhost_only` is enabled (`403 Forbidden`).
+  - Added CSRF protection on mutating `/admin/*` (and unauthenticated `/v1/*`) routes: validates `Sec-Fetch-Site` (`same-origin` / `none`), loopback `Origin` (matching port when `Host` specifies one), and `Content-Type: application/json` for JSON `POST /admin/*` endpoints (`415 Unsupported Media Type`).
+  - Added Web UI security headers on `GET /`: `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a strict `Content-Security-Policy` (retaining `'unsafe-inline'` for the self-contained dashboard).
+  - Isolated the internal upstream `reqwest::Client` with `.no_proxy()` and `redirect::Policy::none()`, and enforced explicit `DefaultBodyLimit` caps (`64 MiB` on `/v1/*`, `1 MiB` on `/admin/*`).
+  - Added `--api-key` probing and ephemeral 256-bit OS CSPRNG `--api-key` generation per `llama-server` launch (redacted from logs/Debug and `/admin/status`), attached as `Authorization: Bearer` on proxy, health, and benchmark requests.
+  - Replaced unqualified `wscript.exe` / `powershell.exe` calls in `scripts/install.ps1`, `scripts/install-release.ps1`, and generated `run-hidden.vbs` with full `%SystemRoot%\System32\...` paths.
+
+### Fixed
+- **NVML Cache, CUDA Compute Visibility & Supervisor (`src/vram.rs`, `src/supervisor/process.rs`, `src/config.rs`, `src/doctor.rs`)**:
+  - Cached the live `Nvml` handle process-wide (reinitializing only on fatal driver handle errors instead of calling `nvmlInit`/`nvmlShutdown` per query).
+  - Merged `running_graphics_processes()` and `running_compute_processes()` deduplicated by PID (taking max memory and tagging `graphics`/`compute`/`both`), making PyTorch, ComfyUI, Blender Cycles CUDA, Whisper, and Ollama visible to `Auto-Yield`, `Game Lock`, `doctor`, and `/admin/status`.
+  - Offloaded synchronous NVML/Win32 queries to `tokio::task::spawn_blocking` and added a `500 ms` telemetry cache for `/admin/status`.
+  - Added a post-`check_and_calibrate_wddm()` TOCTOU guard that stops a freshly launched backend if `Game Lock` or shutdown triggered mid-load.
+  - Excluded the orchestrator's own backend executable names from `Auto-Yield` during `Loading` (not only `Optimizing`).
+  - Upgraded the Dekker atomic pair (`yield_pending` / `active_requests`) to `Ordering::SeqCst` to prevent missed `yield_notify` wakeups.
+  - Replaced `BufReader::lines()` with `read_lossy_line()` (`from_utf8_lossy` + `64 KiB` line cap) for child `stdout`/`stderr`, logging routine `stderr` at `debug!` and reserving `warn!` for error/warning lines.
+  - Aligned default thresholds so `auto_yield.min_free_vram_mb` (`320` MiB Windows / `192` MiB Unix) is strictly below `solver.safety_margin_mb` (`512` MiB Windows / `256` MiB Unix).
+- **Solver v2 Accuracy (`src/solver.rs`, `src/doctor.rs`, `src/supervisor/process.rs`)**:
+  - Applied `sliding_window` capping (`ctx_size.min(sliding_window + batch_size)`) for SWA layers (including Gemma 2/3 alternating patterns).
+  - When `mtp_enabled = false`, emitted `blk\.(...)\..*=CPU` (e.g. `blk.40`) in `-ot` and counted `mtp_bytes` in `weights_cpu_bytes` so `weights_gpu_bytes + weights_cpu_bytes == total_weights_bytes`.
+  - Accounted for `MTP_EXTRA_RESERVE_BYTES` (`128 MiB`) across all strategies when `mtp_enabled = true`, including `AllGpu`.
+  - Probed `--cache-type-k-draft`, `--cache-type-v-draft`, and `--kv-unified`; passed draft KV flags when supported (otherwise conservatively priced draft KV as `f16`), fixed `-ngld` off-by-one to `999`, and emitted `--kv-unified` or multiplied KV by `parallel`.
+- **BenchmarkEngine & PerformanceModel (`src/benchmark/`, `src/storage/schema.rs`, `src/performance/`)**:
+  - Added optional `#[serde(default)]` fields (`baseline_vram_mb`, `vram_delta_mb`, `min_free_vram_mb`, `min_free_ram_mb`, `ram_thrashing_warning`) and computed VRAM residuals strictly from `vram_delta_mb`, eliminating spurious `+1200 MiB` bias from legacy `peak_vram_mb` entries.
+  - Wrapped background monitoring in RAII `ResourceMonitorGuard`, propagated `backend_pid` immediately on spawn via `start_cancellable_with_pid`, honored `debounce_ticks`, and activated `BenchmarkFailure::WddmSpillover` and `ram_thrashing_warning` (`>= 97%` RAM or `< 256 MiB` free).
+  - Downweighted `background_load_warning` / `ram_thrashing_warning` samples, added MAD outlier filtering + Huber IRLS (`WeightedRidgeModel::fit_robust`) with `.is_finite()` guards, fixed cross-strategy false positives in `compute_oom_risk`, and passed real `mmproj_bytes` from the launch plan.
+- **Discovery, Downloader & ProfileStore (`src/discovery/`, `src/storage/store.rs`, `src/supervisor/wddm.rs`)**:
+  - Enforced HTTPS-only SSRF validation on `hf_endpoint` (blocking loopback, link-local, and private IPs; retaining an explicit `HfClient::from_config_insecure_local` test constructor) and restricted `HF_TOKEN` (with `set_sensitive(true)`) to official `https://huggingface.co` unless `allow_token_on_custom_endpoint = true`.
+  - Fixed `HfClient::inspect_repo` to sort `quants` before selecting `to_probe` indices, and disambiguated colliding discovered `slug` IDs in `local.rs` while keeping `config.toml` precedence.
+  - Hardened `DownloadManager`: re-verifies SHA-256 on `already_final` files, warns when `sha256_oid` is missing, rejects `size_bytes == 0`, sets `read_timeout = 60s`, sends `If-Range`, strictly validates `Content-Range` on `206`, restarts once cleanly from byte `0` on `416`, and caps bytes read at `size_bytes`.
+  - Hardened `ProfileStore` and `CalibrationStore` atomic writes with unique `.tmp.<pid>.<seq>` files, `sync_all()` before rename, snapshot+`save_seq` under one lock, advancing `written_seq` only on write success, quarantining corrupt JSON to `.corrupt.<timestamp>.bak`, and entering read-only fallback on transient I/O errors.
+
+### Русский (v0.9.3)
+
+#### Безопасность
+- **HTTP-прокси, Web UI, `llama-server` и установщики:** защита от DNS Rebinding (валидация `Host`), отклонение `X-Forwarded-For` / `Forwarded` на `/admin/*` при `admin_localhost_only`, CSRF-защита (`Sec-Fetch-Site`, `Origin`, `Content-Type: application/json`), security-заголовки Web UI (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `CSP` с `'unsafe-inline'`), `.no_proxy()` + `redirect::Policy::none()`, `DefaultBodyLimit` (`64 MiB` на `/v1/*`, `1 MiB` на `/admin/*`), эфемерный 256-битный `--api-key` на каждый запуск `llama-server`, полные пути `%SystemRoot%\System32\...` в `install.ps1`, `install-release.ps1` и `run-hidden.vbs`.
+
+#### Исправлено
+- **NVML и `Supervisor`:** кэшированный handle `Nvml`, объединение `running_graphics_processes()` и `running_compute_processes()` (видимость PyTorch / ComfyUI / Blender Cycles / Ollama), `spawn_blocking` + кэш телеметрии `500 ms`, фикс TOCTOU после WDDM-калибровки, исключение своего бэкенда из `Auto-Yield` в `Loading`, `Ordering::SeqCst` на паре Dekker, устойчивый `read_lossy_line` с понижением штатного `stderr` до `debug!`, выровненные дефолты `safety_margin_mb` / `min_free_vram_mb`.
+- **Solver v2:** учёт `sliding_window` в расчёте KV-кэша (включая Gemma 2/3), выгрузка `blk.40` (MTP) в `-ot ...=CPU` и в `weights_cpu_bytes` при `mtp_enabled = false`, резерв `MTP_EXTRA_RESERVE_BYTES` во всех стратегиях (в т.ч. `AllGpu`), передача `--cache-type-k-draft`/`-v-draft`, `-ngld 999` и `--kv-unified`.
+- **Benchmark и `PerformanceModel`:** поправка VRAM строго по `vram_delta_mb`, RAII `ResourceMonitorGuard` + ранний `backend_pid` + `debounce_ticks`, активная детекция `WddmSpillover` и `ram_thrashing_warning`, робастная MAD/Huber IRLS регрессия, фикс `compute_oom_risk` и реальный `mmproj_bytes`.
+- **Discovery, Downloader и `ProfileStore`:** SSRF-валидация `hf_endpoint` и привязка `HF_TOKEN` к официальному хосту с `set_sensitive(true)`, сортировка `quants` до `to_probe`, разрешение коллизий `slug` в `local.rs`, перепроверка SHA-256 на `already_final`, `read_timeout = 60s`, `If-Range` + валидация `Content-Range` + чистый рестарт на `416` + лимит потока, уникальные `.tmp.<pid>.<seq>` + `sync_all()` + карантин битого JSON в `.corrupt.<ts>.bak`.
+
 ## [0.9.2] - 2026-12-24
 
 ### Fixed

@@ -75,6 +75,7 @@ fn dummy_launch_spec(port: u16) -> BackendLaunchSpec {
         args: vec!["--port".into(), port.to_string()],
         startup_timeout: Duration::from_secs(5),
         visible_gpu_index: None,
+        api_key: None,
     }
 }
 
@@ -265,6 +266,9 @@ fn median_min_max_and_spread_warning_behave_correctly() {
         peak_vram_mb: Some(9500.0),
         min_free_vram_mb: Some(2788.0),
         peak_ram_mb: Some(11500.0),
+        min_free_ram_mb: Some(4884.0),
+        total_ram_mb: 16384.0,
+        max_danger_floor_streak: 0,
         foreign_processes: Vec::new(),
     };
     let res = aggregate_samples(stable, Some(1500.0), baseline, peak.clone(), dummy_env(8400.0));

@@ -28,6 +28,10 @@ const CHECKED_FLAGS: &[&str] = &[
     "-tb",
     "--mmproj",
     "--no-mmproj-offload",
+    "--api-key",
+    "--cache-type-k-draft",
+    "--cache-type-v-draft",
+    "--kv-unified",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +61,8 @@ pub struct DoctorGpuProcess {
     pub pid: u32,
     pub name: Option<String>,
     pub used_vram_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub ignored: bool,
 }
 
@@ -280,7 +286,7 @@ pub fn collect_doctor_report(
             .collect();
         let eval = AutoYieldEvaluator::new(&cfg.auto_yield);
         let procs = vram
-            .query_graphics_processes(selected)
+            .query_all_processes(selected)
             .unwrap_or_default()
             .into_iter()
             .map(|p| {
@@ -290,6 +296,7 @@ pub fn collect_doctor_report(
                     pid: p.pid,
                     name,
                     used_vram_mb: p.used_memory_bytes.map(|b| b as f64 / MIB as f64),
+                    kind: Some(p.kind.as_str().to_string()),
                     ignored,
                 }
             })
@@ -597,7 +604,11 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
                     .map(|m| format!("{m:.1} MiB"))
                     .unwrap_or_else(|| "WDDM N/A".into());
                 let tag = if p.ignored { "ignored" } else { "active" };
-                lines.push(format!("    - pid {:>5}  {:<28}  {:<10}  [{}]", p.pid, name, mem, tag));
+                let kind = p.kind.as_deref().unwrap_or("graphics");
+                lines.push(format!(
+                    "    - pid {:>5}  {:<28}  {:<10}  [{}|{}]",
+                    p.pid, name, mem, kind, tag
+                ));
             }
         }
     } else {

@@ -1,7 +1,7 @@
 //! BenchmarkEngine orchestrator: warmup, measured runs, cancellation, resource monitoring,
 //! guaranteed child cleanup, and median/spread aggregation.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,12 +13,17 @@ use crate::benchmark::metrics::{
     TPS_SPREAD_WARNING_THRESHOLD, WARMUP_MAX_GEN_TOKENS, WARMUP_MIN_PROMPT_TOKENS,
 };
 use crate::benchmark::runner::{
-    classify_supervisor_error, run_sse_request, spawn_resource_monitor,
+    classify_supervisor_error, run_sse_request_with_auth, spawn_resource_monitor_guarded,
 };
 use crate::config::AutoYieldConfig;
 use crate::host::{HostTelemetry, MIB};
 use crate::supervisor::{BackendLaunchSpec, BackendRunner, ProcessInspector};
 use crate::vram::{select_gpu_index, VramProvider};
+
+pub const DEFAULT_DANGER_FREE_FLOOR_MB: f64 = 256.0;
+pub const CRITICAL_FREE_VRAM_FLOOR_MB: f64 = 160.0;
+pub const RAM_THRASHING_RATIO_THRESHOLD: f64 = 0.97;
+pub const RAM_THRASHING_MIN_FREE_MB: f64 = 256.0;
 
 /// Baseline VRAM/RAM reading captured immediately before launching the backend.
 #[derive(Debug, Clone, Copy, Default)]
@@ -35,6 +40,9 @@ pub struct ResourcePeak {
     pub peak_vram_mb: Option<f64>,
     pub min_free_vram_mb: Option<f64>,
     pub peak_ram_mb: Option<f64>,
+    pub min_free_ram_mb: Option<f64>,
+    pub total_ram_mb: f64,
+    pub max_danger_floor_streak: u32,
     pub foreign_processes: Vec<String>,
 }
 
@@ -68,6 +76,8 @@ impl BenchmarkEngine {
     ) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             runner,
@@ -126,15 +136,14 @@ impl BenchmarkEngine {
             })
         };
 
-        // 2. Start background VRAM/RAM & conflict monitor.
-        let (mon_stop_tx, mon_stop_rx) = watch::channel(false);
+        // 2. Start guarded background VRAM/RAM & conflict monitor (auto-stops on drop).
         let backend_pid = Arc::new(AtomicU32::new(0));
         let auto_yield_tx = if check_auto_yield && self.auto_yield_cfg.enabled {
             Some(eff_cancel_tx.clone())
         } else {
             None
         };
-        let mon_handle = spawn_resource_monitor(
+        let mon_guard = spawn_resource_monitor_guarded(
             Arc::clone(&self.vram),
             Arc::clone(&self.host),
             Arc::clone(&self.inspector),
@@ -142,7 +151,7 @@ impl BenchmarkEngine {
             gpu_index,
             Duration::from_millis(spec.poll_interval_ms.max(25)),
             Arc::clone(&backend_pid),
-            mon_stop_rx,
+            DEFAULT_DANGER_FREE_FLOOR_MB,
             auto_yield_tx,
         );
 
@@ -151,15 +160,14 @@ impl BenchmarkEngine {
         let start_t0 = Instant::now();
         let mut backend = match self
             .runner
-            .start_cancellable(&launch_spec, eff_cancel_rx.clone())
+            .start_cancellable_with_pid(&launch_spec, eff_cancel_rx.clone(), Arc::clone(&backend_pid))
             .await
         {
             Ok(b) => b,
             Err(err) => {
                 let startup_ms = start_t0.elapsed().as_secs_f64() * 1000.0;
                 let (mut kind, detail) = classify_supervisor_error(&err);
-                let _ = mon_stop_tx.send(true);
-                let peak = mon_handle.await.unwrap_or_default();
+                let peak = mon_guard.stop_and_join().await;
                 forward_handle.abort();
                 if kind == BenchmarkFailure::Cancelled && !peak.foreign_processes.is_empty() && !*cancel_rx.borrow() {
                     kind = BenchmarkFailure::Cancelled;
@@ -177,9 +185,7 @@ impl BenchmarkEngine {
             }
         };
         let startup_time_ms = start_t0.elapsed().as_secs_f64() * 1000.0;
-        if let Some(pid) = backend.pid() {
-            backend_pid.store(pid, Ordering::Release);
-        }
+        let backend_api_key = backend.api_key().map(String::from);
 
         let base_url = backend.base_url().to_string();
         let model_id = launch_spec.model_id.clone();
@@ -195,13 +201,14 @@ impl BenchmarkEngine {
         for w in 0..spec.warmup_runs {
             let prompt =
                 build_deterministic_prompt(warmup_prompt_tokens, Some(&format!("warmup-{w}")));
-            if let Err(err) = run_sse_request(
+            if let Err(err) = run_sse_request_with_auth(
                 &self.http,
                 &base_url,
                 &model_id,
                 &prompt,
                 &spec,
                 WARMUP_MAX_GEN_TOKENS,
+                backend_api_key.as_deref(),
                 eff_cancel_rx.clone(),
             )
             .await
@@ -221,13 +228,14 @@ impl BenchmarkEngine {
                     spec.prompt_tokens_target,
                     Some(&format!("run-{r}")),
                 );
-                match run_sse_request(
+                match run_sse_request_with_auth(
                     &self.http,
                     &base_url,
                     &model_id,
                     &prompt,
                     &spec,
                     spec.max_gen_tokens,
+                    backend_api_key.as_deref(),
                     eff_cancel_rx.clone(),
                 )
                 .await
@@ -244,8 +252,7 @@ impl BenchmarkEngine {
         // 5. Guaranteed backend termination and monitor shutdown (no zombie processes).
         emit(BenchProgressStage::StoppingBackend);
         let _ = backend.stop().await;
-        let _ = mon_stop_tx.send(true);
-        let peak = mon_handle.await.unwrap_or_default();
+        let peak = mon_guard.stop_and_join().await;
         forward_handle.abort();
 
         if let Some((kind, detail)) = failure {
@@ -262,12 +269,13 @@ impl BenchmarkEngine {
             return res;
         }
 
-        aggregate_samples(
+        aggregate_samples_with_debounce(
             samples,
             Some(startup_time_ms),
             baseline,
             peak,
             environment,
+            self.auto_yield_cfg.debounce_ticks.max(1),
         )
     }
 
@@ -304,13 +312,41 @@ impl BenchmarkEngine {
 }
 
 fn apply_memory_stats(res: &mut BenchmarkResult, baseline: ResourceBaseline, peak: &ResourcePeak) {
+    res.baseline_vram_mb = baseline.used_vram_mb;
     res.peak_vram_mb = peak.peak_vram_mb.or(baseline.used_vram_mb);
     res.vram_delta_mb = match (res.peak_vram_mb, baseline.used_vram_mb) {
         (Some(p), Some(b)) => Some((p - b).max(0.0)),
         _ => None,
     };
+    res.min_free_vram_mb = peak.min_free_vram_mb.or(baseline.free_vram_mb);
     res.peak_ram_mb = peak.peak_ram_mb.or(Some(baseline.used_ram_mb));
     res.ram_delta_mb = res.peak_ram_mb.map(|p| (p - baseline.used_ram_mb).max(0.0));
+    res.min_free_ram_mb = peak.min_free_ram_mb.or(Some(baseline.free_ram_mb));
+
+    let total_ram_mb = if peak.total_ram_mb > 0.0 {
+        peak.total_ram_mb
+    } else {
+        baseline.used_ram_mb + baseline.free_ram_mb
+    };
+    let ratio_thrash = total_ram_mb > 0.0
+        && res
+            .peak_ram_mb
+            .is_some_and(|p| p >= total_ram_mb * RAM_THRASHING_RATIO_THRESHOLD);
+    let floor_thrash = res
+        .min_free_ram_mb
+        .is_some_and(|f| f < RAM_THRASHING_MIN_FREE_MB);
+    if ratio_thrash || floor_thrash {
+        res.ram_thrashing_warning = true;
+        let msg = format!(
+            "RAM thrashing / swap risk detected (peak={:.0} MiB / total={:.0} MiB, min_free={:.0} MiB)",
+            res.peak_ram_mb.unwrap_or(0.0),
+            total_ram_mb,
+            res.min_free_ram_mb.unwrap_or(0.0)
+        );
+        if !res.warning_reasons.contains(&msg) {
+            res.warning_reasons.push(msg);
+        }
+    }
 }
 
 /// Aggregates measured [`SingleRunSample`] values into median/min/max statistics and
@@ -321,6 +357,18 @@ pub fn aggregate_samples(
     baseline: ResourceBaseline,
     peak: ResourcePeak,
     environment: BenchmarkEnvironment,
+) -> BenchmarkResult {
+    aggregate_samples_with_debounce(samples, startup_time_ms, baseline, peak, environment, 1)
+}
+
+/// Same as [`aggregate_samples`], also enforcing WDDM spillover detection using `debounce_ticks`.
+pub fn aggregate_samples_with_debounce(
+    samples: Vec<SingleRunSample>,
+    startup_time_ms: Option<f64>,
+    baseline: ResourceBaseline,
+    peak: ResourcePeak,
+    environment: BenchmarkEnvironment,
+    debounce_ticks: u32,
 ) -> BenchmarkResult {
     let decode_vals: Vec<f64> = samples.iter().map(|s| s.decode_tps).collect();
     let prefill_vals: Vec<f64> = samples.iter().map(|s| s.prefill_tps).collect();
@@ -406,10 +454,14 @@ pub fn aggregate_samples(
         ttft_ms_max: ttft_max,
         startup_time_ms,
         predicted_vram_mb,
+        baseline_vram_mb: None,
         peak_vram_mb: None,
         vram_delta_mb: None,
+        min_free_vram_mb: None,
         peak_ram_mb: None,
         ram_delta_mb: None,
+        min_free_ram_mb: None,
+        ram_thrashing_warning: false,
         background_load_warning,
         cold_mmap_warmup_detected,
         warning_reasons,
@@ -417,5 +469,29 @@ pub fn aggregate_samples(
         environment,
     };
     apply_memory_stats(&mut res, baseline, &peak);
+
+    // Detect silent WDDM spillover or critically exhausted VRAM during the benchmark run.
+    let min_free = res.min_free_vram_mb;
+    let critical_vram = min_free.is_some_and(|f| f < CRITICAL_FREE_VRAM_FLOOR_MB);
+    let sustained_danger = peak.max_danger_floor_streak >= debounce_ticks.max(1);
+    let spillover_symptom = res.vram_delta_mb.is_some_and(|d| {
+        res.predicted_vram_mb > 0.0 && d + 192.0 < res.predicted_vram_mb
+    });
+    if min_free.is_some_and(|f| f < DEFAULT_DANGER_FREE_FLOOR_MB)
+        && ((sustained_danger && spillover_symptom) || critical_vram)
+    {
+        res.successful = false;
+        res.failure_reason = Some(BenchmarkFailure::WddmSpillover);
+        let detail = format!(
+            "WDDM spillover detected: min_free_vram={:.1} MiB (floor={DEFAULT_DANGER_FREE_FLOOR_MB:.0} MiB, danger_streak={}, vram_delta={:.1} MiB vs predicted={:.1} MiB)",
+            min_free.unwrap_or(0.0),
+            peak.max_danger_floor_streak,
+            res.vram_delta_mb.unwrap_or(0.0),
+            res.predicted_vram_mb,
+        );
+        res.warning_reasons.push(detail.clone());
+        res.failure_detail = Some(detail);
+    }
+
     res
 }

@@ -333,31 +333,45 @@ pub fn compute_oom_risk(
         }
 
         let failed_vram_mb = entry
-            .peak_vram_mb
+            .vram_delta_mb
+            .filter(|v| v.is_finite() && *v > 0.0)
             .or_else(|| {
                 entry.features.as_ref().and_then(|f| {
                     let v = entry.total_vram_mb.unwrap_or(q.total_vram_mb);
                     (v > 0.0).then_some(f.vram_utilization_ratio * v)
                 })
-            });
+            })
+            .or(entry.peak_vram_mb);
 
-        let same_or_heavier_layers = match (
-            entry.tuning.gpu_moe_layers.or(entry.tuning.gpu_layers),
-            q.features.gpu_offload_ratio,
-        ) {
-            (Some(failed_layers), _) => {
-                let s_feat = resolve_entry_features(entry, q);
-                s_feat.gpu_offload_ratio <= q.features.gpu_offload_ratio + 0.01
-                    || failed_layers == 0 && entry.tuning.context_size <= q.features.ctx_log2.exp2().round() as u32
+        let same_moe_strategy = match entry.tuning.moe_strategy {
+            Some(ms) => {
+                let s_is_dyn = matches!(ms, crate::config::MoeStrategy::DynamicCache);
+                let s_is_hyb = matches!(ms, crate::config::MoeStrategy::Hybrid);
+                let q_is_dyn = q.features.is_dynamic_moe >= 0.5;
+                let q_is_hyb = q.features.is_hybrid_moe >= 0.5;
+                s_is_dyn == q_is_dyn && s_is_hyb == q_is_hyb
             }
-            _ => false,
+            None => true,
         };
 
-        let heavier_vram = failed_vram_mb
-            .is_some_and(|fv| fv > 0.0 && q.predicted_vram_mb >= fv * 0.98)
-            || same_or_heavier_layers;
+        let heavier_vram = match failed_vram_mb {
+            Some(fv) if fv > 0.0 => q.predicted_vram_mb >= fv * 0.98,
+            _ => {
+                same_moe_strategy
+                    && match entry.tuning.gpu_moe_layers.or(entry.tuning.gpu_layers) {
+                        Some(failed_layers) => {
+                            let s_feat = resolve_entry_features(entry, q);
+                            s_feat.gpu_offload_ratio <= q.features.gpu_offload_ratio + 0.01
+                                || (failed_layers == 0
+                                    && entry.tuning.context_size
+                                        <= q.features.ctx_log2.exp2().round() as u32)
+                        }
+                        None => false,
+                    }
+            }
+        };
 
-        if heavier_vram {
+        if heavier_vram && (same_moe_strategy || failed_vram_mb.is_some_and(|fv| fv > 0.0 && q.predicted_vram_mb >= fv * 1.02)) {
             let reason_label = match entry.failure_reason {
                 Some(BenchmarkFailure::Oom) => "OOM",
                 _ => "WDDM spillover",

@@ -147,6 +147,9 @@ pub struct DiscoveryConfig {
     /// Secrets are never stored in `config.toml` or returned in `/admin/status`.
     #[serde(default = "default_hf_token_env")]
     pub hf_token_env: String,
+    /// Allow sending `HF_TOKEN` to a custom non-official `hf_endpoint` (default: `false`).
+    #[serde(default)]
+    pub allow_token_on_custom_endpoint: bool,
     /// Verify SHA256 digest of downloaded LFS blobs before renaming `.part` -> `.gguf`.
     #[serde(default = "default_true")]
     pub verify_sha256: bool,
@@ -162,6 +165,7 @@ impl Default for DiscoveryConfig {
             default_ctx: default_discovery_ctx(),
             hf_endpoint: default_hf_endpoint(),
             hf_token_env: default_hf_token_env(),
+            allow_token_on_custom_endpoint: false,
             verify_sha256: true,
         }
     }
@@ -997,7 +1001,7 @@ fn default_true() -> bool {
 
 fn default_safety_margin_mb() -> u64 {
     if cfg!(windows) {
-        384
+        512
     } else {
         256
     }
@@ -1064,7 +1068,11 @@ fn default_auto_yield_poll_sec() -> u64 {
 }
 
 fn default_min_free_vram_mb() -> u64 {
-    512
+    if cfg!(windows) {
+        320
+    } else {
+        192
+    }
 }
 
 fn default_debounce_ticks() -> u32 {

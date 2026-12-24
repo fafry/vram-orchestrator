@@ -108,6 +108,57 @@ impl WeightedRidgeModel {
         })
     }
 
+    /// Fits a robust weighted Ridge model using 3 iterations of Huber IRLS to resist
+    /// catastrophic throughput outliers (e.g. sudden background throttling or swap spikes).
+    pub fn fit_robust(
+        samples: &[([f64; RIDGE_DIM], f64, f64)],
+        lambda: f64,
+        iterations: usize,
+    ) -> Option<Self> {
+        let mut model = Self::fit(samples, lambda)?;
+        let iters = iterations.clamp(1, 5);
+        let mut reweighted = samples.to_vec();
+
+        for _ in 0..iters {
+            let mut abs_res: Vec<f64> = Vec::with_capacity(reweighted.len());
+            for (x, y, w) in samples {
+                if !y.is_finite() || !w.is_finite() || *w <= 0.0 || x.iter().any(|v| !v.is_finite()) {
+                    continue;
+                }
+                let pred = model.predict(x);
+                if pred.is_finite() {
+                    abs_res.push((y - pred).abs());
+                }
+            }
+            if abs_res.len() < MIN_RIDGE_SAMPLES {
+                break;
+            }
+            abs_res.sort_by(|a, b| a.total_cmp(b));
+            let mid = abs_res.len() / 2;
+            let mad = if abs_res.len() % 2 == 1 {
+                abs_res[mid]
+            } else {
+                (abs_res[mid - 1] + abs_res[mid]) / 2.0
+            };
+            let sigma = (1.4826 * mad).max(0.10);
+            let delta = 1.345 * sigma;
+
+            for (dst, (x, y, base_w)) in reweighted.iter_mut().zip(samples.iter()) {
+                let pred = model.predict(x);
+                let r = if pred.is_finite() { (y - pred).abs() } else { delta };
+                let huber_w = if r <= delta { 1.0 } else { delta / r.max(1e-9) };
+                dst.2 = (*base_w * huber_w).max(0.0);
+            }
+
+            if let Some(next) = Self::fit(&reweighted, lambda) {
+                model = next;
+            } else {
+                break;
+            }
+        }
+        Some(model)
+    }
+
     /// Evaluates the linear model on a feature vector.
     pub fn predict(&self, x: &[f64; RIDGE_DIM]) -> f64 {
         let mut sum = self.weights[RIDGE_DIM];

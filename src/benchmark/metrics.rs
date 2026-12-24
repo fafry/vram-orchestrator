@@ -132,10 +132,18 @@ pub struct BenchmarkResult {
     pub ttft_ms_max: Option<f64>,
     pub startup_time_ms: Option<f64>,
     pub predicted_vram_mb: f64,
+    #[serde(default)]
+    pub baseline_vram_mb: Option<f64>,
     pub peak_vram_mb: Option<f64>,
     pub vram_delta_mb: Option<f64>,
+    #[serde(default)]
+    pub min_free_vram_mb: Option<f64>,
     pub peak_ram_mb: Option<f64>,
     pub ram_delta_mb: Option<f64>,
+    #[serde(default)]
+    pub min_free_ram_mb: Option<f64>,
+    #[serde(default)]
+    pub ram_thrashing_warning: bool,
     pub background_load_warning: bool,
     /// True when a 2-run benchmark with no foreign GPU processes showed a strict cold->warm mmap speedup.
     #[serde(default)]
@@ -168,10 +176,14 @@ impl BenchmarkResult {
             ttft_ms_max: None,
             startup_time_ms,
             predicted_vram_mb,
+            baseline_vram_mb: None,
             peak_vram_mb: None,
             vram_delta_mb: None,
+            min_free_vram_mb: None,
             peak_ram_mb: None,
             ram_delta_mb: None,
+            min_free_ram_mb: None,
+            ram_thrashing_warning: false,
             background_load_warning: false,
             cold_mmap_warmup_detected: false,
             warning_reasons: Vec::new(),

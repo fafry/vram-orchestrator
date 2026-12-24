@@ -7,9 +7,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -39,8 +39,11 @@ impl ProxyState {
 
     pub fn with_auth(supervisor: Arc<Supervisor>, auth: ResolvedAuth) -> anyhow::Result<Self> {
         // IMPORTANT: No overall request timeout — long generations and SSE streams must not be cut off.
+        // Disable system proxies and redirects so prompts are never leaked off-host.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             supervisor,
@@ -51,12 +54,12 @@ impl ProxyState {
 }
 
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+const ADMIN_MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+const V1_MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB (multimodal base64 payloads)
+const DASHBOARD_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 pub fn build_router(state: ProxyState) -> Router {
-    Router::new()
-        .route("/", get(dashboard_handler))
-        .route("/ui", get(ui_redirect_handler))
-        .route("/health", get(health_handler))
+    let admin_routes = Router::new()
         .route("/admin/status", get(admin_status_handler))
         .route("/admin/load", post(admin_load_handler))
         .route("/admin/unload", post(admin_unload_handler))
@@ -77,16 +80,46 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/optimize/start", post(admin_optimize_start_handler))
         .route("/admin/optimize/status", get(admin_optimize_status_handler))
         .route("/admin/optimize/cancel", post(admin_optimize_cancel_handler))
+        .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES));
+
+    let v1_routes = Router::new()
         .route("/v1/models", get(list_models_handler))
         .route("/v1/chat/completions", post(proxy_completion_handler))
         .route("/v1/completions", post(proxy_completion_handler))
+        .layer(DefaultBodyLimit::max(V1_MAX_BODY_BYTES));
+
+    Router::new()
+        .route("/", get(dashboard_handler))
+        .route("/ui", get(ui_redirect_handler))
+        .route("/health", get(health_handler))
+        .merge(admin_routes)
+        .merge(v1_routes)
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
 }
 
 async fn dashboard_handler() -> impl IntoResponse {
     (
-        [(CONTENT_TYPE, "text/html; charset=utf-8"), (CACHE_CONTROL, "no-store")],
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+            (
+                HeaderName::from_static("x-frame-options"),
+                "DENY",
+            ),
+            (
+                HeaderName::from_static("x-content-type-options"),
+                "nosniff",
+            ),
+            (
+                HeaderName::from_static("referrer-policy"),
+                "no-referrer",
+            ),
+            (
+                HeaderName::from_static("content-security-policy"),
+                DASHBOARD_CSP,
+            ),
+        ],
         Html(DASHBOARD_HTML),
     )
 }
@@ -124,6 +157,157 @@ fn extract_auth_token(headers: &HeaderMap) -> Option<&str> {
     None
 }
 
+fn parse_host_and_port(raw: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &trimmed[..=end + 1]; // includes brackets e.g. "[::1]"
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = after.strip_prefix(':')?;
+        let port: u16 = port_str.parse().ok()?;
+        return if port > 0 { Some((host, Some(port))) } else { None };
+    }
+    match trimmed.rsplit_once(':') {
+        Some((h, port_str)) if !h.contains(':') => {
+            let port: u16 = port_str.parse().ok()?;
+            if port > 0 {
+                Some((h, Some(port)))
+            } else {
+                None
+            }
+        }
+        _ => Some((trimmed, None)),
+    }
+}
+
+fn is_allowed_loopback_host_name(host: &str) -> bool {
+    host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn is_allowed_loopback_host_header(raw: &str) -> bool {
+    parse_host_and_port(raw).is_some_and(|(h, _)| is_allowed_loopback_host_name(h))
+}
+
+fn is_allowed_loopback_origin(origin_raw: &str, host_header: Option<&str>) -> bool {
+    let trimmed = origin_raw.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    let Some((o_host, o_port)) = parse_host_and_port(rest) else {
+        return false;
+    };
+    if !is_allowed_loopback_host_name(o_host) {
+        return false;
+    }
+    if let Some(h_raw) = host_header {
+        if let Some((_, Some(expected_port))) = parse_host_and_port(h_raw) {
+            return o_port == Some(expected_port);
+        }
+    }
+    true
+}
+
+fn is_json_content_type(raw: &str) -> bool {
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn is_admin_json_post_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/admin/load"
+            | "/admin/lock"
+            | "/admin/preset"
+            | "/admin/profiles/reset"
+            | "/admin/downloads/start"
+            | "/admin/downloads/cancel"
+            | "/admin/optimize/start"
+    )
+}
+
+fn has_non_empty_content_length(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
+fn check_csrf_headers(headers: &HeaderMap, method: &Method, path: &str) -> Option<Response> {
+    if !matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH) {
+        return None;
+    }
+
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let Ok(val) = sfs.to_str() else {
+            return Some(openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "invalid Sec-Fetch-Site header".to_string(),
+            ));
+        };
+        let lower = val.trim().to_ascii_lowercase();
+        if lower != "same-origin" && lower != "none" {
+            return Some(openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "cross-site request blocked by CSRF protection".to_string(),
+            ));
+        }
+    }
+
+    let host_header = headers.get(HOST).and_then(|v| v.to_str().ok());
+    if let Some(origin) = headers.get(ORIGIN) {
+        let Ok(origin_str) = origin.to_str() else {
+            return Some(openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "invalid Origin header".to_string(),
+            ));
+        };
+        if !is_allowed_loopback_origin(origin_str, host_header) {
+            return Some(openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "cross-origin request blocked by CSRF protection".to_string(),
+            ));
+        }
+    }
+
+    if *method == Method::POST && is_admin_json_post_route(path) {
+        if let Some(ct) = headers.get(CONTENT_TYPE) {
+            let ok = ct.to_str().ok().is_some_and(is_json_content_type);
+            if !ok {
+                return Some(openai_error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "invalid_request_error",
+                    "Content-Type must be application/json".to_string(),
+                ));
+            }
+        } else if has_non_empty_content_length(headers) {
+            return Some(openai_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "invalid_request_error",
+                "Content-Type: application/json is required for JSON POST requests".to_string(),
+            ));
+        }
+    }
+
+    None
+}
+
 async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if path == "/health" {
@@ -133,6 +317,25 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
     let is_ui = path == "/" || path == "/ui";
     let is_admin = path == "/admin" || path.starts_with("/admin/");
     let is_v1 = path == "/v1" || path.starts_with("/v1/");
+    let is_loopback_bind =
+        crate::config::is_loopback_host(&state.supervisor.app_config().server.host);
+
+    // DNS Rebinding protection: validate Host header on loopback/local-protected routes.
+    if (is_ui || is_admin || is_v1) && (state.auth.admin_localhost_only || is_loopback_bind) {
+        if let Some(host_val) = req.headers().get(HOST) {
+            let ok = host_val
+                .to_str()
+                .ok()
+                .is_some_and(is_allowed_loopback_host_header);
+            if !ok {
+                return openai_error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "invalid Host header (blocked against DNS rebinding)".to_string(),
+                );
+            }
+        }
+    }
 
     if is_ui {
         if state.auth.admin_localhost_only {
@@ -154,6 +357,16 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
 
     if is_admin {
         if state.auth.admin_localhost_only {
+            if req.headers().contains_key("x-forwarded-for")
+                || req.headers().contains_key("forwarded")
+            {
+                return openai_error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "forwarded proxy headers are rejected on localhost-only admin endpoints"
+                        .to_string(),
+                );
+            }
             // Fail closed: reject /admin/* when ConnectInfo<SocketAddr> is missing or non-loopback.
             let is_loopback = req
                 .extensions()
@@ -166,6 +379,10 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
                     "admin endpoints are restricted to loopback addresses".to_string(),
                 );
             }
+        }
+
+        if let Some(resp) = check_csrf_headers(req.headers(), req.method(), path) {
+            return resp;
         }
 
         let expected = state
@@ -185,6 +402,11 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
             }
         }
     } else if is_v1 {
+        if state.auth.api_key.is_none() {
+            if let Some(resp) = check_csrf_headers(req.headers(), req.method(), path) {
+                return resp;
+            }
+        }
         if let Some(secret) = state.auth.api_key.as_deref() {
             let ok = extract_auth_token(req.headers())
                 .is_some_and(|tok| constant_time_eq(tok.as_bytes(), secret.as_bytes()));
@@ -653,7 +875,10 @@ async fn admin_preset_handler(
 }
 
 async fn admin_status_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
-    let mut status = state.supervisor.admin_status();
+    let sup = Arc::clone(&state.supervisor);
+    let mut status = tokio::task::spawn_blocking(move || sup.admin_status())
+        .await
+        .unwrap_or_else(|_| state.supervisor.admin_status());
     status.security.auth_enabled =
         state.auth.api_key.is_some() || state.auth.admin_api_key.is_some();
     status.security.admin_localhost_only = state.auth.admin_localhost_only;
@@ -996,10 +1221,15 @@ async fn proxy_completion_handler(
         req = req.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
 
-    // Forward only the Accept header; Authorization is intentionally not forwarded to the local
-    // llama-server (reserved for orchestrator api_key authentication in v0.4.0).
+    // Forward only the Accept header; attach the supervisor's ephemeral backend key if set.
     if let Some(accept) = headers.get("accept") {
         req = req.header("accept", accept);
+    }
+    if let Some(backend_key) = lease.api_key() {
+        if let Ok(mut hv) = HeaderValue::from_str(&format!("Bearer {backend_key}")) {
+            hv.set_sensitive(true);
+            req = req.header(AUTHORIZATION, hv);
+        }
     }
 
     let upstream = match req.send().await {

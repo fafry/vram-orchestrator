@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use chrono::Utc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::storage::schema::{
     migrate_v0_to_v1, migrate_v1_to_v2, ProfileKey, ProfileStoreFile, StoredBenchmarkEntry,
@@ -40,10 +40,9 @@ impl ProfileStore {
         }
     }
 
-    /// Loads an existing store from disk, migrating v0 if needed, or returns an empty store.
-    ///
-    /// If the file declares a future `schema_version > PROFILE_STORE_SCHEMA_VERSION`, logs a
-    /// warning and returns a safe read-only empty store so the file on disk is never overwritten.
+    /// Loads an existing store from disk, migrating v0/v1 if needed, quarantining corrupt JSON
+    /// to `<name>.corrupt.<timestamp>.bak`, and entering safe read-only mode on transient I/O errors
+    /// or unknown future schema versions.
     pub fn load_or_default(path: impl Into<Option<PathBuf>>) -> Self {
         let path = path.into();
         let Some(ref p) = path else {
@@ -87,7 +86,7 @@ impl ProfileStore {
                                 (migrated, false)
                             }
                             Err(e) => {
-                                warn!(path = %p.display(), error = %e, "failed to migrate v0 profile store; starting empty");
+                                quarantine_corrupt_file(p, &format!("failed to migrate v0 store: {e}"));
                                 (ProfileStoreFile::default(), false)
                             }
                         }
@@ -103,7 +102,7 @@ impl ProfileStore {
                                 (migrated, false)
                             }
                             Err(e) => {
-                                warn!(path = %p.display(), error = %e, "failed to migrate v1 profile store; starting empty");
+                                quarantine_corrupt_file(p, &format!("failed to migrate v1 store: {e}"));
                                 (ProfileStoreFile::default(), false)
                             }
                         }
@@ -119,20 +118,24 @@ impl ProfileStore {
                                 (parsed, false)
                             }
                             Err(e) => {
-                                warn!(path = %p.display(), error = %e, "failed to deserialize profile store; starting empty");
+                                quarantine_corrupt_file(p, &format!("failed to deserialize v2 store: {e}"));
                                 (ProfileStoreFile::default(), false)
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    warn!(path = %p.display(), error = %e, "invalid JSON in profile store; starting empty");
+                    quarantine_corrupt_file(p, &format!("invalid JSON: {e}"));
                     (ProfileStoreFile::default(), false)
                 }
             },
             Err(e) => {
-                warn!(path = %p.display(), error = %e, "failed reading profile store; starting empty");
-                (ProfileStoreFile::default(), false)
+                error!(
+                    path = %p.display(),
+                    error = %e,
+                    "transient I/O error reading profile store; refusing to overwrite existing file (read-only fallback)"
+                );
+                (ProfileStoreFile::default(), true)
             }
         };
 
@@ -264,8 +267,9 @@ impl ProfileStore {
         false
     }
 
-    /// Serializes a snapshot under a short read lock and writes it atomically via temp-file +
-    /// 3x `PermissionDenied` retry inside `tokio::task::spawn_blocking`.
+    /// Serializes a snapshot AND assigns its monotonic sequence number under the same lock,
+    /// then writes atomically via unique `.tmp.<pid>.<seq>` + `sync_all()` + rename.
+    /// `written_seq` advances ONLY after the rename succeeds.
     pub async fn save_async(&self) {
         if self.is_read_only() {
             return;
@@ -273,16 +277,16 @@ impl ProfileStore {
         let Some(ref path) = self.path else {
             return;
         };
-        let serialized = match self
-            .inner
-            .read()
-            .ok()
-            .and_then(|g| serde_json::to_string_pretty(&*g).ok())
-        {
-            Some(s) => s,
-            None => return,
+        let (serialized, seq) = {
+            let Ok(g) = self.inner.read() else {
+                return;
+            };
+            let Ok(s) = serde_json::to_string_pretty(&*g) else {
+                return;
+            };
+            let seq = self.save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            (s, seq)
         };
-        let seq = self.save_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let path_buf = path.clone();
         let io_lock = Arc::clone(&self.io_lock);
         let written_seq = Arc::clone(&self.written_seq);
@@ -292,9 +296,19 @@ impl ProfileStore {
             if seq <= written_seq.load(Ordering::Acquire) {
                 return;
             }
-            // Reuse CalibrationStore's atomic temp-file + PermissionDenied retry helper.
-            CalibrationStore::write_serialized_atomic(&path_buf, &serialized);
-            written_seq.store(seq, Ordering::Release);
+            match CalibrationStore::write_serialized_atomic_checked(&path_buf, &serialized) {
+                Ok(()) => {
+                    written_seq.store(seq, Ordering::Release);
+                }
+                Err(e) => {
+                    error!(
+                        dst = %path_buf.display(),
+                        seq,
+                        error = %e,
+                        "failed to persist profile store atomically; written_seq not advanced"
+                    );
+                }
+            }
         })
         .await;
     }
@@ -305,6 +319,38 @@ impl ProfileStore {
             .read()
             .map(|g| g.schema_version)
             .unwrap_or(PROFILE_STORE_SCHEMA_VERSION)
+    }
+}
+
+fn quarantine_corrupt_file(path: &Path, reason: &str) {
+    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vram_profiles.json");
+    let backup_name = format!("{file_name}.corrupt.{ts}.bak");
+    let backup_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(backup_name),
+        _ => PathBuf::from(backup_name),
+    };
+    match std::fs::rename(path, &backup_path) {
+        Ok(()) => {
+            error!(
+                path = %path.display(),
+                quarantine = %backup_path.display(),
+                reason = %reason,
+                "corrupt profile store quarantined to backup; starting empty"
+            );
+        }
+        Err(e) => {
+            error!(
+                path = %path.display(),
+                quarantine = %backup_path.display(),
+                reason = %reason,
+                rename_error = %e,
+                "failed to quarantine corrupt profile store"
+            );
+        }
     }
 }
 

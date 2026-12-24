@@ -10,7 +10,7 @@ use crate::performance::regression::{WeightedRidgeModel, MIN_RIDGE_SAMPLES, RIDG
 use crate::performance::similarity::{
     compute_oom_risk, hardware_similarity, resolve_entry_features, sample_similarity, QueryContext,
 };
-use crate::solver::{SolveResult, MIB};
+use crate::solver::{SolveResult, MIB, MMPROJ_VISION_RESERVE_BYTES};
 use crate::storage::{compute_model_fingerprint, StoredBenchmarkEntry};
 use crate::tuner::tier_policy::{detect_windows_wddm, TierTuningPolicy};
 use crate::tuner::types::TuningConfig;
@@ -117,7 +117,14 @@ impl PerformanceModel {
             .map(|g| g.total_bytes as f64 / MIB as f64)
             .unwrap_or(0.0);
         let total_ram_mb = hw.memory.total_ram_bytes as f64 / MIB as f64;
-        let model_fp = compute_model_fingerprint(model, model_file_size_bytes, 0);
+        let mmproj_bytes = if plan.mmproj_enabled && !plan.mmproj_offload_cpu {
+            plan.memory
+                .mmproj_vram_bytes
+                .saturating_sub(MMPROJ_VISION_RESERVE_BYTES)
+        } else {
+            0
+        };
+        let model_fp = compute_model_fingerprint(model, model_file_size_bytes, mmproj_bytes);
         let effective_size_bytes = if model_file_size_bytes > 0 {
             model_file_size_bytes
         } else {
@@ -190,32 +197,41 @@ impl PerformanceModel {
             }
 
             let hw_sim = hardware_similarity(q, entry);
-            let sim = sample_similarity(q, entry);
-            if sim < MIN_RELEVANT_SIM {
+            let base_sim = sample_similarity(q, entry);
+            if base_sim < MIN_RELEVANT_SIM {
                 continue;
             }
             if hw_sim >= 0.60 {
                 similar_hw_matches += 1;
             }
 
+            // Downweight noisy / swap-thrashed observations instead of letting them skew forecasts.
+            let mut quality_weight = 1.0f64;
+            if entry.background_load_warning {
+                quality_weight *= 0.35;
+            }
+            if entry.ram_thrashing_warning {
+                quality_weight *= 0.25;
+            }
+            let sim = (base_sim * quality_weight).max(1e-6);
+
             let s_feat = resolve_entry_features(entry, q);
-            let vram_residual_mb = entry.peak_vram_mb.and_then(|peak| {
-                if !peak.is_finite() || peak <= 0.0 {
+            // Strictly compute VRAM residual from `vram_delta_mb` so legacy entries containing
+            // system/desktop baseline VRAM inside `peak_vram_mb` never bias corrections by +1200 MiB.
+            let vram_residual_mb = entry.vram_delta_mb.and_then(|delta| {
+                if !delta.is_finite() || delta < 0.0 {
                     return None;
                 }
-                // Only compute a residual against the query's predicted VRAM when the stored entry
-                // actually represents a close hardware+model+config match, or when we have its own
-                // stored `predicted_vram_mb` feature.
                 let ref_pred = entry.features.as_ref().and_then(|f| {
                     let v = entry.total_vram_mb.unwrap_or(q.total_vram_mb);
                     (v > 0.0).then_some(f.vram_utilization_ratio * v)
                 });
                 match ref_pred {
                     Some(stored_pred) if stored_pred > 0.0 => {
-                        Some((peak - stored_pred).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
+                        Some((delta - stored_pred).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
                     }
-                    None if hw_sim >= 0.85 && sim >= 0.65 && q.predicted_vram_mb > 0.0 => {
-                        Some((peak - q.predicted_vram_mb).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
+                    None if hw_sim >= 0.85 && base_sim >= 0.65 && q.predicted_vram_mb > 0.0 => {
+                        Some((delta - q.predicted_vram_mb).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
                     }
                     _ => None,
                 }
@@ -228,6 +244,46 @@ impl PerformanceModel {
                 ln_prefill: pre.ln(),
                 vram_residual_mb,
             });
+        }
+
+        // Robust MAD outlier rejection across close neighbors in log-decode space so a single
+        // anomalous drop (e.g. 8.48 tok/s among 40+ tok/s runs) cannot corrupt kNN or Ridge.
+        if matched.len() >= 3 {
+            let mut ln_decs: Vec<f64> = matched.iter().map(|m| m.ln_decode).collect();
+            ln_decs.sort_by(|a, b| a.total_cmp(b));
+            let mid = ln_decs.len() / 2;
+            let med = if ln_decs.len() % 2 == 1 {
+                ln_decs[mid]
+            } else {
+                (ln_decs[mid - 1] + ln_decs[mid]) / 2.0
+            };
+            let mut abs_devs: Vec<f64> = ln_decs.iter().map(|v| (v - med).abs()).collect();
+            abs_devs.sort_by(|a, b| a.total_cmp(b));
+            let mad = if abs_devs.len() % 2 == 1 {
+                abs_devs[mid]
+            } else {
+                (abs_devs[mid - 1] + abs_devs[mid]) / 2.0
+            };
+            let sigma = (1.4826 * mad).max(0.18);
+            let cutoff = if matched.len() >= 4 {
+                3.0 * sigma
+            } else {
+                3.5 * sigma
+            };
+            let filtered: Vec<MatchedSample> = matched
+                .iter()
+                .filter(|m| (m.ln_decode - med).abs() <= cutoff)
+                .map(|m| MatchedSample {
+                    sim: m.sim,
+                    x: m.x,
+                    ln_decode: m.ln_decode,
+                    ln_prefill: m.ln_prefill,
+                    vram_residual_mb: m.vram_residual_mb,
+                })
+                .collect();
+            if filtered.len() >= 2 {
+                matched = filtered;
+            }
         }
 
         let (prior_dec, prior_pre, prior_notes) = cold_start_prior(q, policy);
@@ -312,11 +368,21 @@ impl PerformanceModel {
                 .collect();
 
             if let (Some(dec_ridge), Some(pre_ridge)) = (
-                WeightedRidgeModel::fit(&dec_data, 0.25),
-                WeightedRidgeModel::fit(&pre_data, 0.25),
+                WeightedRidgeModel::fit_robust(&dec_data, 0.25, 3),
+                WeightedRidgeModel::fit_robust(&pre_data, 0.25, 3),
             ) {
-                let raw_ridge_dec = dec_ridge.predict(&qx).clamp(0.1_f64.ln(), 5000.0_f64.ln());
-                let raw_ridge_pre = pre_ridge.predict(&qx).clamp(0.1_f64.ln(), 20000.0_f64.ln());
+                let raw_dec_pred = dec_ridge.predict(&qx);
+                let raw_pre_pred = pre_ridge.predict(&qx);
+                let raw_ridge_dec = if raw_dec_pred.is_finite() {
+                    raw_dec_pred.clamp(0.1_f64.ln(), 5000.0_f64.ln())
+                } else {
+                    knn_ln_dec
+                };
+                let raw_ridge_pre = if raw_pre_pred.is_finite() {
+                    raw_pre_pred.clamp(0.1_f64.ln(), 20000.0_f64.ln())
+                } else {
+                    knn_ln_pre
+                };
 
                 // Guard against extreme extrapolation by clamping Ridge around the kNN anchor.
                 let ridge_dec = raw_ridge_dec.clamp(knn_ln_dec - 0.9, knn_ln_dec + 0.9);
@@ -327,9 +393,14 @@ impl PerformanceModel {
                 let blend_dec = ((1.0 - alpha) * knn_ln_dec + alpha * ridge_dec).exp().max(0.1);
                 let blend_pre = ((1.0 - alpha) * knn_ln_pre + alpha * ridge_pre).exp().max(0.1);
 
-                let vram_corr = if let Some(vram_ridge) = WeightedRidgeModel::fit(&vram_data, 1.0) {
-                    let raw = vram_ridge.predict(&qx).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB);
-                    (0.45 * knn_vram_corr + 0.55 * raw).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB)
+                let vram_corr = if let Some(vram_ridge) = WeightedRidgeModel::fit_robust(&vram_data, 1.0, 2) {
+                    let raw_v = vram_ridge.predict(&qx);
+                    if raw_v.is_finite() {
+                        let raw = raw_v.clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB);
+                        (0.45 * knn_vram_corr + 0.55 * raw).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB)
+                    } else {
+                        knn_vram_corr
+                    }
                 } else {
                     knn_vram_corr
                 };

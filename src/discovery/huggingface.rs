@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
-use reqwest::header::{AUTHORIZATION, RANGE, USER_AGENT};
+use reqwest::header::{HeaderValue, AUTHORIZATION, RANGE, USER_AGENT};
 use reqwest::Client;
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -254,13 +254,101 @@ struct HfCache {
 pub struct HfClient {
     endpoint: String,
     token_env: String,
+    allow_token_on_custom_endpoint: bool,
     api_http: Client,
     range_http: Client,
     cache: Arc<Mutex<HfCache>>,
 }
 
+/// Validates a production Hugging Face endpoint against SSRF (requires `https://` and blocks
+/// loopback, link-local, unspecified, and private RFC1918/ULA IP ranges).
+pub fn validate_hf_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        bail!("hf_endpoint must not be empty");
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    else {
+        bail!("hf_endpoint must use https:// (got '{trimmed}')");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("invalid hf_endpoint authority: '{trimmed}'");
+    }
+    let host_raw = if let Some(after_lb) = authority.strip_prefix('[') {
+        let Some(end) = after_lb.find(']') else {
+            bail!("unclosed IPv6 bracket in hf_endpoint: '{trimmed}'");
+        };
+        &after_lb[..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host_lower = host_raw.trim().to_ascii_lowercase();
+    if host_lower.is_empty() {
+        bail!("empty host in hf_endpoint: '{trimmed}'");
+    }
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+    {
+        bail!("hf_endpoint host '{host_lower}' is blocked (loopback/local SSRF protection)");
+    }
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        if is_blocked_ssrf_ip(ip) {
+            bail!("hf_endpoint IP '{ip}' is blocked (SSRF protection)");
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_blocked_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ssrf_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        }
+    }
+}
+
+fn is_official_hf_endpoint(endpoint: &str) -> bool {
+    let lower = endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority == "huggingface.co" || authority == "huggingface.co:443"
+}
+
 impl HfClient {
     pub fn from_config(cfg: &DiscoveryConfig) -> Result<Self> {
+        let endpoint = validate_hf_endpoint(&cfg.normalized_hf_endpoint())?;
+        Self::build_with_endpoint(cfg, endpoint)
+    }
+
+    /// Explicit constructor allowing insecure loopback HTTP endpoints for local mock servers
+    /// in integration tests. Never exposed via `config.toml`.
+    pub fn from_config_insecure_local(cfg: &DiscoveryConfig) -> Result<Self> {
+        let endpoint = cfg.normalized_hf_endpoint();
+        Self::build_with_endpoint(cfg, endpoint)
+    }
+
+    fn build_with_endpoint(cfg: &DiscoveryConfig, endpoint: String) -> Result<Self> {
         let api_http = Client::builder()
             .timeout(API_TIMEOUT)
             .connect_timeout(Duration::from_secs(10))
@@ -272,8 +360,9 @@ impl HfClient {
             .build()
             .context("failed to build Hugging Face Range client")?;
         Ok(Self {
-            endpoint: cfg.normalized_hf_endpoint(),
+            endpoint,
             token_env: cfg.hf_token_env.clone(),
+            allow_token_on_custom_endpoint: cfg.allow_token_on_custom_endpoint,
             api_http,
             range_http,
             cache: Arc::new(Mutex::new(HfCache::default())),
@@ -284,7 +373,16 @@ impl HfClient {
         &self.endpoint
     }
 
+    /// Returns `true` only for the official `https://huggingface.co` endpoint,
+    /// unless `allow_token_on_custom_endpoint` was explicitly enabled in config.
+    pub fn should_send_token(&self) -> bool {
+        is_official_hf_endpoint(&self.endpoint) || self.allow_token_on_custom_endpoint
+    }
+
     pub fn resolve_token(&self) -> Option<String> {
+        if !self.should_send_token() {
+            return None;
+        }
         let var = self.token_env.trim();
         if var.is_empty() {
             return None;
@@ -301,7 +399,10 @@ impl HfClient {
             concat!("vram-orchestrator/", env!("CARGO_PKG_VERSION")),
         );
         if let Some(tok) = self.resolve_token() {
-            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            if let Ok(mut hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                hv.set_sensitive(true);
+                req = req.header(AUTHORIZATION, hv);
+            }
         }
         req
     }
@@ -597,6 +698,9 @@ impl HfClient {
         let (mut quants, mmproj_files) = self.fetch_repo_tree(repo_id).await?;
         let mmproj_bytes = mmproj_files.first().map(|m| m.size_bytes).unwrap_or(0);
 
+        // Sort output quants cleanly by size ascending BEFORE computing `to_probe` indices.
+        quants.sort_by_key(|q| q.total_bytes);
+
         // Choose probe order prioritizing popular quants that reasonably fit total VRAM + RAM.
         let total_mem = hw
             .selected_gpu()
@@ -642,9 +746,6 @@ impl HfClient {
             hw.memory.total_ram_bytes / MIB,
         );
         let perf_model = PerformanceModel::new();
-
-        // Sort output quants cleanly by size ascending.
-        quants.sort_by_key(|q| q.total_bytes);
 
         let mut inspections = Vec::with_capacity(quants.len());
         for (idx, q) in quants.into_iter().enumerate() {

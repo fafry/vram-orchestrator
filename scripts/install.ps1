@@ -146,7 +146,8 @@ Set shell = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
 psScript = scriptDir & "\run.ps1"
-cmd = "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & psScript & """"
+psExe = shell.ExpandEnvironmentStrings("%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe")
+cmd = """" & psExe & """ -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File """ & psScript & """"
 exitCode = shell.Run(cmd, 0, True)
 WScript.Quit exitCode
 '@
@@ -158,7 +159,8 @@ if ($PSCmdlet.ShouldProcess($LauncherPs1, "Write hidden launcher with log rotati
 
 # 4. Register interactive-session Scheduled Task at user logon (10s delay).
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-$Action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "//B //Nologo `"$LauncherVbs`"" -WorkingDirectory $InstallDir
+$WscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+$Action = New-ScheduledTaskAction -Execute $WscriptExe -Argument "//B //Nologo `"$LauncherVbs`"" -WorkingDirectory $InstallDir
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Trigger.Delay = "PT10S"
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentUser -LogonType Interactive -RunLevel Limited

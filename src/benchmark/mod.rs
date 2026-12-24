@@ -9,7 +9,8 @@ pub mod metrics;
 pub mod runner;
 
 pub use engine::{
-    aggregate_samples, BenchmarkEngine, BenchmarkRequest, ResourceBaseline, ResourcePeak,
+    aggregate_samples, aggregate_samples_with_debounce, BenchmarkEngine, BenchmarkRequest,
+    ResourceBaseline, ResourcePeak,
 };
 pub use metrics::{
     build_deterministic_prompt, classify_failure_from_stderr, median, min_max, tps_spread_ratio,
@@ -17,5 +18,6 @@ pub use metrics::{
     SingleRunSample, TPS_SPREAD_WARNING_THRESHOLD, WARMUP_MAX_GEN_TOKENS,
 };
 pub use runner::{
-    classify_supervisor_error, extract_first_delta_text_present, run_sse_request, SseRunOutput,
+    classify_supervisor_error, extract_first_delta_text_present, run_sse_request,
+    run_sse_request_with_auth, spawn_resource_monitor_guarded, ResourceMonitorGuard, SseRunOutput,
 };
