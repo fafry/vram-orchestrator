@@ -42,8 +42,8 @@ use crate::performance::{
     ConfidenceLevel, PerfFeatures, PerformanceModel, PerformancePrediction, PredictionMethod,
 };
 use crate::solver::{
-    compute_auto_threads, solve_with_capabilities, solve_with_options, MmprojSpec,
-    OffloadStrategy, SolveCapabilities, SolveResult, MIB,
+    compute_auto_threads, solve_with_capabilities, solve_with_options, MmprojSpec, OffloadStrategy,
+    SolveCapabilities, SolveResult, MIB,
 };
 use crate::storage::{
     compute_model_fingerprint, total_shard_file_bytes, ProfileKey, ProfileStore,
@@ -459,7 +459,14 @@ impl OptimizeJobManager {
         }
         let final_status = match self.cancel_reason {
             Some(OptimizeJobStatus::CancelledByGameLock) => OptimizeJobStatus::CancelledByGameLock,
-            Some(r) if matches!(status, OptimizeJobStatus::CancelledByUser | OptimizeJobStatus::Completed) => r,
+            Some(r)
+                if matches!(
+                    status,
+                    OptimizeJobStatus::CancelledByUser | OptimizeJobStatus::Completed
+                ) =>
+            {
+                r
+            }
             _ => status,
         };
         let elapsed = self
@@ -758,17 +765,33 @@ pub enum SupervisorError {
     ModelNotFound(String),
     InvalidPreset(String),
     GpuLocked(LockBlockInfo),
-    OptimizingInProgress { model_id: String },
-    Busy { reason: String },
-    Cancelled { model_id: String, reason: String },
-    InsufficientVram { model_id: String, reason: String },
-    BackendStartFailed { model_id: String, reason: String },
+    OptimizingInProgress {
+        model_id: String,
+    },
+    Busy {
+        reason: String,
+    },
+    Cancelled {
+        model_id: String,
+        reason: String,
+    },
+    InsufficientVram {
+        model_id: String,
+        reason: String,
+    },
+    BackendStartFailed {
+        model_id: String,
+        reason: String,
+    },
     BackendTimeout {
         model_id: String,
         timeout_sec: u64,
         reason: String,
     },
-    MetadataError { model_id: String, reason: String },
+    MetadataError {
+        model_id: String,
+        reason: String,
+    },
     GpuError(String),
 }
 
@@ -923,7 +946,10 @@ pub trait RunningBackend: Send + Sync {
 
 #[async_trait]
 pub trait BackendRunner: Send + Sync {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError>;
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError>;
 
     /// Starts the backend while listening for mid-load cancellation via `cancel_rx`.
     /// Default implementation races `start()` against `cancel_rx` using `tokio::select!`.
@@ -1029,8 +1055,8 @@ impl LlamaServerRunner {
 }
 
 pub fn pick_free_local_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .context("failed to bind ephemeral port on 127.0.0.1:0")?;
+    let listener =
+        TcpListener::bind("127.0.0.1:0").context("failed to bind ephemeral port on 127.0.0.1:0")?;
     let port = listener
         .local_addr()
         .context("failed to inspect bound local address")?
@@ -1115,7 +1141,51 @@ mod platform {
 
         pub async fn terminate_and_wait(&mut self, child: &mut Child) -> Result<()> {
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+            Ok(())
+        }
+
+        /// Resumes all suspended threads belonging to `pid` after assigning to the Job Object.
+        pub fn resume_process_threads(pid: u32) -> Result<()> {
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            };
+            use windows_sys::Win32::System::Threading::{
+                OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+            };
+
+            // SAFETY: takes a read-only thread snapshot; handle is closed unconditionally below.
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                bail!(
+                    "CreateToolhelp32Snapshot(THREAD) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let mut te: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            te.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut resumed = 0u32;
+            let mut ok = unsafe { Thread32First(snap, &mut te) };
+            while ok != 0 {
+                if te.th32OwnerProcessID == pid {
+                    let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, te.th32ThreadID) };
+                    if !th.is_null() {
+                        unsafe {
+                            ResumeThread(th);
+                            CloseHandle(th);
+                        }
+                        resumed += 1;
+                    }
+                }
+                ok = unsafe { Thread32Next(snap, &mut te) };
+            }
+            unsafe {
+                CloseHandle(snap);
+            }
+            if resumed == 0 {
+                bail!("no threads resumed for spawned process pid {pid}");
+            }
             Ok(())
         }
     }
@@ -1151,21 +1221,25 @@ mod platform {
 
         pub async fn terminate_and_wait(&mut self, child: &mut Child) -> Result<()> {
             if let Some(pid) = self.pid.take() {
-                // SAFETY: sending SIGTERM to our own child PID.
+                // SAFETY: sending SIGTERM to our own child process group (created with process_group(0)).
                 unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGTERM);
                     libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
                 match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                     Ok(_) => return Ok(()),
                     Err(_) => {
+                        unsafe {
+                            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                        }
                         let _ = child.kill().await;
-                        let _ = child.wait().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                         return Ok(());
                     }
                 }
             }
             let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             Ok(())
         }
     }
@@ -1173,8 +1247,9 @@ mod platform {
     impl Drop for ProcessGuard {
         fn drop(&mut self) {
             if let Some(pid) = self.pid.take() {
-                // SAFETY: last-resort cleanup for owned child process on drop.
+                // SAFETY: last-resort cleanup for owned child process group on drop.
                 unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
                     libc::kill(pid as libc::pid_t, libc::SIGKILL);
                 }
             }
@@ -1240,10 +1315,14 @@ impl RunningBackend for LlamaServerProcess {
                 drop(guard);
             } else {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             }
         } else {
             self.guard.take();
+        }
+        for task in self._log_tasks.drain(..) {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
         }
         Ok(())
     }
@@ -1253,7 +1332,10 @@ const MAX_CHILD_LOG_LINE_BYTES: usize = 64 * 1024;
 
 /// Reads lines from an async byte stream without failing on non-UTF-8 / CP1251 bytes,
 /// capping any single stored line at `MAX_CHILD_LOG_LINE_BYTES`.
-pub async fn read_lossy_line<R>(reader: &mut BufReader<R>, buf: &mut Vec<u8>) -> std::io::Result<Option<String>>
+pub async fn read_lossy_line<R>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -1343,7 +1425,7 @@ fn dump_log_tail(buf: &Arc<StdMutex<VecDeque<String>>>) -> String {
 }
 
 const MAX_PORT_BIND_RETRIES: u32 = 2;
-const PORT_RACE_EXIT_WINDOW: Duration = Duration::from_secs(2);
+const PORT_RACE_EXIT_WINDOW: Duration = Duration::from_secs(5);
 
 fn is_port_in_use_error(log_tail: &str) -> bool {
     let lower = log_tail.to_ascii_lowercase();
@@ -1375,7 +1457,10 @@ fn replace_port_arg(args: &mut [String], new_port: u16) -> bool {
 
 #[async_trait]
 impl BackendRunner for LlamaServerRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         let (_tx, rx) = watch::channel(false);
         self.start_cancellable(spec, rx).await
     }
@@ -1409,7 +1494,11 @@ impl LlamaServerRunner {
         let mut current_port = spec.port;
         let mut current_args = spec.args.clone();
         if let Some(ref key) = spec.api_key {
-            if !key.is_empty() && !current_args.iter().any(|a| a == "--api-key" || a.starts_with("--api-key=")) {
+            if !key.is_empty()
+                && !current_args
+                    .iter()
+                    .any(|a| a == "--api-key" || a.starts_with("--api-key="))
+            {
                 current_args.push("--api-key".to_string());
                 current_args.push(key.clone());
             }
@@ -1438,8 +1527,13 @@ impl LlamaServerRunner {
 
             #[cfg(windows)]
             {
-                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-                cmd.creation_flags(CREATE_NO_WINDOW);
+                use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+                cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
             }
 
             info!(
@@ -1453,10 +1547,12 @@ impl LlamaServerRunner {
             debug!(args = ?redact_cli_args_for_log(&current_args), "llama-server arguments");
 
             let spawn_started_at = Instant::now();
-            let mut child = cmd.spawn().map_err(|e| SupervisorError::BackendStartFailed {
-                model_id: spec.model_id.clone(),
-                reason: format!("failed to spawn '{}': {e}", spec.executable.display()),
-            })?;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| SupervisorError::BackendStartFailed {
+                    model_id: spec.model_id.clone(),
+                    reason: format!("failed to spawn '{}': {e}", spec.executable.display()),
+                })?;
             let pid = child.id();
             if let (Some(out), Some(p)) = (&pid_out, pid) {
                 out.store(p, Ordering::Release);
@@ -1466,13 +1562,23 @@ impl LlamaServerRunner {
                 Ok(g) => g,
                 Err(e) => {
                     let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
                     return Err(SupervisorError::BackendStartFailed {
                         model_id: spec.model_id.clone(),
                         reason: format!("failed to attach process guard: {e}"),
                     });
                 }
             };
+            #[cfg(windows)]
+            if let Some(spawn_pid) = pid {
+                if let Err(e) = platform::ProcessGuard::resume_process_threads(spawn_pid) {
+                    let _ = guard.terminate_and_wait(&mut child).await;
+                    return Err(SupervisorError::BackendStartFailed {
+                        model_id: spec.model_id.clone(),
+                        reason: format!("failed to resume spawned child threads: {e}"),
+                    });
+                }
+            }
 
             let log_ring = Arc::new(StdMutex::new(VecDeque::with_capacity(STDERR_RING_CAPACITY)));
             let mut log_tasks = Vec::new();
@@ -1519,7 +1625,8 @@ impl LlamaServerRunner {
                     }
                     return Err(SupervisorError::Cancelled {
                         model_id: spec.model_id.clone(),
-                        reason: "cancelled mid-load by Game Lock, admin unload, or shutdown".to_string(),
+                        reason: "cancelled mid-load by Game Lock, admin unload, or shutdown"
+                            .to_string(),
                     });
                 }
 
@@ -1566,7 +1673,9 @@ impl LlamaServerRunner {
 
                 let mut health_req = self.http.get(&health_url);
                 if let Some(ref key) = spec.api_key {
-                    if let Ok(mut hv) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+                    if let Ok(mut hv) =
+                        reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+                    {
                         hv.set_sensitive(true);
                         health_req = health_req.header(reqwest::header::AUTHORIZATION, hv);
                     }
@@ -1589,17 +1698,20 @@ impl LlamaServerRunner {
 
                 if let Ok(resp) = health_res {
                     if resp.status().is_success() {
-                        info!(model = %spec.model_id, port = current_port, pid = ?pid, "llama-server is ready");
-                        return Ok(Box::new(LlamaServerProcess {
-                            base_url,
-                            port: current_port,
-                            pid,
-                            api_key: spec.api_key.clone(),
-                            child: Some(child),
-                            exit_reason: None,
-                            guard: Some(guard),
-                            _log_tasks: log_tasks,
-                        }));
+                        // Confirm the child process is still alive before accepting /health (guards against stale port responders).
+                        if matches!(child.try_wait(), Ok(None)) {
+                            info!(model = %spec.model_id, port = current_port, pid = ?pid, "llama-server is ready");
+                            return Ok(Box::new(LlamaServerProcess {
+                                base_url,
+                                port: current_port,
+                                pid,
+                                api_key: spec.api_key.clone(),
+                                child: Some(child),
+                                exit_reason: None,
+                                guard: Some(guard),
+                                _log_tasks: log_tasks,
+                            }));
+                        }
                     }
                     // 503 Service Unavailable is normal while weights are loading.
                     debug!(model = %spec.model_id, status = %resp.status(), "llama-server still loading");
@@ -1659,12 +1771,15 @@ struct ActiveModelEntry {
     tuned_profile_id: Option<String>,
     tuned_speedup_pct: Option<f64>,
     free_before_bytes: u64,
+    free_after_load_bytes: Arc<AtomicU64>,
+    has_free_after_load: Arc<AtomicBool>,
     actual_vram_bytes: Arc<AtomicU64>,
     has_actual_vram: Arc<AtomicBool>,
     spillover_suspected: Arc<AtomicBool>,
     clean_run_recorded: Arc<AtomicBool>,
     first_request_checked: Arc<AtomicBool>,
     active_requests: Arc<AtomicUsize>,
+    total_requests: Arc<AtomicU64>,
     last_finished_ms: Arc<AtomicU64>,
     drain_notify: Arc<Notify>,
     drain_cancel: Arc<AtomicBool>,
@@ -2045,13 +2160,11 @@ impl Supervisor {
         opts: SupervisorOptions,
     ) -> Self {
         let calibration = CalibrationStore::load(config.wddm_guard.calibration_file.as_deref());
-        let profile_store = ProfileStore::load_or_default(Some(config.tuner.profile_store_path.clone()));
+        let profile_store =
+            ProfileStore::load_or_default(Some(config.tuner.profile_store_path.clone()));
         let auto_yield = AutoYieldStatus::from_config(&config.auto_yield);
         let (gpu_index, gpu_count) = match vram.list_gpus() {
-            Ok(gpus) => (
-                select_gpu_index(config.solver.gpu_index, &gpus),
-                gpus.len(),
-            ),
+            Ok(gpus) => (select_gpu_index(config.solver.gpu_index, &gpus), gpus.len()),
             Err(_) => (config.solver.gpu_index.unwrap_or(0), 1),
         };
         let cached_driver_version = vram.driver_version().ok().flatten();
@@ -2078,9 +2191,7 @@ impl Supervisor {
             }
         } else {
             for (name, path) in &config.backends {
-                let probe = path
-                    .exists()
-                    .then(|| probe_backend_binary(name, path));
+                let probe = path.exists().then(|| probe_backend_binary(name, path));
                 let ver = probe.as_ref().and_then(|p| p.version.clone());
                 let flags = probe.map(|p| p.supported_flags).unwrap_or_default();
                 cached_backend_versions.insert(name.clone(), ver);
@@ -2107,19 +2218,21 @@ impl Supervisor {
                     .expect("default HfClient")
             }
         };
-        let downloader = DownloadManager::new(
-            hf_client.clone(),
-            catalog.clone(),
-            Arc::clone(&vram),
-            None,
-        )
-        .expect("failed to initialize DownloadManager");
+        let downloader =
+            DownloadManager::new(hf_client.clone(), catalog.clone(), Arc::clone(&vram), None)
+                .expect("failed to initialize DownloadManager");
 
         let mut cached_info_map = BTreeMap::new();
         for entry in catalog.entries() {
             cached_info_map.insert(
                 entry.profile.id.clone(),
-                build_model_info(&config, &entry.profile, entry.source, entry.fit_verdict, entry.total_bytes),
+                build_model_info(
+                    &config,
+                    &entry.profile,
+                    entry.source,
+                    entry.fit_verdict,
+                    entry.total_bytes,
+                ),
             );
         }
         Self {
@@ -2295,7 +2408,8 @@ impl Supervisor {
     /// Requests manual cancellation of the active optimization/benchmark job.
     /// Returns `Err(SupervisorError::Busy)` when no optimization job is currently running.
     pub fn cancel_optimization(&self) -> Result<OptimizeCancelReport, SupervisorError> {
-        let Some((job_id, _rx)) = self.cancel_active_optimization(OptimizeJobStatus::CancelledByUser)
+        let Some((job_id, _rx)) =
+            self.cancel_active_optimization(OptimizeJobStatus::CancelledByUser)
         else {
             return Err(SupervisorError::Busy {
                 reason: "no active optimization job to cancel".to_string(),
@@ -2500,25 +2614,26 @@ impl Supervisor {
                 finished: false,
             };
 
-            let (backend_name, executable) = match sup.config.resolve_backend(profile.backend.as_deref()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
-                        mgr.finish_job(
-                            OptimizeJobStatus::Failed,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(format!("backend resolution failed: {e}")),
-                        );
+            let (backend_name, executable) =
+                match sup.config.resolve_backend(profile.backend.as_deref()) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                            mgr.finish_job(
+                                OptimizeJobStatus::Failed,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(format!("backend resolution failed: {e}")),
+                            );
+                        }
+                        phase_guard.finished = true;
+                        drop(phase_guard);
+                        return;
                     }
-                    phase_guard.finished = true;
-                    drop(phase_guard);
-                    return;
-                }
-            };
+                };
 
             let mut solver_cfg = sup.config.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -2577,11 +2692,7 @@ impl Supervisor {
                             .get("--spec-type")
                             .copied()
                             .unwrap_or(false),
-                        supports_fa: probe
-                            .supported_flags
-                            .get("-fa")
-                            .copied()
-                            .unwrap_or(true),
+                        supports_fa: probe.supported_flags.get("-fa").copied().unwrap_or(true),
                     };
                     (probe.version.or(cached_bver), caps)
                 } else {
@@ -2600,42 +2711,49 @@ impl Supervisor {
             })
             .await;
 
-            let (model_info, file_size_bytes, draft_info, mmproj_spec, backend_version, backend_caps, hardware) =
-                match prep {
-                    Ok(Ok(data)) => data,
-                    Ok(Err(msg)) => {
-                        if let Ok(mut mgr) = sup.optimize_manager.lock() {
-                            mgr.finish_job(
-                                OptimizeJobStatus::Failed,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(msg),
-                            );
-                        }
-                        phase_guard.finished = true;
-                        drop(phase_guard);
-                        return;
+            let (
+                model_info,
+                file_size_bytes,
+                draft_info,
+                mmproj_spec,
+                backend_version,
+                backend_caps,
+                hardware,
+            ) = match prep {
+                Ok(Ok(data)) => data,
+                Ok(Err(msg)) => {
+                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                        mgr.finish_job(
+                            OptimizeJobStatus::Failed,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(msg),
+                        );
                     }
-                    Err(e) => {
-                        if let Ok(mut mgr) = sup.optimize_manager.lock() {
-                            mgr.finish_job(
-                                OptimizeJobStatus::Failed,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(format!("preparation task panicked: {e}")),
-                            );
-                        }
-                        phase_guard.finished = true;
-                        drop(phase_guard);
-                        return;
+                    phase_guard.finished = true;
+                    drop(phase_guard);
+                    return;
+                }
+                Err(e) => {
+                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                        mgr.finish_job(
+                            OptimizeJobStatus::Failed,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(format!("preparation task panicked: {e}")),
+                        );
                     }
-                };
+                    phase_guard.finished = true;
+                    drop(phase_guard);
+                    return;
+                }
+            };
 
             let mgr_cb = Arc::clone(&sup.optimize_manager);
             let progress_cb: Arc<dyn Fn(OptimizeProgressEvent) + Send + Sync> =
@@ -2706,7 +2824,9 @@ impl Supervisor {
                         .await;
 
                     if let Ok(mut mgr) = sup.optimize_manager.lock() {
-                        let status = if mgr.cancel_reason() == Some(OptimizeJobStatus::CancelledByGameLock) {
+                        let status = if mgr.cancel_reason()
+                            == Some(OptimizeJobStatus::CancelledByGameLock)
+                        {
                             OptimizeJobStatus::CancelledByGameLock
                         } else if res.cancelled || *cancel_rx.borrow() {
                             OptimizeJobStatus::CancelledByUser
@@ -2802,9 +2922,9 @@ impl Supervisor {
                     );
                     let mmproj_enabled = mmproj_spec.is_some();
                     let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
-                    let draft_fp = draft_info.as_ref().map(|d| {
-                        compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
-                    });
+                    let draft_fp = draft_info
+                        .as_ref()
+                        .map(|d| compute_model_fingerprint(d, total_shard_file_bytes(d), 0));
                     let key = ProfileKey::build(
                         &hardware,
                         backend_version.clone(),
@@ -2871,9 +2991,10 @@ impl Supervisor {
                         predicted_vram_mb,
                         timestamp_utc: chrono::Utc::now().to_rfc3339(),
                     };
-                    let api_key = self_backend_supports_api_key(&sup.cached_backend_flags, &backend_name)
-                        .then(generate_ephemeral_api_key)
-                        .and_then(Result::ok);
+                    let api_key =
+                        self_backend_supports_api_key(&sup.cached_backend_flags, &backend_name)
+                            .then(generate_ephemeral_api_key)
+                            .and_then(Result::ok);
                     let launch_spec = BackendLaunchSpec {
                         model_id: model_id.clone(),
                         backend_name,
@@ -2973,12 +3094,12 @@ impl Supervisor {
                     };
                     let decode_med = bench_res.decode_tps_median;
                     let prefill_med = bench_res.prefill_tps_median;
-                    let decode_error_pct = decode_med.filter(|&d| d > 0.0).map(|d| {
-                        ((prediction.predicted_decode_tps - d).abs() / d) * 100.0
-                    });
-                    let prefill_error_pct = prefill_med.filter(|&p| p > 0.0).map(|p| {
-                        ((prediction.predicted_prefill_tps - p).abs() / p) * 100.0
-                    });
+                    let decode_error_pct = decode_med
+                        .filter(|&d| d > 0.0)
+                        .map(|d| ((prediction.predicted_decode_tps - d).abs() / d) * 100.0);
+                    let prefill_error_pct = prefill_med
+                        .filter(|&p| p > 0.0)
+                        .map(|p| ((prediction.predicted_prefill_tps - p).abs() / p) * 100.0);
                     let err_detail = bench_res.failure_detail.clone();
                     let record = TrialRecord {
                         index: 0,
@@ -3002,7 +3123,9 @@ impl Supervisor {
                     });
 
                     if let Ok(mut mgr) = sup.optimize_manager.lock() {
-                        let job_status = if mgr.cancel_reason() == Some(OptimizeJobStatus::CancelledByGameLock) {
+                        let job_status = if mgr.cancel_reason()
+                            == Some(OptimizeJobStatus::CancelledByGameLock)
+                        {
                             OptimizeJobStatus::CancelledByGameLock
                         } else if status == TrialStatus::Cancelled || *cancel_rx.borrow() {
                             OptimizeJobStatus::CancelledByUser
@@ -3018,7 +3141,9 @@ impl Supervisor {
                             None,
                             None,
                             None,
-                            (job_status == OptimizeJobStatus::Failed).then_some(err_detail).flatten(),
+                            (job_status == OptimizeJobStatus::Failed)
+                                .then_some(err_detail)
+                                .flatten(),
                         );
                     }
                     info!(job_id = %job_id_task, model = %model_id, "benchmark job finished");
@@ -3177,12 +3302,7 @@ impl Supervisor {
     /// without re-reading GGUF files on subsequent 2.5-second polls.
     pub fn spawn_prediction_warmup(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let sup = Arc::clone(self);
-        let model_ids: Vec<String> = self
-            .catalog
-            .profiles()
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
+        let model_ids: Vec<String> = self.catalog.profiles().into_iter().map(|p| p.id).collect();
         tokio::spawn(async move {
             for id in model_ids {
                 if sup.shutting_down.load(Ordering::Acquire) {
@@ -3210,11 +3330,14 @@ impl Supervisor {
                     .catalog
                     .get_profile(&profile.key.model_id)
                     .and_then(|m| self.config.resolve_backend(m.backend.as_deref()).ok())
-                    .and_then(|(bname, _)| self.cached_backend_versions.get(&bname).cloned().flatten());
-                let compatible = profile
-                    .key
-                    .matches_hardware(&hw, backend_ver.as_deref());
-                AdminProfileItem { compatible, profile }
+                    .and_then(|(bname, _)| {
+                        self.cached_backend_versions.get(&bname).cloned().flatten()
+                    });
+                let compatible = profile.key.matches_hardware(&hw, backend_ver.as_deref());
+                AdminProfileItem {
+                    compatible,
+                    profile,
+                }
             })
             .collect()
     }
@@ -3381,7 +3504,10 @@ impl Supervisor {
     }
 
     /// Serializes a calibration snapshot while the caller already holds `self.calibration` lock.
-    fn snapshot_calibration_save(&self, store: &CalibrationStore) -> Option<(PathBuf, String, u64)> {
+    fn snapshot_calibration_save(
+        &self,
+        store: &CalibrationStore,
+    ) -> Option<(PathBuf, String, u64)> {
         let path = self.config.wddm_guard.calibration_file.as_deref()?;
         let serialized = store.serialize_pretty(path)?;
         let seq = self.calibration_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3582,11 +3708,7 @@ impl Supervisor {
                     .unwrap_or_default();
                 self.persist_calibration_async(save_snap).await;
                 if let Ok(mut rt) = self.runtime.write() {
-                    if rt
-                        .active_entry
-                        .as_ref()
-                        .is_some_and(|e| e.model_id == id)
-                    {
+                    if rt.active_entry.as_ref().is_some_and(|e| e.model_id == id) {
                         rt.telemetry.baseline_gen_tok_s = None;
                         rt.telemetry.speed_drop_streak = 0;
                     }
@@ -3611,6 +3733,10 @@ impl Supervisor {
 
     async fn record_clean_run_for_entry(&self, entry: &ActiveModelEntry) {
         if !self.config.wddm_guard.enabled {
+            return;
+        }
+        // Never count idle sessions with 0 handled requests as clean runs.
+        if entry.total_requests.load(Ordering::Acquire) == 0 {
             return;
         }
         if entry.spillover_suspected.load(Ordering::Acquire) {
@@ -3762,17 +3888,38 @@ impl Supervisor {
         let consecutive_limit = cfg.speed_drop_consecutive.max(1);
         let ratio = cfg.speed_drop_ratio.clamp(0.0, 1.0);
 
-        let (active_entry, already_spillover) = match self.runtime.read() {
-            Ok(rt) => (rt.active_entry.clone(), rt.spillover_suspected_on_current),
-            Err(_) => (None, false),
+        let (active_entry, active_preset, already_spillover) = match self.runtime.read() {
+            Ok(rt) => (
+                rt.active_entry.clone(),
+                rt.active_preset.clone(),
+                rt.spillover_suspected_on_current,
+            ),
+            Err(_) => (None, None, false),
         };
 
-        // Update raw telemetry values immediately.
-        let mut updated_baseline: Option<f64> = self
-            .calibration
-            .lock()
-            .ok()
-            .and_then(|c| c.baseline_gen_tok_s(model_id));
+        // Ignore late timings arriving from a previously swapped-out model.
+        if let Some(ref entry) = active_entry {
+            if entry.model_id != model_id {
+                debug!(
+                    expected_model = %entry.model_id,
+                    got_model = %model_id,
+                    "ignoring cross-model timings sample after hot-swap"
+                );
+                return (pending_saves, false);
+            }
+        }
+
+        let scoped_baseline_key = crate::supervisor::wddm::baseline_key(
+            model_id,
+            active_preset.as_deref(),
+            active_entry.as_ref().map(|e| e.plan.ctx_size),
+        );
+
+        // Update raw telemetry values immediately (preferring preset/ctx-scoped key with exact legacy fallback).
+        let mut updated_baseline: Option<f64> = self.calibration.lock().ok().and_then(|c| {
+            c.baseline_gen_tok_s_exact(&scoped_baseline_key)
+                .or_else(|| c.baseline_gen_tok_s_exact(model_id))
+        });
         let mut trigger_spillover = false;
         let mut new_streak: Option<u32> = None;
 
@@ -3799,9 +3946,9 @@ impl Supervisor {
                     }
                 } else {
                     new_streak = Some(0);
-                    if !already_spillover {
+                    if !already_spillover && !trigger_spillover {
                         if let Ok(mut store) = self.calibration.lock() {
-                            let next = store.update_baseline(model_id, tps);
+                            let next = store.update_baseline(&scoped_baseline_key, tps);
                             if let Some(snap) = self.snapshot_calibration_save(&store) {
                                 pending_saves.push(snap);
                             }
@@ -3980,7 +4127,8 @@ impl Supervisor {
             .query_graphics_processes(self.gpu_index)
             .unwrap_or_default();
         let eval = AutoYieldEvaluator::new(&self.config.auto_yield);
-        let report = eval.detect_conflicts(active_backend_pid, &vram, &procs, self.inspector.as_ref());
+        let report =
+            eval.detect_conflicts(active_backend_pid, &vram, &procs, self.inspector.as_ref());
         if report.has_conflict() {
             let reason = report
                 .reason
@@ -3995,27 +4143,34 @@ impl Supervisor {
     /// NEVER acquires `switch_lock` so it responds instantaneously even during a model load.
     pub fn admin_status(&self) -> AdminStatus {
         let now = Instant::now();
-        let (mut phase, mut active_entry, auto_yield, mut spillover, mut spillover_reason, telemetry, game_lock) =
-            match self.runtime.read() {
-                Ok(rt) => (
-                    rt.phase,
-                    rt.active_entry.clone(),
-                    rt.auto_yield.clone(),
-                    rt.spillover_suspected_on_current,
-                    rt.spillover_reason.clone(),
-                    rt.telemetry.clone(),
-                    rt.game_lock.status_at(now),
-                ),
-                Err(_) => (
-                    RuntimePhase::Idle,
-                    None,
-                    AutoYieldStatus::from_config(&self.config.auto_yield),
-                    false,
-                    None,
-                    AdminTelemetry::default(),
-                    GameLockState::Unlocked.status_at(now),
-                ),
-            };
+        let (
+            mut phase,
+            mut active_entry,
+            auto_yield,
+            mut spillover,
+            mut spillover_reason,
+            telemetry,
+            game_lock,
+        ) = match self.runtime.read() {
+            Ok(rt) => (
+                rt.phase,
+                rt.active_entry.clone(),
+                rt.auto_yield.clone(),
+                rt.spillover_suspected_on_current,
+                rt.spillover_reason.clone(),
+                rt.telemetry.clone(),
+                rt.game_lock.status_at(now),
+            ),
+            Err(_) => (
+                RuntimePhase::Idle,
+                None,
+                AutoYieldStatus::from_config(&self.config.auto_yield),
+                false,
+                None,
+                AdminTelemetry::default(),
+                GameLockState::Unlocked.status_at(now),
+            ),
+        };
 
         if phase == RuntimePhase::Ready {
             if let Some(ref entry) = active_entry {
@@ -4055,7 +4210,8 @@ impl Supervisor {
         });
         let launch_plan = active_entry.as_ref().map(|e| e.build_launch_plan_status());
 
-        let (gpu, host) = self.query_admin_telemetry_cached(active_entry.as_ref().and_then(|e| e.pid));
+        let (gpu, host) =
+            self.query_admin_telemetry_cached(active_entry.as_ref().and_then(|e| e.pid));
 
         let auth_enabled = self
             .config
@@ -4096,7 +4252,8 @@ impl Supervisor {
                 }
                 if entry.total_bytes > 0 {
                     const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
-                    item.file_size_gb = Some(((entry.total_bytes as f64 / GIB) * 100.0).round() / 100.0);
+                    item.file_size_gb =
+                        Some(((entry.total_bytes as f64 / GIB) * 100.0).round() / 100.0);
                 }
                 if let Some(best) = self.profile_store.find_best_for_model(&id) {
                     item.tuned = true;
@@ -4224,7 +4381,9 @@ impl Supervisor {
             let opt_model = self
                 .optimizing_model_name()
                 .unwrap_or_else(|| "unknown".to_string());
-            return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
+            return Err(SupervisorError::OptimizingInProgress {
+                model_id: opt_model,
+            });
         }
 
         // Fast path: requested model is already active, alive, and not draining for a switch/yield.
@@ -4269,7 +4428,9 @@ impl Supervisor {
             let opt_model = self
                 .optimizing_model_name()
                 .unwrap_or_else(|| "unknown".to_string());
-            return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
+            return Err(SupervisorError::OptimizingInProgress {
+                model_id: opt_model,
+            });
         }
 
         // Double-checked locking after acquiring switch_lock, including dead-child reaping.
@@ -4316,23 +4477,23 @@ impl Supervisor {
                 reason: format!("{e:#}"),
             }
         })?;
-        let draft_info = match &profile.draft_path {
-            Some(dp) => Some(self.metadata_loader.load(dp).map_err(|e| {
-                SupervisorError::MetadataError {
-                    model_id: model_id.to_string(),
-                    reason: format!("draft model error: {e:#}"),
-                }
-            })?),
-            None => None,
-        };
-        let mmproj_spec = match &profile.mmproj_path {
-            Some(mp) => {
-                let bytes = estimate_mmproj_bytes(mp).map_err(|e| {
+        let draft_info =
+            match &profile.draft_path {
+                Some(dp) => Some(self.metadata_loader.load(dp).map_err(|e| {
                     SupervisorError::MetadataError {
                         model_id: model_id.to_string(),
-                        reason: format!("mmproj error: {e:#}"),
+                        reason: format!("draft model error: {e:#}"),
                     }
-                })?;
+                })?),
+                None => None,
+            };
+        let mmproj_spec = match &profile.mmproj_path {
+            Some(mp) => {
+                let bytes =
+                    estimate_mmproj_bytes(mp).map_err(|e| SupervisorError::MetadataError {
+                        model_id: model_id.to_string(),
+                        reason: format!("mmproj error: {e:#}"),
+                    })?;
                 Some(MmprojSpec {
                     path: mp.clone(),
                     bytes,
@@ -4366,10 +4527,13 @@ impl Supervisor {
         // 1. Fail-fast dry-check when switching away from an already-running model.
         let expected_free_after_stop = if let Some(old) = &old_entry {
             let live_vram = self.query_vram()?;
-            let reclaimable = old
-                .plan
-                .memory
-                .total_projected_bytes
+            let measured = old
+                .has_actual_vram
+                .load(Ordering::Acquire)
+                .then(|| old.actual_vram_bytes.load(Ordering::Acquire))
+                .filter(|&b| b > 0);
+            let reclaimable = measured
+                .unwrap_or(old.plan.memory.total_projected_bytes)
                 .min(live_vram.used_bytes);
             let mut dry_cfg = solver_cfg.clone();
             dry_cfg.reclaimable_vram_bytes = reclaimable;
@@ -4382,8 +4546,7 @@ impl Supervisor {
                 &dry_cfg,
             );
             if dry_cfg.strict_gpu
-                && (!dry_plan.strict_gpu_satisfied
-                    || dry_plan.memory.headroom_after_load_bytes < 0)
+                && (!dry_plan.strict_gpu_satisfied || dry_plan.memory.headroom_after_load_bytes < 0)
             {
                 return Err(SupervisorError::InsufficientVram {
                     model_id: model_id.to_string(),
@@ -4431,8 +4594,9 @@ impl Supervisor {
                 self.check_lock_for_acquire(force_load)?;
                 return Err(SupervisorError::Cancelled {
                     model_id: model_id.to_string(),
-                    reason: "model switch drain interrupted by force unload, Game Lock, or shutdown"
-                        .to_string(),
+                    reason:
+                        "model switch drain interrupted by force unload, Game Lock, or shutdown"
+                            .to_string(),
                 });
             }
 
@@ -4483,9 +4647,9 @@ impl Supervisor {
             let backend_ver = self.backend_version_for(&backend_name);
             let file_size_bytes = total_shard_file_bytes(&model_info);
             let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
-            let draft_fp = draft_info.as_ref().map(|d| {
-                compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
-            });
+            let draft_fp = draft_info
+                .as_ref()
+                .map(|d| compute_model_fingerprint(d, total_shard_file_bytes(d), 0));
             let key = ProfileKey::build(
                 &hw,
                 backend_ver,
@@ -4534,8 +4698,7 @@ impl Supervisor {
         }
 
         if solver_cfg.strict_gpu
-            && (!final_plan.strict_gpu_satisfied
-                || final_plan.memory.headroom_after_load_bytes < 0)
+            && (!final_plan.strict_gpu_satisfied || final_plan.memory.headroom_after_load_bytes < 0)
         {
             return Err(SupervisorError::InsufficientVram {
                 model_id: model_id.to_string(),
@@ -4582,10 +4745,11 @@ impl Supervisor {
                     reason: "orchestrator is shutting down".to_string(),
                 });
             }
-            if let Err(block) =
-                rt.game_lock
-                    .check_acquire(now, force_load, self.config.auto_yield.allow_force_header)
-            {
+            if let Err(block) = rt.game_lock.check_acquire(
+                now,
+                force_load,
+                self.config.auto_yield.allow_force_header,
+            ) {
                 return Err(SupervisorError::GpuLocked(block));
             }
             if let Ok(mut slot) = self.load_cancel_tx.lock() {
@@ -4645,12 +4809,15 @@ impl Supervisor {
             tuned_profile_id,
             tuned_speedup_pct,
             free_before_bytes,
+            free_after_load_bytes: Arc::new(AtomicU64::new(0)),
+            has_free_after_load: Arc::new(AtomicBool::new(false)),
             actual_vram_bytes: Arc::new(AtomicU64::new(0)),
             has_actual_vram: Arc::new(AtomicBool::new(false)),
             spillover_suspected: Arc::new(AtomicBool::new(false)),
             clean_run_recorded: Arc::new(AtomicBool::new(false)),
             first_request_checked: Arc::new(AtomicBool::new(false)),
             active_requests: Arc::new(AtomicUsize::new(0)),
+            total_requests: Arc::new(AtomicU64::new(0)),
             last_finished_ms: Arc::new(AtomicU64::new(self.now_ms())),
             drain_notify: Arc::new(Notify::new()),
             drain_cancel: Arc::new(AtomicBool::new(false)),
@@ -4662,7 +4829,7 @@ impl Supervisor {
         });
 
         // 5. Post-start WDDM spillover check & reserve auto-calibration.
-        self.check_and_calibrate_wddm(&entry).await;
+        self.check_and_calibrate_wddm(&entry, false).await;
 
         // 6. TOCTOU guard: re-verify shutdown / Game Lock before committing Ready state.
         let aborted_err: Option<SupervisorError> = if self.shutting_down.load(Ordering::Acquire) {
@@ -4701,7 +4868,9 @@ impl Supervisor {
 
     /// Runs the WDDM spillover detector against current NVML `free_bytes` and updates
     /// persistent reserve calibration if spillover or reserve overrun is detected.
-    async fn check_and_calibrate_wddm(&self, entry: &Arc<ActiveModelEntry>) {
+    /// When `is_recheck` is `true` (post-first-request recheck), evaluates against the fresh
+    /// post-load free VRAM baseline and danger floor rather than stale `free_before_bytes`.
+    async fn check_and_calibrate_wddm(&self, entry: &Arc<ActiveModelEntry>, is_recheck: bool) {
         if !self.config.wddm_guard.enabled {
             return;
         }
@@ -4712,13 +4881,63 @@ impl Supervisor {
             return;
         };
         let predicted = entry.plan.memory.total_projected_bytes;
-        let (suspected, reasons, actual_bytes) = check_spillover(
-            &self.config.wddm_guard,
-            predicted,
-            entry.free_before_bytes,
-            after_vram.free_bytes,
-        );
-        entry.actual_vram_bytes.store(actual_bytes, Ordering::Release);
+        let (suspected, reasons, actual_bytes) = if is_recheck {
+            let cfg = &self.config.wddm_guard;
+            let danger_floor = cfg.danger_free_floor_mb.saturating_mul(MIB);
+            let overrun_tol = cfg.overrun_tolerance_mb.saturating_mul(MIB);
+            let mut r = Vec::new();
+            if after_vram.free_bytes < danger_floor {
+                r.push(format!(
+                    "post-request free VRAM ({:.1} MiB) dropped below danger floor ({} MiB)",
+                    after_vram.free_bytes as f64 / MIB as f64,
+                    cfg.danger_free_floor_mb
+                ));
+            }
+            let base_free = if entry.has_free_after_load.load(Ordering::Acquire) {
+                entry.free_after_load_bytes.load(Ordering::Acquire)
+            } else {
+                after_vram.free_bytes
+            };
+            let post_req_drop = base_free.saturating_sub(after_vram.free_bytes);
+            if post_req_drop > overrun_tol {
+                r.push(format!(
+                    "post-request VRAM grew by {:.1} MiB (exceeds {} MiB tolerance from post-load baseline {:.1} MiB)",
+                    post_req_drop as f64 / MIB as f64,
+                    cfg.overrun_tolerance_mb,
+                    base_free as f64 / MIB as f64
+                ));
+            }
+            let total_actual = if entry.has_actual_vram.load(Ordering::Acquire) {
+                entry
+                    .actual_vram_bytes
+                    .load(Ordering::Acquire)
+                    .saturating_add(post_req_drop)
+            } else {
+                entry
+                    .free_before_bytes
+                    .saturating_sub(after_vram.free_bytes)
+            };
+            entry
+                .free_after_load_bytes
+                .store(after_vram.free_bytes, Ordering::Release);
+            entry.has_free_after_load.store(true, Ordering::Release);
+            (!r.is_empty(), r, total_actual)
+        } else {
+            let res = check_spillover(
+                &self.config.wddm_guard,
+                predicted,
+                entry.free_before_bytes,
+                after_vram.free_bytes,
+            );
+            entry
+                .free_after_load_bytes
+                .store(after_vram.free_bytes, Ordering::Release);
+            entry.has_free_after_load.store(true, Ordering::Release);
+            res
+        };
+        entry
+            .actual_vram_bytes
+            .store(actual_bytes, Ordering::Release);
         entry.has_actual_vram.store(true, Ordering::Release);
 
         if suspected {
@@ -4877,8 +5096,9 @@ impl Supervisor {
         let vram_prov = Arc::clone(&self.vram);
         let insp = Arc::clone(&self.inspector);
         let gpu_idx = self.gpu_index;
-        let exclude_backend_exes = matches!(phase, RuntimePhase::Loading | RuntimePhase::Optimizing)
-            && !self.cached_backend_exe_names.is_empty();
+        let exclude_backend_exes =
+            matches!(phase, RuntimePhase::Loading | RuntimePhase::Optimizing)
+                && !self.cached_backend_exe_names.is_empty();
         let backend_exes = if exclude_backend_exes {
             self.cached_backend_exe_names.clone()
         } else {
@@ -4886,7 +5106,9 @@ impl Supervisor {
         };
         let Ok(Some((vram, procs))) = tokio::task::spawn_blocking(move || {
             let vram = vram_prov.query_gpu(gpu_idx).ok()?;
-            let mut procs = vram_prov.query_graphics_processes(gpu_idx).unwrap_or_default();
+            let mut procs = vram_prov
+                .query_graphics_processes(gpu_idx)
+                .unwrap_or_default();
             if !backend_exes.is_empty() {
                 procs.retain(|p| {
                     let Some(name) = insp.process_name(p.pid) else {
@@ -4985,6 +5207,7 @@ impl Supervisor {
         let cooldown = Duration::from_secs(self.config.auto_yield.release_cooldown_sec);
         if let Ok(mut rt) = self.runtime.write() {
             if rt.game_lock.on_conflicts_cleared(now, cooldown) {
+                rt.auto_yield.triggering_process = None;
                 info!("Game Lock released (no active conflicting GPU processes)");
             }
         }
@@ -4993,7 +5216,11 @@ impl Supervisor {
 
     /// Enables `ManualLocked` (with optional TTL in minutes and optional reason), cancels any
     /// in-flight model load immediately, and unloads any currently running backend.
-    pub async fn manual_lock(&self, minutes: Option<u64>, reason: Option<String>) -> ManualLockReport {
+    pub async fn manual_lock(
+        &self,
+        minutes: Option<u64>,
+        reason: Option<String>,
+    ) -> ManualLockReport {
         let now = Instant::now();
         if let Ok(mut rt) = self.runtime.write() {
             rt.game_lock.enter_manual_lock(minutes, reason, now);
@@ -5057,6 +5284,7 @@ impl Supervisor {
                         info!("manual Game Lock removed; active conflict kept GPU in AutoLocked");
                     } else {
                         rt.game_lock = GameLockState::Unlocked;
+                        rt.auto_yield.triggering_process = None;
                         info!("manual Game Lock removed; GPU is now unlocked");
                     }
                 }
@@ -5180,8 +5408,13 @@ impl Supervisor {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> JoinHandle<()> {
         let sup = Arc::clone(self);
-        let poll = Duration::from_secs(sup.config.auto_yield.poll_interval_sec.max(1))
-            .min(sup.opts.auto_yield_poll_interval.max(Duration::from_millis(50)));
+        let poll = if sup.config.auto_yield.poll_interval_sec > 0 {
+            Duration::from_secs(sup.config.auto_yield.poll_interval_sec)
+        } else {
+            sup.opts
+                .auto_yield_poll_interval
+                .max(Duration::from_millis(50))
+        };
         let yield_notify = Arc::clone(&sup.yield_notify);
         let wddm_notify = Arc::clone(&sup.wddm_recheck_notify);
         tokio::spawn(async move {
@@ -5200,7 +5433,7 @@ impl Supervisor {
                     _ = wddm_notify.notified() => {
                         let entry = sup.active.read().await.clone();
                         if let Some(e) = entry {
-                            sup.check_and_calibrate_wddm(&e).await;
+                            sup.check_and_calibrate_wddm(&e, true).await;
                         }
                     }
                     res = shutdown_rx.changed() => {
@@ -5310,6 +5543,7 @@ impl Supervisor {
 
     fn create_lease(&self, entry: &Arc<ActiveModelEntry>) -> ModelLease {
         entry.active_requests.fetch_add(1, Ordering::AcqRel);
+        entry.total_requests.fetch_add(1, Ordering::Relaxed);
         let state = entry.snapshot(self.now_ms());
         ModelLease {
             state,
@@ -5460,10 +5694,16 @@ mod tests {
 
     #[test]
     fn detects_port_in_use_errors_and_replaces_port_arg() {
-        assert!(is_port_in_use_error("couldn't bind HTTP server socket: Address already in use"));
-        assert!(is_port_in_use_error("Error: Only one usage of each socket address (10048)"));
+        assert!(is_port_in_use_error(
+            "couldn't bind HTTP server socket: Address already in use"
+        ));
+        assert!(is_port_in_use_error(
+            "Error: Only one usage of each socket address (10048)"
+        ));
         assert!(is_port_in_use_error("failed to bind to 127.0.0.1:41234"));
-        assert!(!is_port_in_use_error("failed to load model: invalid GGUF magic"));
+        assert!(!is_port_in_use_error(
+            "failed to load model: invalid GGUF magic"
+        ));
 
         let mut args = vec![
             "-m".to_string(),
@@ -5473,5 +5713,143 @@ mod tests {
         ];
         assert!(replace_port_arg(&mut args, 45678));
         assert_eq!(args[3], "45678");
+    }
+
+    #[tokio::test]
+    async fn zero_request_session_does_not_increment_clean_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cal_path = dir.path().join("vram_calibration.json");
+        std::fs::write(&cal_path, r#"{"overrides_mb":{"qwen3moe":256}}"#).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.auto_yield.enabled = false;
+        cfg.wddm_guard.enabled = true;
+        cfg.wddm_guard.calibration_file = Some(cal_path.clone());
+        cfg.wddm_guard.decay_after_clean_runs = 1;
+        cfg.wddm_guard.decay_step_mb = 128;
+
+        let vram = Arc::new(crate::vram::MockVramProvider::from_mb(
+            "Mock GPU", 12288, 10000,
+        ));
+        let sup = Supervisor::with_dependencies(
+            cfg,
+            vec![],
+            vram,
+            Arc::new(NoopRunner),
+            Arc::new(GgufFileLoader),
+            Arc::new(SystemProcessInspector),
+            SupervisorOptions::default(),
+        );
+
+        let entry = ActiveModelEntry {
+            model_id: "m".into(),
+            architecture: "qwen3moe".into(),
+            backend: "default".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            port: 1,
+            pid: None,
+            api_key: None,
+            started_at: Instant::now(),
+            plan: crate::solver::SolveResult {
+                ctx_size: 4096,
+                parallel: 1,
+                batch_size: 512,
+                ubatch_size: 256,
+                kv_type_k: crate::config::KvCacheType::Q8_0,
+                kv_type_v: crate::config::KvCacheType::Q8_0,
+                flash_attn: crate::config::FlashAttnMode::On,
+                ngl: 0,
+                total_layers: 0,
+                gpu_moe_layers: 0,
+                total_moe_layers: 0,
+                gpu_moe_bytes: 0,
+                cpu_moe_bytes: 0,
+                moe_cache_mib: None,
+                moe_cache_cpu_share: None,
+                mtp_enabled: false,
+                mtp_draft_n_max: None,
+                threads: None,
+                threads_batch: None,
+                host_offload_bytes: 0,
+                host_active_moe_bytes: 0,
+                available_ram_bytes: 0,
+                ram_warning: None,
+                draft_model_path: None,
+                draft_ngl: None,
+                mmproj_enabled: false,
+                mmproj_vram_mb: 0.0,
+                mmproj_offload_cpu: false,
+                strategy: OffloadStrategy::AllGpu,
+                override_tensors: Vec::new(),
+                memory: crate::solver::MemoryBreakdown {
+                    total_vram_bytes: 12288 * MIB,
+                    free_vram_bytes: 10000 * MIB,
+                    reclaimable_vram_bytes: 0,
+                    effective_free_vram_bytes: 10000 * MIB,
+                    safety_margin_bytes: 512 * MIB,
+                    cuda_overhead_bytes: 0,
+                    compute_buffer_bytes: 0,
+                    draft_model_bytes: 0,
+                    mmproj_vram_bytes: 0,
+                    usable_for_model_bytes: 9488 * MIB,
+                    weights_gpu_bytes: 0,
+                    weights_cpu_bytes: 0,
+                    kv_cache_bytes: 0,
+                    recurrent_state_bytes: 0,
+                    total_projected_bytes: 0,
+                    headroom_after_load_bytes: 9488 * MIB as i64,
+                },
+                strict_gpu_satisfied: true,
+                warnings: Vec::new(),
+                args: Vec::new(),
+            },
+            base_reserve_mb: 512,
+            calibrated_extra_reserve_mb: 256,
+            tuned_profile_id: None,
+            tuned_speedup_pct: None,
+            free_before_bytes: 10000 * MIB,
+            free_after_load_bytes: Arc::new(AtomicU64::new(0)),
+            has_free_after_load: Arc::new(AtomicBool::new(false)),
+            actual_vram_bytes: Arc::new(AtomicU64::new(0)),
+            has_actual_vram: Arc::new(AtomicBool::new(false)),
+            spillover_suspected: Arc::new(AtomicBool::new(false)),
+            clean_run_recorded: Arc::new(AtomicBool::new(false)),
+            first_request_checked: Arc::new(AtomicBool::new(false)),
+            active_requests: Arc::new(AtomicUsize::new(0)),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            last_finished_ms: Arc::new(AtomicU64::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            drain_cancel: Arc::new(AtomicBool::new(false)),
+            yield_pending: Arc::new(AtomicBool::new(false)),
+            yield_notify: Arc::new(Notify::new()),
+            wddm_recheck_notify: Arc::new(Notify::new()),
+            switching_out: Arc::new(AtomicBool::new(false)),
+            process: Mutex::new(None),
+        };
+
+        sup.record_clean_run_for_entry(&entry).await;
+        assert_eq!(
+            sup.calibration_reserve_mb("qwen3moe"),
+            256,
+            "idle session with 0 handled requests must not decay calibration reserve"
+        );
+        assert_eq!(
+            sup.calibration.lock().unwrap().clean_run_count("qwen3moe"),
+            0,
+            "idle session with 0 handled requests must not increment clean_runs"
+        );
+    }
+
+    struct NoopRunner;
+    #[async_trait]
+    impl BackendRunner for NoopRunner {
+        async fn start(
+            &self,
+            _spec: &BackendLaunchSpec,
+        ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+            Err(SupervisorError::Busy {
+                reason: "noop".into(),
+            })
+        }
     }
 }

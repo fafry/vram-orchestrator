@@ -367,11 +367,11 @@ pub struct ServerConfig {
     pub preload_delay_sec: u64,
     /// Optional API key protecting `/v1/*` and `/admin/*` (when `admin_api_key` is unset).
     /// Supports `env:VAR_NAME` syntax to load the secret from an environment variable.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     /// Optional separate API key protecting `/admin/*` only.
     /// Supports `env:VAR_NAME` syntax.
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub admin_api_key: Option<String>,
     /// When `true` (default), `/admin/*` rejects non-loopback client IPs with `403 Forbidden`.
     #[serde(default = "default_true")]
@@ -451,13 +451,16 @@ impl ServerConfig {
 }
 
 /// Resolves an optional secret string, expanding `env:VAR_NAME` from the environment.
+/// Rejects explicit empty/whitespace strings (`Some("")`) so auth is never silently disabled.
 pub fn resolve_secret_value(field_name: &str, raw: Option<&str>) -> Result<Option<String>> {
     let Some(s) = raw else {
         return Ok(None);
     };
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        bail!(
+            "{field_name} is set to an empty string; omit it to disable authentication or provide a non-empty key"
+        );
     }
     if let Some(var_name) = trimmed.strip_prefix("env:") {
         let var_name = var_name.trim();
@@ -471,9 +474,7 @@ pub fn resolve_secret_value(field_name: &str, raw: Option<&str>) -> Result<Optio
         })?;
         let val_trimmed = val.trim();
         if val_trimmed.is_empty() {
-            bail!(
-                "{field_name} references environment variable '{var_name}', which is empty"
-            );
+            bail!("{field_name} references environment variable '{var_name}', which is empty");
         }
         return Ok(Some(val_trimmed.to_string()));
     }
@@ -788,7 +789,9 @@ impl AppConfig {
     /// if declared in `[backends]`, otherwise `"llama_cpp"` or the first configured backend).
     pub fn discovery_default_backend(&self) -> String {
         let preferred = self.discovery.default_backend.trim();
-        if !preferred.is_empty() && (self.backends.is_empty() || self.backends.contains_key(preferred)) {
+        if !preferred.is_empty()
+            && (self.backends.is_empty() || self.backends.contains_key(preferred))
+        {
             return preferred.to_string();
         }
         if self.backends.contains_key("llama_cpp") {
@@ -810,7 +813,10 @@ impl AppConfig {
         let mut models = self.models.clone();
         if let Some(dir) = &self.models_dir {
             if !dir.is_dir() {
-                bail!("models_dir does not exist or is not a directory: {}", dir.display());
+                bail!(
+                    "models_dir does not exist or is not a directory: {}",
+                    dir.display()
+                );
             }
             let discovered = discover_models_in_dir(dir)?;
             for m in discovered {
@@ -867,7 +873,10 @@ impl AppConfig {
             }
             let (backend_name, _) = self.resolve_backend(m.backend.as_deref())?;
             if !self.backends.is_empty() && !self.backends.contains_key(&backend_name) {
-                bail!("model '{}' references unknown backend '{backend_name}'", m.id);
+                bail!(
+                    "model '{}' references unknown backend '{backend_name}'",
+                    m.id
+                );
             }
         }
         Ok(models)

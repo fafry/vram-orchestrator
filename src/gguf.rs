@@ -44,7 +44,9 @@ impl std::error::Error for HeaderTruncated {}
 /// Returns `true` when `err` (anywhere in its source chain) represents [`HeaderTruncated`].
 pub fn is_header_truncated(err: &anyhow::Error) -> bool {
     err.downcast_ref::<HeaderTruncated>().is_some()
-        || err.chain().any(|c| c.downcast_ref::<HeaderTruncated>().is_some())
+        || err
+            .chain()
+            .any(|c| c.downcast_ref::<HeaderTruncated>().is_some())
 }
 
 /// Alias matching discovery terminology without duplicating [`GgufModelInfo`].
@@ -63,14 +65,14 @@ pub fn is_imatrix_filename(file_name: &str) -> bool {
 /// Returns `(block_elements, block_bytes)` for known `ggml_type` IDs.
 pub const fn ggml_type_block_spec(ty: u32) -> Option<(u64, u64)> {
     match ty {
-        0 => Some((1, 4)),    // F32
-        1 => Some((1, 2)),    // F16
-        2 => Some((32, 18)),  // Q4_0
-        3 => Some((32, 20)),  // Q4_1
-        6 => Some((32, 22)),  // Q5_0
-        7 => Some((32, 24)),  // Q5_1
-        8 => Some((32, 34)),  // Q8_0
-        9 => Some((32, 36)),  // Q8_1
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        2 => Some((32, 18)),    // Q4_0
+        3 => Some((32, 20)),    // Q4_1
+        6 => Some((32, 22)),    // Q5_0
+        7 => Some((32, 24)),    // Q5_1
+        8 => Some((32, 34)),    // Q8_0
+        9 => Some((32, 36)),    // Q8_1
         10 => Some((256, 84)),  // Q2_K
         11 => Some((256, 110)), // Q3_K
         12 => Some((256, 144)), // Q4_K
@@ -396,9 +398,7 @@ fn assemble_model_info(
     file_size_bytes: u64,
     parse_time_us: u64,
 ) -> Result<GgufModelInfo> {
-    let arch = meta
-        .architecture
-        .unwrap_or_else(|| "unknown".to_string());
+    let arch = meta.architecture.unwrap_or_else(|| "unknown".to_string());
     let block_count = meta.block_count.unwrap_or(0);
     if block_count > MAX_BLOCK_COUNT {
         bail!("GGUF block_count {block_count} exceeds safety limit ({MAX_BLOCK_COUNT})");
@@ -547,7 +547,11 @@ fn assemble_model_info(
     let mtp_layer_indices: Vec<u32> = mtp_idx_set.into_iter().collect();
     let has_mtp = !mtp_layer_indices.is_empty() || mtp_bytes > 0 || nextn_predict_layers > 0;
     let head_count_kv_per_layer = layers.iter().map(|l| l.head_count_kv).collect();
-    let ssm = match (meta.ssm_conv_kernel, meta.ssm_state_size, meta.ssm_inner_size) {
+    let ssm = match (
+        meta.ssm_conv_kernel,
+        meta.ssm_state_size,
+        meta.ssm_inner_size,
+    ) {
         (Some(conv_kernel), Some(state_size), Some(inner_size)) => Some(SsmInfo {
             conv_kernel,
             state_size,
@@ -1096,10 +1100,10 @@ fn read_header<R: Read + Seek>(r: &mut GgufReader<R>) -> Result<Header> {
 /// Scalar GGUF metadata value type IDs to fixed byte widths.
 fn scalar_value_size(value_type: u32) -> Option<u64> {
     match value_type {
-        0 | 1 | 7 => Some(1),  // u8, i8, bool
-        2 | 3 => Some(2),      // u16, i16
-        4..=6 => Some(4),   // u32, i32, f32
-        10..=12 => Some(8), // u64, i64, f64
+        0 | 1 | 7 => Some(1), // u8, i8, bool
+        2 | 3 => Some(2),     // u16, i16
+        4..=6 => Some(4),     // u32, i32, f32
+        10..=12 => Some(8),   // u64, i64, f64
         _ => None,
     }
 }
@@ -1172,7 +1176,8 @@ fn read_metadata<R: Read + Seek>(r: &mut GgufReader<R>, kv_count: u64) -> Result
                 if value_type == 9 {
                     let elem_type = r.read_u32()?;
                     let count = r.read_u64()?;
-                    if count <= u64::from(MAX_BLOCK_COUNT) && scalar_value_size(elem_type).is_some() {
+                    if count <= u64::from(MAX_BLOCK_COUNT) && scalar_value_size(elem_type).is_some()
+                    {
                         let mut vals = Vec::with_capacity(count as usize);
                         for _ in 0..count {
                             if let Some(v) = read_int_as_u32(r, &key, elem_type)? {
@@ -1278,7 +1283,11 @@ fn skip_metadata<R: Read + Seek>(r: &mut GgufReader<R>, kv_count: u64) -> Result
 fn skip_value<R: Read + Seek>(r: &mut GgufReader<R>, root_type: u32) -> Result<()> {
     enum Frame {
         Value(u32),
-        Array { elem_type: u32, remaining: u64, depth: u32 },
+        Array {
+            elem_type: u32,
+            remaining: u64,
+            depth: u32,
+        },
     }
 
     let mut stack = vec![Frame::Value(root_type)];
@@ -1296,11 +1305,9 @@ fn skip_value<R: Read + Seek>(r: &mut GgufReader<R>, root_type: u32) -> Result<(
                         continue;
                     }
                     if let Some(sz) = scalar_value_size(elem_type) {
-                        let skip = count
-                            .checked_mul(sz)
-                            .ok_or_else(|| {
-                                anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}")
-                            })?;
+                        let skip = count.checked_mul(sz).ok_or_else(|| {
+                            anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}")
+                        })?;
                         r.skip_bytes(skip)?;
                     } else if elem_type == 8 {
                         // Fast tight loop for string arrays (e.g. tokenizer.ggml.tokens / merges).
@@ -1589,7 +1596,13 @@ mod tests {
         buf.extend_from_slice(&off.to_le_bytes());
     }
 
-    fn build_gguf(version: u32, kv_count: u64, kv: &[u8], tensor_count: u64, tensors: &[u8]) -> Vec<u8> {
+    fn build_gguf(
+        version: u32,
+        kv_count: u64,
+        kv: &[u8],
+        tensor_count: u64,
+        tensors: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(GGUF_MAGIC);
         out.extend_from_slice(&version.to_le_bytes());
@@ -1666,7 +1679,13 @@ mod tests {
         );
 
         let mut t1 = Vec::new();
-        write_tensor_info(&mut t1, "blk.0.ffn_gate_exps.weight", &[2048, 512, 256], 17, 0); // IQ2_XS
+        write_tensor_info(
+            &mut t1,
+            "blk.0.ffn_gate_exps.weight",
+            &[2048, 512, 256],
+            17,
+            0,
+        ); // IQ2_XS
         write_tensor_info(&mut t1, "blk.0.ffn_gate_shexp.weight", &[2048, 512], 8, 0); // shared -> dense!
         write_tensor_info(&mut t1, "blk.3.attn_q.weight", &[2048, 4096], 8, 0); // Q8_0
 
@@ -1730,7 +1749,10 @@ mod tests {
         assert_eq!(info.unindexed_moe_bytes(), 10 * unit);
         assert_eq!(info.dense_layer_bytes, 50 * unit);
         let indexed_sum: u64 = info.moe_layer_bytes.values().copied().sum();
-        assert_eq!(indexed_sum + info.unindexed_moe_bytes(), info.moe_expert_bytes);
+        assert_eq!(
+            indexed_sum + info.unindexed_moe_bytes(),
+            info.moe_expert_bytes
+        );
     }
 
     #[test]

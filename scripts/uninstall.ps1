@@ -21,11 +21,52 @@ function Get-ConfigPort {
     if (-not (Test-Path -LiteralPath $Path)) {
         return 8080
     }
-    $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-    if ($content -match '(?ms)\[server\].*?^\s*port\s*=\s*(\d+)') {
-        return [int]$Matches[1]
+    $inServer = $false
+    foreach ($rawLine in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+        $line = ($rawLine -replace '#.*$', '').Trim()
+        if (-not $line) { continue }
+        if ($line -match '^\[([^\]]+)\]$') {
+            $inServer = $Matches[1].Trim().Equals("server", [System.StringComparison]::OrdinalIgnoreCase)
+            continue
+        }
+        if ($inServer -and $line -match '^port\s*=\s*(\d+)$') {
+            return [int]$Matches[1]
+        }
     }
     return 8080
+}
+
+function Assert-SafePurgeTarget {
+    param([string]$TargetPath)
+    $resolved = [System.IO.Path]::GetFullPath($TargetPath).TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($resolved).TrimEnd('\', '/')
+    if ([string]::IsNullOrWhiteSpace($resolved) -or $resolved.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to -Purge drive root '$TargetPath'."
+    }
+    $forbidden = @(
+        $env:USERPROFILE,
+        $env:LOCALAPPDATA,
+        $env:APPDATA,
+        $env:SystemRoot,
+        $env:ProgramFiles,
+        ${env:ProgramFiles(x86)},
+        $env:ProgramData
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { [System.IO.Path]::GetFullPath($_).TrimEnd('\', '/') }
+    foreach ($f in $forbidden) {
+        if ($resolved.Equals($f, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to -Purge protected system/user directory '$TargetPath'."
+        }
+        if ($f.StartsWith($resolved + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to -Purge parent directory '$TargetPath' containing '$f'."
+        }
+    }
+    $leaf = [System.IO.Path]::GetFileName($resolved)
+    $hasExe = Test-Path -LiteralPath (Join-Path $resolved "vram-orchestrator.exe")
+    $hasCfg = Test-Path -LiteralPath (Join-Path $resolved "config.toml")
+    if (-not $leaf.Equals("vram-orchestrator", [System.StringComparison]::OrdinalIgnoreCase) -and -not ($hasExe -or $hasCfg)) {
+        throw "Refusing to -Purge '$TargetPath': directory name is not 'vram-orchestrator' and contains no vram-orchestrator marker files."
+    }
 }
 
 $InstalledExe = Join-Path $InstallDir "vram-orchestrator.exe"
@@ -78,6 +119,7 @@ if ($procs) {
 # 4. Remove binary and launcher scripts (or whole directory with -Purge).
 if ($Purge) {
     if (Test-Path -LiteralPath $InstallDir) {
+        Assert-SafePurgeTarget -TargetPath $InstallDir
         if ($PSCmdlet.ShouldProcess($InstallDir, "Delete entire installation directory including config and logs")) {
             Remove-Item -LiteralPath $InstallDir -Recurse -Force
             Write-Host "Purged '$InstallDir'."

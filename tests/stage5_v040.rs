@@ -22,9 +22,7 @@ use vram_orchestrator::doctor::{collect_doctor_report, format_doctor_text, Docto
 use vram_orchestrator::gguf::{estimate_mmproj_bytes, GgufModelInfo, LayerFootprint};
 use vram_orchestrator::host::{HostTelemetry, MockHostTelemetry};
 use vram_orchestrator::proxy::{build_router, constant_time_eq, ProxyState};
-use vram_orchestrator::solver::{
-    solve_with_options, MmprojSpec, MIB, MMPROJ_VISION_RESERVE_BYTES,
-};
+use vram_orchestrator::solver::{solve_with_options, MmprojSpec, MIB, MMPROJ_VISION_RESERVE_BYTES};
 use vram_orchestrator::supervisor::{
     BackendLaunchSpec, BackendRunner, ModelMetadataLoader, ProcessInspector, RunningBackend,
     Supervisor, SupervisorError, SupervisorOptions,
@@ -243,11 +241,15 @@ fn constant_time_eq_works_and_env_secret_resolves() {
 
     let var_name = "VRAM_ORCH_TEST_SECRET_V040";
     std::env::set_var(var_name, "  super-secret-env-token  ");
-    let resolved = resolve_secret_value("server.api_key", Some(&format!("env:{var_name}"))).unwrap();
+    let resolved =
+        resolve_secret_value("server.api_key", Some(&format!("env:{var_name}"))).unwrap();
     assert_eq!(resolved.as_deref(), Some("super-secret-env-token"));
     std::env::remove_var(var_name);
 
-    let err = resolve_secret_value("server.api_key", Some("env:VRAM_ORCH_DEFINITELY_MISSING_XYZ"));
+    let err = resolve_secret_value(
+        "server.api_key",
+        Some("env:VRAM_ORCH_DEFINITELY_MISSING_XYZ"),
+    );
     assert!(err.is_err());
 
     // Ensure Debug output never leaks secret material.
@@ -351,9 +353,9 @@ async fn auth_middleware_enforces_keys_public_health_and_admin_localhost_only() 
         .header("x-api-key", "admin-secret")
         .body(Body::empty())
         .unwrap();
-    req_ok
-        .extensions_mut()
-        .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+    req_ok.extensions_mut().insert(ConnectInfo(
+        "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let (st, body) = read_json(app.clone().oneshot(req_ok).await.unwrap()).await;
     assert_eq!(st, StatusCode::OK);
     let dumped = body.to_string();
@@ -365,9 +367,9 @@ async fn auth_middleware_enforces_keys_public_health_and_admin_localhost_only() 
         .header("Authorization", "Bearer admin-secret")
         .body(Body::empty())
         .unwrap();
-    req_remote
-        .extensions_mut()
-        .insert(ConnectInfo("192.168.1.42:54321".parse::<SocketAddr>().unwrap()));
+    req_remote.extensions_mut().insert(ConnectInfo(
+        "192.168.1.42:54321".parse::<SocketAddr>().unwrap(),
+    ));
     let (st, body) = read_json(app.oneshot(req_remote).await.unwrap()).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["type"], "permission_error");
@@ -431,7 +433,10 @@ fn mmproj_solver_reserves_vram_plus_256mb_or_offloads_to_cpu_host() {
         gpu_res.gpu_moe_layers,
         base_res.gpu_moe_layers
     );
-    assert!(gpu_res.args.windows(2).any(|w| w[0] == "--mmproj" && w[1] == "mmproj-model.gguf"));
+    assert!(gpu_res
+        .args
+        .windows(2)
+        .any(|w| w[0] == "--mmproj" && w[1] == "mmproj-model.gguf"));
     assert!(!gpu_res.args.iter().any(|a| a == "--no-mmproj-offload"));
 
     let mm_cpu = MmprojSpec {
@@ -448,7 +453,10 @@ fn mmproj_solver_reserves_vram_plus_256mb_or_offloads_to_cpu_host() {
         cpu_res.host_offload_bytes,
         base_res.host_offload_bytes + mm_bytes
     );
-    assert!(cpu_res.args.windows(2).any(|w| w[0] == "--mmproj" && w[1] == "mmproj-model.gguf"));
+    assert!(cpu_res
+        .args
+        .windows(2)
+        .any(|w| w[0] == "--mmproj" && w[1] == "mmproj-model.gguf"));
     assert!(cpu_res.args.iter().any(|a| a == "--no-mmproj-offload"));
 }
 
@@ -467,7 +475,8 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
     let fake_mm = tmp.path().join("mmproj-test.gguf");
     std::fs::write(&fake_mm, vec![0u8; 2048]).unwrap();
 
-    let (sup, runner, _tmp2) = make_supervisor(ServerConfig::default(), vec![], Some(fake_mm), false);
+    let (sup, runner, _tmp2) =
+        make_supervisor(ServerConfig::default(), vec![], Some(fake_mm), false);
     let app = build_router(ProxyState::new(Arc::clone(&sup)).unwrap());
 
     // Initial launch uses model config (32768).
@@ -533,7 +542,10 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
     {
         let specs = runner.specs.lock().unwrap();
         let last = specs.last().unwrap();
-        assert!(last.args.windows(2).any(|w| w[0] == "-c" && w[1] == "65536"));
+        assert!(last
+            .args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "65536"));
         assert!(last.args.windows(2).any(|w| w[0] == "--mmproj"));
     }
 
@@ -672,7 +684,10 @@ fn doctor_warns_on_non_loopback_without_api_key_and_missing_mmproj() {
 #[tokio::test]
 async fn tray_tooltip_shows_active_preset_within_127_utf16() {
     let (sup, _runner, _tmp) = make_supervisor(ServerConfig::default(), vec![], None, false);
-    let _ = sup.set_preset(Some("long_ctx".into()), false).await.unwrap();
+    let _ = sup
+        .set_preset(Some("long_ctx".into()), false)
+        .await
+        .unwrap();
     let status = sup.admin_status();
     assert_eq!(status.active_preset, "long_ctx");
     let tip = vram_orchestrator::tray::format_tooltip(&status);

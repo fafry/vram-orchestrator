@@ -39,6 +39,14 @@ min_context = 4096
 max_context = 131072
 allow_moe_cpu_offload = true
 allow_embedding_cpu_offload = true
+# Native Solver v2 fields — prefer these over duplicating flags in model `extra_args`!
+# moe_strategy = "auto"          # auto | static_partial | dynamic_cache | hybrid
+# moe_cache_mib = 2048           # optional cap for dynamic_cache / hybrid GPU expert cache
+# enable_mtp = "auto"            # auto | on | off (auto enables only when all MoE layers fit on GPU)
+# mtp_draft_n_max = 3
+# auto_threads = true
+# threads = 6                    # manual override for -t (do NOT duplicate -t in extra_args)
+# threads_batch = 10             # manual override for -tb (do NOT duplicate -tb in extra_args)
 
 [auto_yield]
 enabled = true
@@ -160,4 +168,13 @@ strict_gpu = true
 # draft_model = "C:\\path\\to\\draft.gguf"
 # mmproj_path = "C:\\path\\to\\mmproj-model.gguf"
 # mmproj_offload_cpu = false
+# Optional per-model native overrides (preferred over putting -t/-tb/--moe-cache-mib/--spec-type in extra_args):
+# moe_strategy = "static_partial"
+# moe_cache_mib = 2048
+# enable_mtp = "off"
+# mtp_draft_n_max = 3
+# threads = 8
+# threads_batch = 10
+# Note: solver-managed flags (-c, -ngl, -fa, -ctk, -ctv, -b, -ub, -np, -ot, -t, -tb, --spec-type,
+# --moe-cache-mib, --mmproj, --host, --port) should NOT be duplicated in `extra_args`.
 extra_args = []

@@ -49,11 +49,8 @@ pub fn evaluate_candidate(
     let predicted_ram_offload_mb = bytes_to_mb(plan.host_offload_bytes);
 
     let tier = VramTier::from_vram_bytes(vram.total_bytes);
-    let policy = TierTuningPolicy::for_tier(
-        tier,
-        detect_windows_wddm(),
-        host.total_ram_bytes / MIB,
-    );
+    let policy =
+        TierTuningPolicy::for_tier(tier, detect_windows_wddm(), host.total_ram_bytes / MIB);
     let free_ram_mb = bytes_to_mb(host.available_ram_bytes);
     let high_ram_pressure = policy.is_high_ram_pressure(predicted_ram_offload_mb, free_ram_mb);
 
@@ -98,14 +95,10 @@ pub fn generate_phase1_candidates(
     seen: &mut HashSet<TuningConfig>,
 ) -> Vec<CandidatePlan> {
     let tier = VramTier::from_vram_bytes(vram.total_bytes);
-    let policy = TierTuningPolicy::for_tier(
-        tier,
-        detect_windows_wddm(),
-        host.total_ram_bytes / MIB,
-    );
+    let policy =
+        TierTuningPolicy::for_tier(tier, detect_windows_wddm(), host.total_ram_bytes / MIB);
 
-    let base_plan =
-        crate::solver::solve_with_options(model, draft, mmproj, vram, host, base_cfg);
+    let base_plan = crate::solver::solve_with_options(model, draft, mmproj, vram, host, base_cfg);
     let baseline = TuningConfig::from_solve_result(&base_plan, base_cfg, host);
     let mut out = Vec::new();
 
@@ -146,8 +139,7 @@ pub fn generate_phase1_candidates(
     };
 
     let safety_bytes = base_cfg.safety_margin_mb.saturating_mul(MIB);
-    let has_extra_vram_headroom =
-        base_plan.memory.headroom_after_load_bytes >= safety_bytes as i64;
+    let has_extra_vram_headroom = base_plan.memory.headroom_after_load_bytes >= safety_bytes as i64;
 
     if model.is_moe() && !model.moe_layer_bytes.is_empty() {
         let total_moe = model.moe_layer_bytes.len() as u32;
@@ -203,14 +195,8 @@ pub fn generate_phase1_candidates(
         if base_plan.host_offload_bytes > 0 && caps.supports_moe_cache {
             let mut hybrid_cfg = base_cfg.clone();
             hybrid_cfg.moe_strategy = MoeStrategy::Hybrid;
-            let hybrid_plan = crate::solver::solve_with_options(
-                model,
-                draft,
-                mmproj,
-                vram,
-                host,
-                &hybrid_cfg,
-            );
+            let hybrid_plan =
+                crate::solver::solve_with_options(model, draft, mmproj, vram, host, &hybrid_cfg);
             if hybrid_plan.moe_cache_mib.is_some() {
                 let c = TuningConfig::from_solve_result(&hybrid_plan, &hybrid_cfg, host);
                 push_if_new(&mut out, seen, "moe=hybrid".to_string(), c);
@@ -221,14 +207,8 @@ pub fn generate_phase1_candidates(
             {
                 let mut dyn_cfg = base_cfg.clone();
                 dyn_cfg.moe_strategy = MoeStrategy::DynamicCache;
-                let dyn_plan = crate::solver::solve_with_options(
-                    model,
-                    draft,
-                    mmproj,
-                    vram,
-                    host,
-                    &dyn_cfg,
-                );
+                let dyn_plan =
+                    crate::solver::solve_with_options(model, draft, mmproj, vram, host, &dyn_cfg);
                 if dyn_plan.moe_cache_mib.is_some() {
                     let c = TuningConfig::from_solve_result(&dyn_plan, &dyn_cfg, host);
                     push_if_new(&mut out, seen, "moe=dynamic_cache".to_string(), c);
@@ -243,8 +223,12 @@ pub fn generate_phase1_candidates(
 
         // 4. High-end focus: f16 KV check when headroom permits.
         if policy.focus_mtp_and_all_gpu && baseline.kv_cache_k != KvCacheType::F16 {
-            let f16_kv =
-                kv_cache_bytes(model, KvCacheType::F16, base_plan.ctx_size, base_plan.parallel);
+            let f16_kv = kv_cache_bytes(
+                model,
+                KvCacheType::F16,
+                base_plan.ctx_size,
+                base_plan.parallel,
+            );
             let extra = f16_kv.saturating_sub(base_plan.memory.kv_cache_bytes);
             if (extra as i64) <= base_plan.memory.headroom_after_load_bytes {
                 let mut c = baseline.clone();
@@ -254,8 +238,8 @@ pub fn generate_phase1_candidates(
             }
         }
 
-        // 5. MTP speculative decoding.
-        if caps.supports_mtp {
+        // 5. MTP speculative decoding (only if the model actually contains MTP tensors).
+        if caps.supports_mtp && model.has_mtp {
             let allow_mtp_trial = cpu_moe == 0
                 || policy.focus_mtp_and_all_gpu
                 || (matches!(budget, TuningBudget::Deep) && has_extra_vram_headroom);
@@ -280,12 +264,7 @@ pub fn generate_phase1_candidates(
                     crate::solver::solve_with_options(model, draft, mmproj, vram, host, &q4_cfg);
                 if q4_plan.ngl > base_plan.ngl || policy.prioritize_q4_kv {
                     let c = TuningConfig::from_solve_result(&q4_plan, &q4_cfg, host);
-                    push_if_new(
-                        out,
-                        seen,
-                        format!("kv=q4_0/q4_0 (ngl={})", q4_plan.ngl),
-                        c,
-                    );
+                    push_if_new(out, seen, format!("kv=q4_0/q4_0 (ngl={})", q4_plan.ngl), c);
                 }
             }
         };
@@ -304,9 +283,9 @@ pub fn generate_phase1_candidates(
             for &delta in &policy.dense_ngl_offsets {
                 if delta > 0 {
                     if has_extra_vram_headroom && gpu_layers < total_layers {
-                        let next_ngl =
-                            (i64::from(gpu_layers) + i64::from(delta)).clamp(0, i64::from(total_layers))
-                                as u32;
+                        let next_ngl = (i64::from(gpu_layers) + i64::from(delta))
+                            .clamp(0, i64::from(total_layers))
+                            as u32;
                         if next_ngl != gpu_layers {
                             targets.push((next_ngl, format!("ngl={next_ngl}")));
                         }
@@ -335,8 +314,12 @@ pub fn generate_phase1_candidates(
         // KV cache alternatives.
         let kv_cur = baseline.kv_cache_k;
         if kv_cur != KvCacheType::F16 {
-            let f16_kv =
-                kv_cache_bytes(model, KvCacheType::F16, base_plan.ctx_size, base_plan.parallel);
+            let f16_kv = kv_cache_bytes(
+                model,
+                KvCacheType::F16,
+                base_plan.ctx_size,
+                base_plan.parallel,
+            );
             let cur_kv = base_plan.memory.kv_cache_bytes;
             let extra = f16_kv.saturating_sub(cur_kv);
             if (extra as i64) <= base_plan.memory.headroom_after_load_bytes {
@@ -351,9 +334,7 @@ pub fn generate_phase1_candidates(
         }
 
         // Flash Attention toggle (Deep always, Quick only for AllGpu or older GPUs CC < 8.0).
-        let is_old_gpu = vram
-            .compute_capability
-            .is_some_and(|(major, _)| major < 8);
+        let is_old_gpu = vram.compute_capability.is_some_and(|(major, _)| major < 8);
         let try_fa_toggle = matches!(budget, TuningBudget::Deep)
             || matches!(base_plan.strategy, OffloadStrategy::AllGpu)
             || is_old_gpu;
@@ -387,11 +368,8 @@ pub fn generate_phase2_candidates(
     seen: &mut HashSet<TuningConfig>,
 ) -> Vec<CandidatePlan> {
     let tier = VramTier::from_vram_bytes(vram.total_bytes);
-    let policy = TierTuningPolicy::for_tier(
-        tier,
-        detect_windows_wddm(),
-        host.total_ram_bytes / MIB,
-    );
+    let policy =
+        TierTuningPolicy::for_tier(tier, detect_windows_wddm(), host.total_ram_bytes / MIB);
 
     let mut out = Vec::new();
     let phys = host.physical_cores.max(1);

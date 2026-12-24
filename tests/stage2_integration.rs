@@ -162,7 +162,10 @@ struct MockBackendRunner {
 
 #[async_trait]
 impl BackendRunner for MockBackendRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         if !self.start_delay.is_zero() {
             tokio::time::sleep(self.start_delay).await;
         }
@@ -477,7 +480,9 @@ async fn sse_streams_incrementally_and_holds_model_lease_until_end() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
-        resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        resp.headers()
+            .get(CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-cache")
     );
 
@@ -667,7 +672,10 @@ async fn early_sse_disconnect_releases_lease_and_cancels_upstream() {
     let mut stream = resp.bytes_stream();
     let first = stream.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&first).contains("\"chunk\":1"));
-    assert_eq!(h.supervisor.active_state().await.unwrap().active_requests, 1);
+    assert_eq!(
+        h.supervisor.active_state().await.unwrap().active_requests,
+        1
+    );
 
     // Client disconnects early by dropping the response stream before chunk 2.
     drop(stream);

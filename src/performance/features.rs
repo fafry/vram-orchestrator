@@ -135,8 +135,9 @@ impl PerfFeatures {
         }
     }
 
-    /// Compact normalized 10-element feature slice for Ridge regression (avoids overfitting on small datasets).
-    pub fn to_regression_vec(&self) -> [f64; 10] {
+    /// Compact normalized 13-element feature slice for Ridge regression.
+    /// Includes `is_dynamic_moe`, `flash_attn`, and `enable_mtp` signals.
+    pub fn to_regression_vec(&self) -> [f64; 13] {
         [
             (self.total_vram_gb / 24.0).clamp(0.0, 4.0),
             (self.model_size_gb_log / 4.0).clamp(0.0, 2.0),
@@ -145,9 +146,12 @@ impl PerfFeatures {
             self.vram_utilization_ratio.clamp(0.0, 2.0),
             self.ram_offload_ratio.clamp(0.0, 4.0),
             self.is_hybrid_moe.clamp(0.0, 1.0),
+            self.is_dynamic_moe.clamp(0.0, 1.0),
             self.kv_bits_norm.clamp(0.0, 1.0),
+            self.flash_attn.clamp(0.0, 1.0),
             self.batch_log2_norm.clamp(0.0, 1.5),
             self.threads_ratio.clamp(0.0, 2.0),
+            self.enable_mtp.clamp(0.0, 1.0),
         ]
     }
 }
@@ -169,8 +173,8 @@ pub fn compute_gpu_offload_ratio(
 ) -> f64 {
     if model.is_moe() && plan.total_moe_layers > 0 {
         let total = f64::from(plan.total_moe_layers);
-        let static_ratio = (f64::from(plan.gpu_moe_layers.min(plan.total_moe_layers)) / total)
-            .clamp(0.0, 1.0);
+        let static_ratio =
+            (f64::from(plan.gpu_moe_layers.min(plan.total_moe_layers)) / total).clamp(0.0, 1.0);
         if let Some(cache_mib) = tuning.moe_cache_mib.or(plan.moe_cache_mib) {
             let total_moe_mib = model.moe_expert_bytes as f64 / MIB as f64;
             if total_moe_mib > 0.0 {

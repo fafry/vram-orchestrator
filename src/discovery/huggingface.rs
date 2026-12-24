@@ -192,7 +192,8 @@ pub fn curated_recommendations(current_tier: VramTier) -> Vec<RecommendedModel> 
             min_vram_tier: VramTier::HighEnd16PlusGb,
             recommended_for_current_tier: false,
             suggested_quants: vec!["IQ4_XS".into(), "Q4_K_M".into()],
-            description: "High-quality 27B multimodal model recommended for 16+ GB GPUs.".to_string(),
+            description: "High-quality 27B multimodal model recommended for 16+ GB GPUs."
+                .to_string(),
         },
         RecommendedModel {
             repo_id: "unsloth/Mistral-Small-3.1-24B-Instruct-2503-GGUF".to_string(),
@@ -479,7 +480,10 @@ impl HfClient {
         }
 
         let encoded_repo = encode_repo_id(repo_id);
-        let url = format!("{}/api/models/{}/tree/main?recursive=true", self.endpoint, encoded_repo);
+        let url = format!(
+            "{}/api/models/{}/tree/main?recursive=true",
+            self.endpoint, encoded_repo
+        );
         debug!(repo = %repo_id, url = %url, "fetching Hugging Face repo tree");
         let resp = self
             .apply_headers(self.api_http.get(&url))
@@ -751,7 +755,10 @@ impl HfClient {
         for (idx, q) in quants.into_iter().enumerate() {
             let mut notes = Vec::new();
             let probed_meta = if to_probe.contains(&idx) {
-                match self.probe_remote_gguf_header(repo_id, &q, mmproj_bytes).await {
+                match self
+                    .probe_remote_gguf_header(repo_id, &q, mmproj_bytes)
+                    .await
+                {
                     Ok(meta) => Some(meta),
                     Err(e) => {
                         warn!(
@@ -776,7 +783,8 @@ impl HfClient {
                         q.total_bytes as f64 / GIB as f64
                     ));
                 }
-                let plan = solve_with_options(&meta, None, None, &vram_info, &host_info, solver_cfg);
+                let plan =
+                    solve_with_options(&meta, None, None, &vram_info, &host_info, solver_cfg);
                 let verdict = compute_fit_verdict(&plan, hw, &policy);
                 let tuning = TuningConfig::from_solve_result(&plan, solver_cfg, &host_info);
                 let pred = perf_model.predict(
@@ -943,7 +951,9 @@ fn scale_split_header_weights(info: &mut GgufModelInfo, total_file_bytes: u64) {
 }
 
 /// Groups raw Hugging Face `.gguf` files into quants (handling split shards) and `mmproj` helpers.
-pub fn group_remote_files(files: Vec<RemoteFileInfo>) -> (Vec<RemoteQuantInfo>, Vec<RemoteFileInfo>) {
+pub fn group_remote_files(
+    files: Vec<RemoteFileInfo>,
+) -> (Vec<RemoteQuantInfo>, Vec<RemoteFileInfo>) {
     let mut mmproj_files = Vec::new();
     let mut split_map: BTreeMap<String, Vec<(u32, RemoteFileInfo)>> = BTreeMap::new();
     let mut single_quants: Vec<RemoteQuantInfo> = Vec::new();

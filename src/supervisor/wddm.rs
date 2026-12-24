@@ -1,7 +1,7 @@
 //! Silent Windows WDDM spillover detector and persistent per-architecture reserve calibration.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -65,6 +65,28 @@ pub fn check_spillover(
     (!reasons.is_empty(), reasons, actual_vram_bytes)
 }
 
+/// Resolves a relative `calibration_file` path against the `config.toml` directory.
+pub fn resolve_calibration_path(configured: &Path, config_dir: Option<&Path>) -> PathBuf {
+    if configured.is_absolute() {
+        configured.to_path_buf()
+    } else if let Some(dir) = config_dir {
+        dir.join(configured)
+    } else {
+        configured.to_path_buf()
+    }
+}
+
+/// Builds a context/preset-scoped key for `baseline_gen_tok_s` so changing context size
+/// or preset never triggers a false speed-drop spillover alert.
+pub fn baseline_key(model_id: &str, preset: Option<&str>, ctx_size: Option<u32>) -> String {
+    match (preset.filter(|s| !s.is_empty()), ctx_size) {
+        (Some(p), Some(c)) => format!("{model_id}@{p}@ctx{c}"),
+        (None, Some(c)) => format!("{model_id}@ctx{c}"),
+        (Some(p), None) => format!("{model_id}@{p}"),
+        (None, None) => model_id.to_string(),
+    }
+}
+
 pub const BASELINE_EMA_ALPHA: f64 = 0.2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -97,11 +119,10 @@ impl CalibrationStore {
         if !p.exists() {
             return Self::default();
         }
-        match std::fs::read_to_string(p)
-            .and_then(|s| {
-                serde_json::from_str::<Self>(&s)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            }) {
+        match std::fs::read_to_string(p).and_then(|s| {
+            serde_json::from_str::<Self>(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }) {
             Ok(store) => {
                 info!(path = %p.display(), entries = store.overrides_mb.len(), "loaded VRAM calibration");
                 store
@@ -117,8 +138,23 @@ impl CalibrationStore {
         self.overrides_mb.get(key).copied().unwrap_or(0)
     }
 
+    pub fn baseline_gen_tok_s_exact(&self, key: &str) -> Option<f64> {
+        self.baseline_gen_tok_s.get(key).copied()
+    }
+
     pub fn baseline_gen_tok_s(&self, model_id: &str) -> Option<f64> {
-        self.baseline_gen_tok_s.get(model_id).copied()
+        if let Some(v) = self.baseline_gen_tok_s.get(model_id).copied() {
+            return Some(v);
+        }
+        if !model_id.contains('@') {
+            let prefix = format!("{model_id}@");
+            return self
+                .baseline_gen_tok_s
+                .iter()
+                .find(|(k, _)| k.starts_with(&prefix))
+                .map(|(_, v)| *v);
+        }
+        None
     }
 
     /// Updates per-model EMA baseline generation speed (`alpha = 0.2`).
@@ -201,6 +237,18 @@ impl CalibrationStore {
         if self.baseline_gen_tok_s.remove(key).is_some() {
             removed_baselines.push(key.to_string());
         }
+        let scoped_prefix = format!("{key}@");
+        let scoped_keys: Vec<String> = self
+            .baseline_gen_tok_s
+            .keys()
+            .filter(|k| k.starts_with(&scoped_prefix))
+            .cloned()
+            .collect();
+        for sk in scoped_keys {
+            if self.baseline_gen_tok_s.remove(&sk).is_some() {
+                removed_baselines.push(sk);
+            }
+        }
 
         if let Some(arch) = arch_key {
             if arch != key {
@@ -249,7 +297,10 @@ impl CalibrationStore {
 
         {
             let mut file = std::fs::File::create(&tmp)?;
-            if let Err(e) = file.write_all(serialized.as_bytes()).and_then(|()| file.sync_all()) {
+            if let Err(e) = file
+                .write_all(serialized.as_bytes())
+                .and_then(|()| file.sync_all())
+            {
                 drop(file);
                 let _ = std::fs::remove_file(&tmp);
                 return Err(e);
@@ -415,7 +466,10 @@ mod tests {
             assert_eq!(store.bump("qwen4exp", &cfg), i * 128);
             store.update_baseline("qwen4", 50.0 + i as f64);
             store.save_atomic(Some(&file));
-            assert!(file.exists(), "target calibration file must exist after overwrite #{i}");
+            assert!(
+                file.exists(),
+                "target calibration file must exist after overwrite #{i}"
+            );
             assert!(!tmp.exists(), "temp file must be removed after rename #{i}");
         }
 

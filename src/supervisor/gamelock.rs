@@ -114,8 +114,7 @@ impl GameLockState {
                 ..
             } => now >= *t,
             Self::ManualLocked {
-                expires_at: None,
-                ..
+                expires_at: None, ..
             } => false,
         }
     }
@@ -296,7 +295,12 @@ impl GameLockState {
     }
 
     /// Enters `ManualLocked` with an optional duration in minutes and optional reason.
-    pub fn enter_manual_lock(&mut self, minutes: Option<u64>, reason: Option<String>, now: Instant) {
+    pub fn enter_manual_lock(
+        &mut self,
+        minutes: Option<u64>,
+        reason: Option<String>,
+        now: Instant,
+    ) {
         let clean_reason = reason
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty());

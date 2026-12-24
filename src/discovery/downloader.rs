@@ -58,11 +58,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
     {
         bail!("invalid filename '{trimmed}': contains unsupported characters");
     }
-    let stem_upper = trimmed
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    let stem_upper = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
     const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -108,11 +104,15 @@ pub fn resolve_safe_target_path(
         let md = fs::symlink_metadata(download_dir)
             .with_context(|| format!("failed stating download_dir '{}'", download_dir.display()))?;
         if md.file_type().is_symlink() {
-            bail!("download_dir must not be a symlink: {}", download_dir.display());
+            bail!(
+                "download_dir must not be a symlink: {}",
+                download_dir.display()
+            );
         }
     } else {
-        fs::create_dir_all(download_dir)
-            .with_context(|| format!("failed creating download_dir '{}'", download_dir.display()))?;
+        fs::create_dir_all(download_dir).with_context(|| {
+            format!("failed creating download_dir '{}'", download_dir.display())
+        })?;
     }
 
     let canon_root = fs::canonicalize(download_dir).with_context(|| {
@@ -130,7 +130,10 @@ pub fn resolve_safe_target_path(
         if cursor.exists() {
             let md = fs::symlink_metadata(&cursor)?;
             if md.file_type().is_symlink() {
-                bail!("refusing to follow symlink inside download_dir: {}", cursor.display());
+                bail!(
+                    "refusing to follow symlink inside download_dir: {}",
+                    cursor.display()
+                );
             }
         }
     }
@@ -152,14 +155,25 @@ pub fn resolve_safe_target_path(
     }
 
     let dest = canon_parent.join(&safe_file);
-    if dest.exists() {
-        if let Ok(md) = fs::symlink_metadata(&dest) {
-            if md.file_type().is_symlink() {
-                bail!("refusing to overwrite symlink '{}'", dest.display());
-            }
-        }
-    }
+    ensure_not_symlink(&dest, "target file")?;
+    let part = part_path_for(&dest);
+    ensure_not_symlink(&part, ".part file")?;
     Ok(dest)
+}
+
+/// Rejects symlinks (without following them) on `path`.
+/// Missing paths are allowed and return `Ok(())`.
+pub fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            if md.file_type().is_symlink() {
+                bail!("refusing to follow symlink {label} '{}'", path.display());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed stating {label} '{}'", path.display())),
+    }
 }
 
 /// Returns free disk space (bytes) available to the current user at `dir` (or its nearest
@@ -609,14 +623,26 @@ impl DownloadManager {
                 let mut remaining = 0u64;
                 for f in &files_clone {
                     let dest = resolve_safe_target_path(&root_clone, &repo_clone, &f.filename)?;
-                    let have = if dest.is_file() {
-                        fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)
-                    } else {
-                        let part = part_path_for(&dest);
-                        if part.is_file() {
-                            fs::metadata(&part).map(|m| m.len()).unwrap_or(0).min(f.size_bytes)
-                        } else {
-                            0
+                    let have = match fs::symlink_metadata(&dest) {
+                        Ok(md) if md.file_type().is_symlink() => {
+                            bail!(
+                                "refusing to follow symlink target file '{}'",
+                                dest.display()
+                            );
+                        }
+                        Ok(md) if md.file_type().is_file() => md.len(),
+                        _ => {
+                            let part = part_path_for(&dest);
+                            match fs::symlink_metadata(&part) {
+                                Ok(pmd) if pmd.file_type().is_symlink() => {
+                                    bail!(
+                                        "refusing to follow symlink .part file '{}'",
+                                        part.display()
+                                    );
+                                }
+                                Ok(pmd) if pmd.file_type().is_file() => pmd.len().min(f.size_bytes),
+                                _ => 0,
+                            }
                         }
                     };
                     existing_total = existing_total.saturating_add(have.min(f.size_bytes));
@@ -666,11 +692,13 @@ impl DownloadManager {
                 Some(file_info.filename.clone()),
             );
 
-            // Check existing completed destination file; re-verify SHA-256 when enabled.
-            let size_matches = dest.is_file()
-                && fs::metadata(&dest)
-                    .map(|m| m.len() == file_info.size_bytes)
-                    .unwrap_or(false);
+            // Check existing completed destination file; reject symlinks and re-verify SHA-256 when enabled.
+            if let Err(e) = ensure_not_symlink(&dest, "target file") {
+                return Err(JobAbort::Failed(format!("{e:#}")));
+            }
+            let size_matches = fs::symlink_metadata(&dest)
+                .map(|m| m.file_type().is_file() && m.len() == file_info.size_bytes)
+                .unwrap_or(false);
             if size_matches {
                 let mut valid = true;
                 if self.verify_sha256 {
@@ -684,12 +712,13 @@ impl DownloadManager {
                             Some(file_info.filename.clone()),
                         );
                         let dest_for_hash = dest.clone();
-                        let actual_hex = tokio::task::spawn_blocking(move || {
-                            compute_sha256_hex(&dest_for_hash)
-                        })
-                        .await
-                        .map_err(|e| JobAbort::Failed(format!("SHA256 task panicked: {e}")))?
-                        .map_err(|e| JobAbort::Failed(format!("SHA256 read error: {e}")))?;
+                        let actual_hex =
+                            tokio::task::spawn_blocking(move || compute_sha256_hex(&dest_for_hash))
+                                .await
+                                .map_err(|e| {
+                                    JobAbort::Failed(format!("SHA256 task panicked: {e}"))
+                                })?
+                                .map_err(|e| JobAbort::Failed(format!("SHA256 read error: {e}")))?;
                         if !actual_hex.eq_ignore_ascii_case(&expected_oid) {
                             warn!(
                                 file = %file_info.filename,
@@ -714,10 +743,12 @@ impl DownloadManager {
             }
 
             let part = part_path_for(&dest);
-            let mut existing = if part.is_file() {
-                fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
-            } else {
-                0
+            if let Err(e) = ensure_not_symlink(&part, ".part file") {
+                return Err(JobAbort::Failed(format!("{e:#}")));
+            }
+            let mut existing = match fs::symlink_metadata(&part) {
+                Ok(md) if md.file_type().is_file() => md.len(),
+                _ => 0,
             };
 
             if existing > file_info.size_bytes {
@@ -759,7 +790,10 @@ impl DownloadManager {
                     };
 
                     let status = resp.status();
-                    if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 && !restarted_from_zero {
+                    if status == StatusCode::RANGE_NOT_SATISFIABLE
+                        && existing > 0
+                        && !restarted_from_zero
+                    {
                         warn!(
                             file = %file_info.filename,
                             existing,
@@ -850,7 +884,10 @@ impl DownloadManager {
                             break;
                         };
                         let chunk = chunk_res.map_err(|e| {
-                            JobAbort::Failed(format!("stream error for '{}': {e}", file_info.filename))
+                            JobAbort::Failed(format!(
+                                "stream error for '{}': {e}",
+                                file_info.filename
+                            ))
                         })?;
                         let next_total = file_done.saturating_add(chunk.len() as u64);
                         if next_total > file_info.size_bytes {
@@ -862,7 +899,10 @@ impl DownloadManager {
                             )));
                         }
                         out.write_all(&chunk).await.map_err(|e| {
-                            JobAbort::Failed(format!("disk write failed for '{}': {e}", part.display()))
+                            JobAbort::Failed(format!(
+                                "disk write failed for '{}': {e}",
+                                part.display()
+                            ))
                         })?;
                         file_done = next_total;
 
@@ -918,10 +958,11 @@ impl DownloadManager {
                         Some(file_info.filename.clone()),
                     );
                     let part_for_hash = part.clone();
-                    let actual_hex = tokio::task::spawn_blocking(move || compute_sha256_hex(&part_for_hash))
-                        .await
-                        .map_err(|e| JobAbort::Failed(format!("SHA256 task panicked: {e}")))?
-                        .map_err(|e| JobAbort::Failed(format!("SHA256 read error: {e}")))?;
+                    let actual_hex =
+                        tokio::task::spawn_blocking(move || compute_sha256_hex(&part_for_hash))
+                            .await
+                            .map_err(|e| JobAbort::Failed(format!("SHA256 task panicked: {e}")))?
+                            .map_err(|e| JobAbort::Failed(format!("SHA256 read error: {e}")))?;
                     if !actual_hex.eq_ignore_ascii_case(&expected_oid) {
                         let _ = fs::remove_file(&part);
                         return Err(JobAbort::Failed(format!(

@@ -44,7 +44,9 @@ use vram_orchestrator::discovery::{
 use vram_orchestrator::gguf::{GgufModelInfo, LayerFootprint};
 use vram_orchestrator::hardware::HardwareProfile;
 use vram_orchestrator::host::{HostTelemetry, MockHostTelemetry};
-use vram_orchestrator::performance::{compute_oom_risk, PerfFeatures, PerformanceModel, QueryContext};
+use vram_orchestrator::performance::{
+    compute_oom_risk, PerfFeatures, PerformanceModel, QueryContext,
+};
 use vram_orchestrator::proxy::{build_router, ProxyState};
 use vram_orchestrator::solver::{
     kv_cache_bytes_with_batch, solve_with_capabilities, solve_with_host, solve_with_options,
@@ -254,7 +256,10 @@ impl RunningBackend for NoopRunningBackend {
 struct NoopRunner;
 #[async_trait]
 impl BackendRunner for NoopRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, vram_orchestrator::supervisor::SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, vram_orchestrator::supervisor::SupervisorError> {
         Ok(Box::new(NoopRunningBackend {
             base_url: format!("http://127.0.0.1:{}", spec.port),
             port: spec.port,
@@ -344,7 +349,11 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for Host: evil.com on {uri}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for Host: evil.com on {uri}"
+        );
     }
 
     // Valid loopback Host headers are allowed
@@ -359,11 +368,18 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "expected 200 for Host: {host}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 for Host: {host}"
+        );
     }
 
     // X-Forwarded-For and Forwarded rejected on /admin/*
-    for (hdr, val) in [("x-forwarded-for", "10.0.0.5"), ("forwarded", "for=10.0.0.5")] {
+    for (hdr, val) in [
+        ("x-forwarded-for", "10.0.0.5"),
+        ("forwarded", "for=10.0.0.5"),
+    ] {
         let resp = app
             .clone()
             .oneshot(
@@ -375,7 +391,11 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for {hdr}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {hdr}"
+        );
     }
 
     // CSRF: Sec-Fetch-Site: cross-site rejected on POST /admin/*
@@ -406,7 +426,11 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "expected 403 for foreign Origin on {uri}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for foreign Origin on {uri}"
+        );
     }
 
     // CSRF: wrong port loopback Origin rejected when Host specifies port
@@ -449,10 +473,23 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let h = resp.headers();
-    assert_eq!(h.get("x-frame-options").and_then(|v| v.to_str().ok()), Some("DENY"));
-    assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
-    assert_eq!(h.get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
-    let csp = h.get("content-security-policy").and_then(|v| v.to_str().ok()).unwrap();
+    assert_eq!(
+        h.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        h.get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        h.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let csp = h
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
     assert!(csp.contains("default-src 'self'"));
     assert!(csp.contains("'unsafe-inline'"));
     assert!(csp.contains("frame-ancestors 'none'"));
@@ -465,12 +502,24 @@ async fn http_security_blocks_dns_rebinding_forwarded_headers_csrf_and_sets_csp(
 #[test]
 fn nvml_merges_graphics_and_compute_processes_dedup_max_mem() {
     let graphics = vec![
-        GpuProcess { pid: 100, used_memory_bytes: Some(200 * MIB) },
-        GpuProcess { pid: 200, used_memory_bytes: Some(300 * MIB) },
+        GpuProcess {
+            pid: 100,
+            used_memory_bytes: Some(200 * MIB),
+        },
+        GpuProcess {
+            pid: 200,
+            used_memory_bytes: Some(300 * MIB),
+        },
     ];
     let compute = vec![
-        GpuProcess { pid: 200, used_memory_bytes: Some(900 * MIB) }, // same PID, larger mem
-        GpuProcess { pid: 300, used_memory_bytes: Some(4500 * MIB) }, // PyTorch / Ollama
+        GpuProcess {
+            pid: 200,
+            used_memory_bytes: Some(900 * MIB),
+        }, // same PID, larger mem
+        GpuProcess {
+            pid: 300,
+            used_memory_bytes: Some(4500 * MIB),
+        }, // PyTorch / Ollama
     ];
     let merged = merge_gpu_processes_detailed(&graphics, &compute);
     assert_eq!(merged.len(), 3);
@@ -493,16 +542,30 @@ async fn child_log_reader_survives_invalid_utf8_and_caps_line_length() {
     let mut reader = BufReader::new(&raw[..]);
     let mut buf = Vec::new();
 
-    let l1 = read_lossy_line(&mut reader, &mut buf).await.unwrap().unwrap();
+    let l1 = read_lossy_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(l1.starts_with("hello "));
-    let l2 = read_lossy_line(&mut reader, &mut buf).await.unwrap().unwrap();
+    let l2 = read_lossy_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(l2, "second line");
-    let l3 = read_lossy_line(&mut reader, &mut buf).await.unwrap().unwrap();
+    let l3 = read_lossy_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(l3.ends_with("...[truncated]"));
     assert!(l3.len() <= 64 * 1024 + 32);
-    assert!(read_lossy_line(&mut reader, &mut buf).await.unwrap().is_none());
+    assert!(read_lossy_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .is_none());
 
-    assert!(!stderr_line_is_warning("llama_model_loader: loaded meta data with 24 key-value pairs"));
+    assert!(!stderr_line_is_warning(
+        "llama_model_loader: loaded meta data with 24 key-value pairs"
+    ));
     assert!(stderr_line_is_warning("CUDA error: out of memory"));
     assert!(stderr_line_is_warning("WARN: low VRAM headroom"));
 }
@@ -532,7 +595,9 @@ async fn auto_yield_excludes_own_backend_exe_during_loading_phase() {
     let mut names = HashMap::new();
     names.insert(5555, "llama-server.exe".to_string());
     let vram = Arc::new(MockProcessVram {
-        info: MockVramProvider::from_mb("RTX 3080 Ti", 12288, 200).query_gpu(0).unwrap(),
+        info: MockVramProvider::from_mb("RTX 3080 Ti", 12288, 200)
+            .query_gpu(0)
+            .unwrap(),
         procs: vec![GpuProcess {
             pid: 5555,
             used_memory_bytes: Some(8000 * MIB),
@@ -579,8 +644,14 @@ fn solver_v2_swa_kv_is_much_smaller_than_full_ctx_kv() {
     let swa_bytes = kv_cache_bytes_with_batch(&swa_all, KvCacheType::Q8_0, 65536, 1, 512);
     let gemma2_bytes = kv_cache_bytes_with_batch(&swa_gemma2, KvCacheType::Q8_0, 65536, 1, 512);
 
-    assert!(swa_bytes * 10 < full_bytes, "expected >10x KV reduction for all-SWA model");
-    assert!(gemma2_bytes > swa_bytes && gemma2_bytes < full_bytes, "expected alternating SWA/full KV between all-SWA and full");
+    assert!(
+        swa_bytes * 10 < full_bytes,
+        "expected >10x KV reduction for all-SWA model"
+    );
+    assert!(
+        gemma2_bytes > swa_bytes && gemma2_bytes < full_bytes,
+        "expected alternating SWA/full KV between all-SWA and full"
+    );
 }
 
 #[test]
@@ -589,7 +660,9 @@ fn solver_v2_accounts_mtp_blk40_on_cpu_when_disabled_and_reserves_in_all_gpu() {
     let host = MockHostTelemetry::from_mb(32768, 24000, 6, 12).query_host();
 
     // Case A: MTP disabled -> blk.40 goes to -ot CPU and weights_gpu + weights_cpu == total_weights
-    let vram_small = MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10500).query_gpu(0).unwrap();
+    let vram_small = MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10500)
+        .query_gpu(0)
+        .unwrap();
     let cfg_off = SolverConfig {
         enable_mtp: EnableMtpMode::Off,
         moe_strategy: MoeStrategy::StaticPartial,
@@ -600,7 +673,10 @@ fn solver_v2_accounts_mtp_blk40_on_cpu_when_disabled_and_reserves_in_all_gpu() {
     let r_off = solve_with_host(&model, None, &vram_small, &host, &cfg_off);
     assert!(!r_off.mtp_enabled);
     assert!(
-        r_off.override_tensors.iter().any(|r| r.contains("40") && r.contains("=CPU")),
+        r_off
+            .override_tensors
+            .iter()
+            .any(|r| r.contains("40") && r.contains("=CPU")),
         "expected blk.40 CPU override, got {:?}",
         r_off.override_tensors
     );
@@ -611,7 +687,9 @@ fn solver_v2_accounts_mtp_blk40_on_cpu_when_disabled_and_reserves_in_all_gpu() {
     );
 
     // Case B: AllGpu with MTP enabled vs disabled includes MTP_EXTRA_RESERVE_BYTES
-    let vram_big = MockVramProvider::from_mb("RTX 4090", 24576, 22000).query_gpu(0).unwrap();
+    let vram_big = MockVramProvider::from_mb("RTX 4090", 24576, 22000)
+        .query_gpu(0)
+        .unwrap();
     let cfg_on = SolverConfig {
         enable_mtp: EnableMtpMode::On,
         target_context: 16384,
@@ -627,7 +705,8 @@ fn solver_v2_accounts_mtp_blk40_on_cpu_when_disabled_and_reserves_in_all_gpu() {
     assert_eq!(r_on.strategy, OffloadStrategy::AllGpu);
     assert!(r_on.mtp_enabled);
     assert!(
-        r_on.memory.compute_buffer_bytes >= r_all_off.memory.compute_buffer_bytes + MTP_EXTRA_RESERVE_BYTES,
+        r_on.memory.compute_buffer_bytes
+            >= r_all_off.memory.compute_buffer_bytes + MTP_EXTRA_RESERVE_BYTES,
         "AllGpu must include MTP_EXTRA_RESERVE_BYTES when mtp_enabled=true"
     );
     assert_eq!(
@@ -643,7 +722,9 @@ fn solver_v2_draft_ngld_999_draft_kv_flags_and_kv_unified() {
     draft.path = PathBuf::from("draft.gguf");
     draft.total_weights_bytes = 256 * MIB;
 
-    let vram = MockVramProvider::from_mb("RTX 4090", 24576, 22000).query_gpu(0).unwrap();
+    let vram = MockVramProvider::from_mb("RTX 4090", 24576, 22000)
+        .query_gpu(0)
+        .unwrap();
     let host = MockHostTelemetry::from_mb(32768, 24000, 6, 12).query_host();
     let cfg = SolverConfig {
         target_context: 16384,
@@ -685,8 +766,14 @@ fn solver_v2_draft_ngld_999_draft_kv_flags_and_kv_unified() {
         },
     );
     assert!(with_caps.args.windows(2).any(|w| w == ["-ngld", "999"]));
-    assert!(with_caps.args.windows(2).any(|w| w == ["--cache-type-k-draft", "q8_0"]));
-    assert!(with_caps.args.windows(2).any(|w| w == ["--cache-type-v-draft", "q8_0"]));
+    assert!(with_caps
+        .args
+        .windows(2)
+        .any(|w| w == ["--cache-type-k-draft", "q8_0"]));
+    assert!(with_caps
+        .args
+        .windows(2)
+        .any(|w| w == ["--cache-type-v-draft", "q8_0"]));
     assert!(with_caps.args.iter().any(|a| a == "--kv-unified"));
     assert!(with_caps.memory.kv_cache_bytes * 2 == no_caps.memory.kv_cache_bytes);
     assert!(with_caps.memory.draft_model_bytes < no_caps.memory.draft_model_bytes);
@@ -720,9 +807,26 @@ fn performance_model_ignores_legacy_peak_vram_and_filters_outliers() {
     let hw = HardwareProfile::collect(&vram, &host_tel, None);
     let model = make_moe_with_mtp(None, "qwen4exp");
     let cfg = SolverConfig::default();
-    let plan = solve_with_options(&model, None, None, &vram.query_gpu(0).unwrap(), &host_tel.query_host(), &cfg);
+    let plan = solve_with_options(
+        &model,
+        None,
+        None,
+        &vram.query_gpu(0).unwrap(),
+        &host_tel.query_host(),
+        &cfg,
+    );
     let tuning = TuningConfig::from_solve_result(&plan, &cfg, &host_tel.query_host());
-    let key = ProfileKey::build(&hw, Some("b1000".into()), "qwen4-test", &model, 10_000_000_000, plan.ctx_size, false, 0, false);
+    let key = ProfileKey::build(
+        &hw,
+        Some("b1000".into()),
+        "qwen4-test",
+        &model,
+        10_000_000_000,
+        plan.ctx_size,
+        false,
+        0,
+        false,
+    );
     let feat = PerfFeatures::extract(&hw, &model, 10_000_000_000, &tuning, &plan);
 
     // 4 healthy runs at ~42 tok/s with legacy peak_vram_mb (+1206 MiB above pred, NO vram_delta_mb)
@@ -761,8 +865,19 @@ fn performance_model_ignores_legacy_peak_vram_and_filters_outliers() {
         });
     }
 
-    let pred = PerformanceModel::new().predict(&hw, &model, "qwen4-test", 10_000_000_000, &tuning, &plan, &history);
-    assert_eq!(pred.vram_correction_mb, 0.0, "legacy peak_vram_mb without vram_delta_mb must yield 0 MiB correction");
+    let pred = PerformanceModel::new().predict(
+        &hw,
+        &model,
+        "qwen4-test",
+        10_000_000_000,
+        &tuning,
+        &plan,
+        &history,
+    );
+    assert_eq!(
+        pred.vram_correction_mb, 0.0,
+        "legacy peak_vram_mb without vram_delta_mb must yield 0 MiB correction"
+    );
     assert!(
         pred.predicted_decode_tps > 38.0 && pred.predicted_decode_tps < 46.0,
         "outlier 8.48 tok/s must not pull prediction down; got {}",
@@ -795,7 +910,8 @@ fn benchmark_detects_wddm_spillover_and_ram_thrashing() {
         max_danger_floor_streak: 3,
         foreign_processes: Vec::new(),
     };
-    let res = aggregate_samples_with_debounce(sample, Some(1000.0), baseline, peak, dummy_env(9500.0), 2);
+    let res =
+        aggregate_samples_with_debounce(sample, Some(1000.0), baseline, peak, dummy_env(9500.0), 2);
     assert!(!res.successful);
     assert_eq!(res.failure_reason, Some(BenchmarkFailure::WddmSpillover));
     assert!(res.ram_thrashing_warning);
@@ -828,7 +944,10 @@ async fn resource_monitor_guard_stops_polling_on_drop() {
     let c_after_drop = counter.load(Ordering::Acquire);
     tokio::time::sleep(Duration::from_millis(120)).await;
     let c_later = counter.load(Ordering::Acquire);
-    assert_eq!(c_after_drop, c_later, "monitor must stop polling after guard is dropped");
+    assert_eq!(
+        c_after_drop, c_later,
+        "monitor must stop polling after guard is dropped"
+    );
 }
 
 #[test]
@@ -841,10 +960,27 @@ fn compute_oom_risk_ignores_heavier_incompatible_strategy_failure() {
         moe_strategy: MoeStrategy::StaticPartial,
         ..Default::default()
     };
-    let plan = solve_with_options(&model, None, None, &vram.query_gpu(0).unwrap(), &host.query_host(), &cfg);
+    let plan = solve_with_options(
+        &model,
+        None,
+        None,
+        &vram.query_gpu(0).unwrap(),
+        &host.query_host(),
+        &cfg,
+    );
     let static_tuning = TuningConfig::from_solve_result(&plan, &cfg, &host.query_host());
     let feat = PerfFeatures::extract(&hw, &model, 10_000_000_000, &static_tuning, &plan);
-    let key = ProfileKey::build(&hw, Some("b1000".into()), "qwen4", &model, 10_000_000_000, plan.ctx_size, false, 0, false);
+    let key = ProfileKey::build(
+        &hw,
+        Some("b1000".into()),
+        "qwen4",
+        &model,
+        10_000_000_000,
+        plan.ctx_size,
+        false,
+        0,
+        false,
+    );
 
     let mut dyn_tuning = static_tuning.clone();
     dyn_tuning.moe_strategy = Some(MoeStrategy::DynamicCache);
@@ -899,7 +1035,10 @@ fn compute_oom_risk_ignores_heavier_incompatible_strategy_failure() {
     };
     let policy = TierTuningPolicy::for_tier(hw.primary_vram_tier(), true, 32768);
     let (risk, _) = compute_oom_risk(&q, &history, policy.max_safe_vram_ratio);
-    assert!(risk < 0.5, "lighter StaticPartial must not inherit 0.95 OOM risk from DynamicCache; got {risk}");
+    assert!(
+        risk < 0.5,
+        "lighter StaticPartial must not inherit 0.95 OOM risk from DynamicCache; got {risk}"
+    );
 }
 
 // ===========================================================================
@@ -925,7 +1064,10 @@ fn hf_client_rejects_ssrf_and_scopes_token_to_official_endpoint() {
             hf_endpoint: bad.to_string(),
             ..Default::default()
         };
-        assert!(HfClient::from_config(&cfg).is_err(), "expected SSRF rejection for {bad}");
+        assert!(
+            HfClient::from_config(&cfg).is_err(),
+            "expected SSRF rejection for {bad}"
+        );
     }
 
     let official = HfClient::from_config(&DiscoveryConfig::default()).unwrap();
@@ -968,14 +1110,16 @@ async fn inspect_repo_sorts_quants_before_probing() {
         )
         .route(
             "/{org}/{repo}/resolve/main/{file}",
-            get(move |AxumPath((_o, _r, file)): AxumPath<(String, String, String)>| {
-                let p = Arc::clone(&probed_srv);
-                let g = Arc::clone(&gguf_srv);
-                async move {
-                    p.lock().unwrap().push(file);
-                    (StatusCode::PARTIAL_CONTENT, g.as_ref().clone()).into_response()
-                }
-            }),
+            get(
+                move |AxumPath((_o, _r, file)): AxumPath<(String, String, String)>| {
+                    let p = Arc::clone(&probed_srv);
+                    let g = Arc::clone(&gguf_srv);
+                    async move {
+                        p.lock().unwrap().push(file);
+                        (StatusCode::PARTIAL_CONTENT, g.as_ref().clone()).into_response()
+                    }
+                },
+            ),
         );
     let (base_url, handle) = spawn_mock_server(app).await;
     let hf = HfClient::from_config_insecure_local(&DiscoveryConfig {
@@ -987,10 +1131,21 @@ async fn inspect_repo_sorts_quants_before_probing() {
     let host = MockHostTelemetry::from_mb(16384, 12000, 6, 12);
     let hw = HardwareProfile::collect(&vram, &host, None);
 
-    let res = hf.inspect_repo("org/repo", 1, &hw, &SolverConfig::default(), &[]).await.unwrap();
+    let res = hf
+        .inspect_repo("org/repo", 1, &hw, &SolverConfig::default(), &[])
+        .await
+        .unwrap();
     let probed = probed_files.lock().unwrap().clone();
-    assert_eq!(probed, vec!["MidModel-Q4_K_M.gguf"], "must probe highest-priority quant Q4_K_M after sorting");
-    let q4 = res.quants.iter().find(|q| q.quant_name == "Q4_K_M").unwrap();
+    assert_eq!(
+        probed,
+        vec!["MidModel-Q4_K_M.gguf"],
+        "must probe highest-priority quant Q4_K_M after sorting"
+    );
+    let q4 = res
+        .quants
+        .iter()
+        .find(|q| q.quant_name == "Q4_K_M")
+        .unwrap();
     assert!(q4.header_probed);
     handle.abort();
 }
@@ -1021,7 +1176,10 @@ fn local_scan_disambiguates_colliding_slugs() {
         &host.query_host(),
         &mut cache,
     );
-    assert_eq!(summary.discovered_models, 2, "both colliding models must be kept");
+    assert_eq!(
+        summary.discovered_models, 2,
+        "both colliding models must be kept"
+    );
     assert_eq!(entries.len(), 2);
     assert_ne!(entries[0].profile.id, entries[1].profile.id);
 }
@@ -1048,25 +1206,32 @@ async fn downloader_rechecks_sha256_on_final_and_restarts_on_416() {
 
     let app = Router::new().route(
         "/{org}/{repo}/resolve/main/{file}",
-        get(move |AxumPath((_o, _r, file)): AxumPath<(String, String, String)>, headers: HeaderMap| {
-            let f1 = Arc::clone(&f1);
-            let f2 = Arc::clone(&f2);
-            let p_srv = Arc::clone(&p_srv);
-            async move {
-                if file == "Final.gguf" {
-                    f1.store(true, Ordering::Release);
-                    return (StatusCode::OK, p_srv.as_ref().clone()).into_response();
-                }
-                if file == "Retry416.gguf" {
-                    if headers.contains_key(RANGE) {
-                        return (StatusCode::RANGE_NOT_SATISFIABLE, [(CONTENT_RANGE, "bytes */1024")]).into_response();
+        get(
+            move |AxumPath((_o, _r, file)): AxumPath<(String, String, String)>,
+                  headers: HeaderMap| {
+                let f1 = Arc::clone(&f1);
+                let f2 = Arc::clone(&f2);
+                let p_srv = Arc::clone(&p_srv);
+                async move {
+                    if file == "Final.gguf" {
+                        f1.store(true, Ordering::Release);
+                        return (StatusCode::OK, p_srv.as_ref().clone()).into_response();
                     }
-                    f2.store(true, Ordering::Release);
-                    return (StatusCode::OK, p_srv.as_ref().clone()).into_response();
+                    if file == "Retry416.gguf" {
+                        if headers.contains_key(RANGE) {
+                            return (
+                                StatusCode::RANGE_NOT_SATISFIABLE,
+                                [(CONTENT_RANGE, "bytes */1024")],
+                            )
+                                .into_response();
+                        }
+                        f2.store(true, Ordering::Release);
+                        return (StatusCode::OK, p_srv.as_ref().clone()).into_response();
+                    }
+                    StatusCode::NOT_FOUND.into_response()
                 }
-                StatusCode::NOT_FOUND.into_response()
-            }
-        }),
+            },
+        ),
     );
 
     let (base_url, handle) = spawn_mock_server(app).await;
@@ -1111,15 +1276,26 @@ async fn downloader_rechecks_sha256_on_final_and_restarts_on_416() {
     loop {
         let cur = mgr.get_job(&job.id).unwrap();
         if !cur.status.is_active() {
-            assert_eq!(cur.status, DownloadStatus::Completed, "status: {:?}", cur.status);
+            assert_eq!(
+                cur.status,
+                DownloadStatus::Completed,
+                "status: {:?}",
+                cur.status
+            );
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "download timed out");
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
-    assert!(saw_final_redl.load(Ordering::Acquire), "corrupt already_final file must be re-downloaded");
-    assert!(saw_416_restart.load(Ordering::Acquire), "416 must trigger clean restart from byte 0");
+    assert!(
+        saw_final_redl.load(Ordering::Acquire),
+        "corrupt already_final file must be re-downloaded"
+    );
+    assert!(
+        saw_416_restart.load(Ordering::Acquire),
+        "416 must trigger clean restart from byte 0"
+    );
     assert_eq!(fs::read(sub.join("Final.gguf")).unwrap(), *payload);
     assert_eq!(fs::read(sub.join("Retry416.gguf")).unwrap(), *payload);
     handle.abort();
@@ -1140,7 +1316,11 @@ async fn profile_store_quarantines_corrupt_json_and_leaves_no_tmp() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".corrupt.") && n.ends_with(".bak"))
         .collect();
-    assert_eq!(bak_files.len(), 1, "corrupt store must be quarantined to .corrupt.*.bak");
+    assert_eq!(
+        bak_files.len(),
+        1,
+        "corrupt store must be quarantined to .corrupt.*.bak"
+    );
 
     store.save_async().await;
     assert!(store_path.exists());
@@ -1150,5 +1330,8 @@ async fn profile_store_quarantines_corrupt_json_and_leaves_no_tmp() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".tmp."))
         .collect();
-    assert!(leftover_tmp.is_empty(), "unique temp files must be cleaned up after rename");
+    assert!(
+        leftover_tmp.is_empty(),
+        "unique temp files must be cleaned up after rename"
+    );
 }

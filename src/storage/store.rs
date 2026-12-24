@@ -86,7 +86,10 @@ impl ProfileStore {
                                 (migrated, false)
                             }
                             Err(e) => {
-                                quarantine_corrupt_file(p, &format!("failed to migrate v0 store: {e}"));
+                                quarantine_corrupt_file(
+                                    p,
+                                    &format!("failed to migrate v0 store: {e}"),
+                                );
                                 (ProfileStoreFile::default(), false)
                             }
                         }
@@ -102,7 +105,10 @@ impl ProfileStore {
                                 (migrated, false)
                             }
                             Err(e) => {
-                                quarantine_corrupt_file(p, &format!("failed to migrate v1 store: {e}"));
+                                quarantine_corrupt_file(
+                                    p,
+                                    &format!("failed to migrate v1 store: {e}"),
+                                );
                                 (ProfileStoreFile::default(), false)
                             }
                         }
@@ -118,7 +124,10 @@ impl ProfileStore {
                                 (parsed, false)
                             }
                             Err(e) => {
-                                quarantine_corrupt_file(p, &format!("failed to deserialize v2 store: {e}"));
+                                quarantine_corrupt_file(
+                                    p,
+                                    &format!("failed to deserialize v2 store: {e}"),
+                                );
                                 (ProfileStoreFile::default(), false)
                             }
                         }

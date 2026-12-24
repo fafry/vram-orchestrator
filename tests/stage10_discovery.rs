@@ -182,8 +182,16 @@ fn local_scanner_groups_shards_detects_incomplete_attaches_mmproj_and_caches() {
     let s1 = build_minimal_gguf("qwen3", "Qwen3-Split", 4, 256);
     let s2 = build_minimal_gguf("qwen3", "Qwen3-Split", 2, 128);
     let mmproj = build_minimal_gguf("clip", "mmproj-qwen3", 1, 64);
-    fs::write(split_dir.join("Qwen3-Split-Q4_K_M-00001-OF-00002.GGUF"), &s1).unwrap();
-    fs::write(split_dir.join("Qwen3-Split-Q4_K_M-00002-of-00002.gguf"), &s2).unwrap();
+    fs::write(
+        split_dir.join("Qwen3-Split-Q4_K_M-00001-OF-00002.GGUF"),
+        &s1,
+    )
+    .unwrap();
+    fs::write(
+        split_dir.join("Qwen3-Split-Q4_K_M-00002-of-00002.gguf"),
+        &s2,
+    )
+    .unwrap();
     fs::write(split_dir.join("mmproj-Qwen3-f16.gguf"), &mmproj).unwrap();
     fs::write(split_dir.join("imatrix.gguf"), b"ignored").unwrap();
     fs::write(split_dir.join("temp.gguf.part"), b"partial").unwrap();
@@ -251,7 +259,9 @@ fn local_scanner_groups_shards_detects_incomplete_attaches_mmproj_and_caches() {
     assert_eq!(summary.cache_hits, 0);
 
     // Config model wins on canonical path (alpha-vision-q4 is not duplicated).
-    assert!(entries.iter().any(|e| e.profile.id == "manual-alpha" && e.source == ModelSource::Config));
+    assert!(entries
+        .iter()
+        .any(|e| e.profile.id == "manual-alpha" && e.source == ModelSource::Config));
     assert!(!entries.iter().any(|e| e.profile.id == "alpha-vision-q4"));
 
     // Split model grouped and mmproj attached.
@@ -310,7 +320,10 @@ fn gguf_reader_reports_header_truncated_for_short_cursor() {
     let short = gguf[..24].to_vec();
     let mut cursor = std::io::Cursor::new(short);
     let err = parse_gguf_header_from_reader(&mut cursor, gguf.len() as u64, 1, 0).unwrap_err();
-    assert!(is_header_truncated(&err), "expected HeaderTruncated, got: {err:#}");
+    assert!(
+        is_header_truncated(&err),
+        "expected HeaderTruncated, got: {err:#}"
+    );
 
     let mut full_cursor = std::io::Cursor::new(gguf.clone());
     let parsed = parse_gguf_header_from_reader(&mut full_cursor, gguf.len() as u64, 1, 0).unwrap();
@@ -338,23 +351,25 @@ async fn hf_client_reads_remote_gguf_via_range_and_falls_back_when_unavailable()
     let app = Router::new()
         .route(
             "/api/models",
-            get(move |headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>| {
-                let auth_seen_srv = Arc::clone(&auth_seen_srv);
-                async move {
-                    if let Some(a) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-                        *auth_seen_srv.lock().unwrap() = Some(a.to_string());
-                    }
-                    assert_eq!(q.get("filter").map(String::as_str), Some("gguf"));
-                    Json(json!([
-                        {
-                            "id": "mockorg/mockmodel-GGUF",
-                            "downloads": 4200,
-                            "likes": 150,
-                            "tags": ["gguf", "qwen3"]
+            get(
+                move |headers: HeaderMap, Query(q): Query<BTreeMap<String, String>>| {
+                    let auth_seen_srv = Arc::clone(&auth_seen_srv);
+                    async move {
+                        if let Some(a) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                            *auth_seen_srv.lock().unwrap() = Some(a.to_string());
                         }
-                    ]))
-                }
-            }),
+                        assert_eq!(q.get("filter").map(String::as_str), Some("gguf"));
+                        Json(json!([
+                            {
+                                "id": "mockorg/mockmodel-GGUF",
+                                "downloads": 4200,
+                                "likes": 150,
+                                "tags": ["gguf", "qwen3"]
+                            }
+                        ]))
+                    }
+                },
+            ),
         )
         .route(
             "/api/models/{org}/{repo}/tree/main",
@@ -379,32 +394,31 @@ async fn hf_client_reads_remote_gguf_via_range_and_falls_back_when_unavailable()
         )
         .route(
             "/{org}/{repo}/resolve/main/{file}",
-            get(move |AxumPath((_org, _repo, file)): AxumPath<(String, String, String)>, headers: HeaderMap| {
-                let gguf_for_srv = Arc::clone(&gguf_for_srv);
-                let range_hits_srv = Arc::clone(&range_hits_srv);
-                async move {
-                    if file == "Broken-Q8_0.gguf" {
-                        return StatusCode::NOT_FOUND.into_response();
+            get(
+                move |AxumPath((_org, _repo, file)): AxumPath<(String, String, String)>,
+                      headers: HeaderMap| {
+                    let gguf_for_srv = Arc::clone(&gguf_for_srv);
+                    let range_hits_srv = Arc::clone(&range_hits_srv);
+                    async move {
+                        if file == "Broken-Q8_0.gguf" {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                            range_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            let end = range
+                                .strip_prefix("bytes=0-")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(gguf_for_srv.len() - 1)
+                                .min(gguf_for_srv.len() - 1);
+                            let slice = gguf_for_srv[..=end].to_vec();
+                            let cr = format!("bytes 0-{end}/{}", gguf_for_srv.len());
+                            return (StatusCode::PARTIAL_CONTENT, [(CONTENT_RANGE, cr)], slice)
+                                .into_response();
+                        }
+                        (StatusCode::OK, gguf_for_srv.as_ref().clone()).into_response()
                     }
-                    if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-                        range_hits_srv.fetch_add(1, Ordering::AcqRel);
-                        let end = range
-                            .strip_prefix("bytes=0-")
-                            .and_then(|s| s.parse::<usize>().ok())
-                            .unwrap_or(gguf_for_srv.len() - 1)
-                            .min(gguf_for_srv.len() - 1);
-                        let slice = gguf_for_srv[..=end].to_vec();
-                        let cr = format!("bytes 0-{end}/{}", gguf_for_srv.len());
-                        return (
-                            StatusCode::PARTIAL_CONTENT,
-                            [(CONTENT_RANGE, cr)],
-                            slice,
-                        )
-                            .into_response();
-                    }
-                    (StatusCode::OK, gguf_for_srv.as_ref().clone()).into_response()
-                }
-            }),
+                },
+            ),
         );
 
     let (base_url, srv_handle) = spawn_mock_server(app).await;
@@ -425,7 +439,13 @@ async fn hf_client_reads_remote_gguf_via_range_and_falls_back_when_unavailable()
     let hw = HardwareProfile::collect(&vram, &host, None);
 
     let inspected = hf
-        .inspect_repo("mockorg/mockmodel-GGUF", 4, &hw, &SolverConfig::default(), &[])
+        .inspect_repo(
+            "mockorg/mockmodel-GGUF",
+            4,
+            &hw,
+            &SolverConfig::default(),
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(inspected.quants.len(), 2);
@@ -452,7 +472,9 @@ async fn hf_client_reads_remote_gguf_via_range_and_falls_back_when_unavailable()
 
     // Offline curated recommendations include families for current tier.
     let recs = curated_recommendations(VramTier::MidRange10To12Gb);
-    assert!(recs.iter().any(|r| r.recommended_for_current_tier && r.family == "Qwen"));
+    assert!(recs
+        .iter()
+        .any(|r| r.recommended_for_current_tier && r.family == "Qwen"));
     assert!(recs.iter().any(|r| r.family == "Gemma"));
     assert!(recs.iter().any(|r| r.family == "Llama"));
     assert!(recs.iter().any(|r| r.family == "DeepSeek"));
@@ -482,36 +504,43 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
 
     let app = Router::new().route(
         "/{org}/{repo}/resolve/main/{file}",
-        get(move |AxumPath((_org, _repo, file)): AxumPath<(String, String, String)>, headers: HeaderMap| {
-            let s1_srv = Arc::clone(&s1_srv);
-            let s2_srv = Arc::clone(&s2_srv);
-            let resume_seen_srv = Arc::clone(&resume_seen_srv);
-            async move {
-                let data = if file.contains("00001") {
-                    s1_srv
-                } else {
-                    s2_srv
-                };
-                if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
-                    if let Some(start_str) = range.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-')) {
-                        if let Ok(start) = start_str.parse::<usize>() {
-                            if start < data.len() {
-                                resume_seen_srv.store(true, Ordering::Release);
-                                let slice = data[start..].to_vec();
-                                let cr = format!("bytes {start}-{}/{}", data.len() - 1, data.len());
-                                return (
-                                    StatusCode::PARTIAL_CONTENT,
-                                    [(CONTENT_RANGE, cr)],
-                                    slice,
-                                )
-                                    .into_response();
+        get(
+            move |AxumPath((_org, _repo, file)): AxumPath<(String, String, String)>,
+                  headers: HeaderMap| {
+                let s1_srv = Arc::clone(&s1_srv);
+                let s2_srv = Arc::clone(&s2_srv);
+                let resume_seen_srv = Arc::clone(&resume_seen_srv);
+                async move {
+                    let data = if file.contains("00001") {
+                        s1_srv
+                    } else {
+                        s2_srv
+                    };
+                    if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+                        if let Some(start_str) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|s| s.strip_suffix('-'))
+                        {
+                            if let Ok(start) = start_str.parse::<usize>() {
+                                if start < data.len() {
+                                    resume_seen_srv.store(true, Ordering::Release);
+                                    let slice = data[start..].to_vec();
+                                    let cr =
+                                        format!("bytes {start}-{}/{}", data.len() - 1, data.len());
+                                    return (
+                                        StatusCode::PARTIAL_CONTENT,
+                                        [(CONTENT_RANGE, cr)],
+                                        slice,
+                                    )
+                                        .into_response();
+                                }
                             }
                         }
                     }
+                    (StatusCode::OK, data.as_ref().clone()).into_response()
                 }
-                (StatusCode::OK, data.as_ref().clone()).into_response()
-            }
-        }),
+            },
+        ),
     );
 
     let (base_url, srv_handle) = spawn_mock_server(app).await;
@@ -528,14 +557,19 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
     };
     let catalog = ModelCatalog::new(&cfg, Vec::new());
     let hf = HfClient::from_config_insecure_local(&cfg.discovery).unwrap();
-    let vram: Arc<dyn VramProvider> = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
+    let vram: Arc<dyn VramProvider> =
+        Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
     let mgr = DownloadManager::new(hf, catalog.clone(), vram, None).unwrap();
 
     // Seed a partial `.part` file for shard 1 to exercise HTTP Range resume.
     let target_sub = dl_dir.join("testorg").join("testrepo");
     fs::create_dir_all(&target_sub).unwrap();
     let partial_bytes = &s1[..200];
-    fs::write(target_sub.join("Model-Q4_K_M-00001-of-00002.gguf.part"), partial_bytes).unwrap();
+    fs::write(
+        target_sub.join("Model-Q4_K_M-00001-of-00002.gguf.part"),
+        partial_bytes,
+    )
+    .unwrap();
 
     let files = vec![
         RemoteFileInfo {
@@ -553,24 +587,44 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
     ];
 
     let job = mgr
-        .enqueue("testorg/testrepo".into(), "Q4_K_M".into(), files, false, None)
+        .enqueue(
+            "testorg/testrepo".into(),
+            "Q4_K_M".into(),
+            files,
+            false,
+            None,
+        )
         .unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let cur = mgr.get_job(&job.id).unwrap();
         if !cur.status.is_active() {
-            assert_eq!(cur.status, DownloadStatus::Completed, "unexpected status: {:?}", cur.status);
+            assert_eq!(
+                cur.status,
+                DownloadStatus::Completed,
+                "unexpected status: {:?}",
+                cur.status
+            );
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "download timed out");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    assert!(resume_seen.load(Ordering::Acquire), "expected Range resume request on shard 1");
-    assert!(target_sub.join("Model-Q4_K_M-00001-of-00002.gguf").is_file());
-    assert!(target_sub.join("Model-Q4_K_M-00002-of-00002.gguf").is_file());
-    assert!(!target_sub.join("Model-Q4_K_M-00001-of-00002.gguf.part").exists());
+    assert!(
+        resume_seen.load(Ordering::Acquire),
+        "expected Range resume request on shard 1"
+    );
+    assert!(target_sub
+        .join("Model-Q4_K_M-00001-of-00002.gguf")
+        .is_file());
+    assert!(target_sub
+        .join("Model-Q4_K_M-00002-of-00002.gguf")
+        .is_file());
+    assert!(!target_sub
+        .join("Model-Q4_K_M-00001-of-00002.gguf.part")
+        .exists());
 
     // Newly downloaded model auto-appears in ModelCatalog.
     assert!(catalog.contains("model-q4_k_m"));
@@ -583,7 +637,13 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
         sha256_oid: Some("0".repeat(64)),
     }];
     let bad_job = mgr
-        .enqueue("testorg/testrepo".into(), "BAD".into(), bad_file, false, None)
+        .enqueue(
+            "testorg/testrepo".into(),
+            "BAD".into(),
+            bad_file,
+            false,
+            None,
+        )
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -592,7 +652,10 @@ async fn downloader_fetches_multi_shard_verifies_sha256_resumes_and_updates_cata
             assert!(matches!(cur.status, DownloadStatus::Failed(ref m) if m.contains("SHA256")));
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "bad hash job timed out");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "bad hash job timed out"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!target_sub.join("Bad-00001-of-00002.gguf.part").exists());
@@ -654,7 +717,8 @@ async fn downloader_cancels_in_flight_stream() {
     };
     let catalog = ModelCatalog::new(&cfg, Vec::new());
     let hf = HfClient::from_config_insecure_local(&cfg.discovery).unwrap();
-    let vram: Arc<dyn VramProvider> = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
+    let vram: Arc<dyn VramProvider> =
+        Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
     let mgr = DownloadManager::new(hf, catalog, vram, None).unwrap();
 
     let job = mgr
@@ -720,7 +784,8 @@ async fn discovery_admin_routes_enforce_auth_and_fail_closed_localhost() {
         ..Default::default()
     };
 
-    let vram: Arc<dyn VramProvider> = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
+    let vram: Arc<dyn VramProvider> =
+        Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10240));
     let sup = Arc::new(Supervisor::with_dependencies(
         cfg,
         Vec::new(),
@@ -760,29 +825,59 @@ async fn discovery_admin_routes_enforce_auth_and_fail_closed_localhost() {
             .oneshot(req_with_peer(method, uri, None, Some(secret), body.clone()))
             .await
             .unwrap();
-        assert_eq!(r_no_ci.status(), StatusCode::FORBIDDEN, "{method} {uri} without ConnectInfo");
+        assert_eq!(
+            r_no_ci.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri} without ConnectInfo"
+        );
 
         // Non-loopback -> 403 Forbidden
         let r_remote = app
             .clone()
-            .oneshot(req_with_peer(method, uri, Some(remote), Some(secret), body.clone()))
+            .oneshot(req_with_peer(
+                method,
+                uri,
+                Some(remote),
+                Some(secret),
+                body.clone(),
+            ))
             .await
             .unwrap();
-        assert_eq!(r_remote.status(), StatusCode::FORBIDDEN, "{method} {uri} from remote");
+        assert_eq!(
+            r_remote.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri} from remote"
+        );
 
         // Missing auth on loopback -> 401 Unauthorized
         let r_unauth = app
             .clone()
-            .oneshot(req_with_peer(method, uri, Some(loopback), None, body.clone()))
+            .oneshot(req_with_peer(
+                method,
+                uri,
+                Some(loopback),
+                None,
+                body.clone(),
+            ))
             .await
             .unwrap();
-        assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED, "{method} {uri} without auth");
+        assert_eq!(
+            r_unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} without auth"
+        );
     }
 
     // Valid rescan discovers Local-Model.gguf.
     let rescan_resp = app
         .clone()
-        .oneshot(req_with_peer("POST", "/admin/models/rescan", Some(loopback), Some(secret), None))
+        .oneshot(req_with_peer(
+            "POST",
+            "/admin/models/rescan",
+            Some(loopback),
+            Some(secret),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(rescan_resp.status(), StatusCode::OK);
@@ -797,7 +892,13 @@ async fn discovery_admin_routes_enforce_auth_and_fail_closed_localhost() {
     // /admin/status includes source, fit_verdict, and discovery summary.
     let st_resp = app
         .clone()
-        .oneshot(req_with_peer("GET", "/admin/status", Some(loopback), Some(secret), None))
+        .oneshot(req_with_peer(
+            "GET",
+            "/admin/status",
+            Some(loopback),
+            Some(secret),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(st_resp.status(), StatusCode::OK);
@@ -857,59 +958,60 @@ fn compute_fit_verdict_treats_viable_moe_mmap_as_swap_risk_not_too_large() {
     let hw = HardwareProfile::collect(&vram, &host, None);
     let policy = TierTuningPolicy::for_tier(hw.primary_vram_tier(), true, 16384);
 
-    let make_plan = |strategy: OffloadStrategy, gpu_mb: u64, cpu_mb: u64, headroom_mb: i64| SolveResult {
-        ctx_size: 32768,
-        kv_type_k: KvCacheType::Q8_0,
-        kv_type_v: KvCacheType::Q8_0,
-        flash_attn: FlashAttnMode::On,
-        ngl: 999,
-        total_layers: 40,
-        batch_size: 512,
-        ubatch_size: 256,
-        parallel: 1,
-        override_tensors: Vec::new(),
-        draft_model_path: None,
-        draft_ngl: None,
-        mmproj_enabled: false,
-        mmproj_vram_mb: 0.0,
-        mmproj_offload_cpu: false,
-        strategy,
-        gpu_moe_layers: 19,
-        total_moe_layers: 40,
-        gpu_moe_bytes: gpu_mb * MIB,
-        cpu_moe_bytes: cpu_mb * MIB,
-        mtp_enabled: false,
-        mtp_draft_n_max: None,
-        moe_cache_mib: None,
-        moe_cache_cpu_share: None,
-        threads: Some(8),
-        threads_batch: Some(10),
-        host_offload_bytes: cpu_mb * MIB,
-        host_active_moe_bytes: 0,
-        available_ram_bytes: 12000 * MIB,
-        ram_warning: None,
-        strict_gpu_satisfied: true,
-        memory: MemoryBreakdown {
-            total_vram_bytes: 12288 * MIB,
-            free_vram_bytes: 10240 * MIB,
-            reclaimable_vram_bytes: 0,
-            effective_free_vram_bytes: 10240 * MIB,
-            safety_margin_bytes: 512 * MIB,
-            cuda_overhead_bytes: 320 * MIB,
-            compute_buffer_bytes: 512 * MIB,
-            draft_model_bytes: 0,
-            mmproj_vram_bytes: 0,
-            usable_for_model_bytes: 9000 * MIB,
-            weights_gpu_bytes: gpu_mb * MIB,
-            weights_cpu_bytes: cpu_mb * MIB,
-            kv_cache_bytes: 512 * MIB,
-            recurrent_state_bytes: 0,
-            total_projected_bytes: (gpu_mb + 1024) * MIB,
-            headroom_after_load_bytes: headroom_mb * MIB as i64,
-        },
-        warnings: Vec::new(),
-        args: Vec::new(),
-    };
+    let make_plan =
+        |strategy: OffloadStrategy, gpu_mb: u64, cpu_mb: u64, headroom_mb: i64| SolveResult {
+            ctx_size: 32768,
+            kv_type_k: KvCacheType::Q8_0,
+            kv_type_v: KvCacheType::Q8_0,
+            flash_attn: FlashAttnMode::On,
+            ngl: 999,
+            total_layers: 40,
+            batch_size: 512,
+            ubatch_size: 256,
+            parallel: 1,
+            override_tensors: Vec::new(),
+            draft_model_path: None,
+            draft_ngl: None,
+            mmproj_enabled: false,
+            mmproj_vram_mb: 0.0,
+            mmproj_offload_cpu: false,
+            strategy,
+            gpu_moe_layers: 19,
+            total_moe_layers: 40,
+            gpu_moe_bytes: gpu_mb * MIB,
+            cpu_moe_bytes: cpu_mb * MIB,
+            mtp_enabled: false,
+            mtp_draft_n_max: None,
+            moe_cache_mib: None,
+            moe_cache_cpu_share: None,
+            threads: Some(8),
+            threads_batch: Some(10),
+            host_offload_bytes: cpu_mb * MIB,
+            host_active_moe_bytes: 0,
+            available_ram_bytes: 12000 * MIB,
+            ram_warning: None,
+            strict_gpu_satisfied: true,
+            memory: MemoryBreakdown {
+                total_vram_bytes: 12288 * MIB,
+                free_vram_bytes: 10240 * MIB,
+                reclaimable_vram_bytes: 0,
+                effective_free_vram_bytes: 10240 * MIB,
+                safety_margin_bytes: 512 * MIB,
+                cuda_overhead_bytes: 320 * MIB,
+                compute_buffer_bytes: 512 * MIB,
+                draft_model_bytes: 0,
+                mmproj_vram_bytes: 0,
+                usable_for_model_bytes: 9000 * MIB,
+                weights_gpu_bytes: gpu_mb * MIB,
+                weights_cpu_bytes: cpu_mb * MIB,
+                kv_cache_bytes: 512 * MIB,
+                recurrent_state_bytes: 0,
+                total_projected_bytes: (gpu_mb + 1024) * MIB,
+                headroom_after_load_bytes: headroom_mb * MIB as i64,
+            },
+            warnings: Vec::new(),
+            args: Vec::new(),
+        };
 
     // qwen4-q3 style: PartialMoeOffload (19/40), ~19.5 GiB RAM offload on 16 GiB RAM, fits VRAM -> TightSwapRisk
     let moe_mmap = make_plan(
@@ -921,7 +1023,10 @@ fn compute_fit_verdict_treats_viable_moe_mmap_as_swap_risk_not_too_large() {
         19968,
         512,
     );
-    assert_eq!(compute_fit_verdict(&moe_mmap, &hw, &policy), FitVerdict::TightSwapRisk);
+    assert_eq!(
+        compute_fit_verdict(&moe_mmap, &hw, &policy),
+        FitVerdict::TightSwapRisk
+    );
 
     // Extreme MoE (> total_ram * 2.5 = 40 GiB) -> TooLarge
     let moe_huge = make_plan(
@@ -933,7 +1038,10 @@ fn compute_fit_verdict_treats_viable_moe_mmap_as_swap_risk_not_too_large() {
         45000,
         512,
     );
-    assert_eq!(compute_fit_verdict(&moe_huge, &hw, &policy), FitVerdict::TooLarge);
+    assert_eq!(
+        compute_fit_verdict(&moe_huge, &hw, &policy),
+        FitVerdict::TooLarge
+    );
 
     // Dense model with ram_offload > total_ram * 1.05 -> TooLarge
     let dense_large = make_plan(
@@ -945,7 +1053,10 @@ fn compute_fit_verdict_treats_viable_moe_mmap_as_swap_risk_not_too_large() {
         19968,
         512,
     );
-    assert_eq!(compute_fit_verdict(&dense_large, &hw, &policy), FitVerdict::TooLarge);
+    assert_eq!(
+        compute_fit_verdict(&dense_large, &hw, &policy),
+        FitVerdict::TooLarge
+    );
 
     // MoE failing VRAM headroom -> TooLarge
     let moe_vram_oom = make_plan(
@@ -957,5 +1068,8 @@ fn compute_fit_verdict_treats_viable_moe_mmap_as_swap_risk_not_too_large() {
         19968,
         -256,
     );
-    assert_eq!(compute_fit_verdict(&moe_vram_oom, &hw, &policy), FitVerdict::TooLarge);
+    assert_eq!(
+        compute_fit_verdict(&moe_vram_oom, &hw, &policy),
+        FitVerdict::TooLarge
+    );
 }

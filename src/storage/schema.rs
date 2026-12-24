@@ -26,8 +26,7 @@ fn normalize_key_str(s: &str) -> String {
 }
 
 fn normalize_key_opt(opt: Option<String>) -> Option<String> {
-    opt.map(|s| normalize_key_str(&s))
-        .filter(|s| !s.is_empty())
+    opt.map(|s| normalize_key_str(&s)).filter(|s| !s.is_empty())
 }
 
 /// Compatibility key preventing profiles tuned on one hardware/driver/backend/model/context
@@ -67,11 +66,13 @@ impl ProfileKey {
             .selected_gpu()
             .map(|g| normalize_key_str(&g.name))
             .unwrap_or_else(|| "cpu-only".to_string());
-        let driver_version = normalize_key_opt(
-            hw.selected_gpu().and_then(|g| g.driver_version.clone()),
-        );
-        let model_fingerprint =
-            normalize_key_str(&compute_model_fingerprint(model_info, file_size_bytes, mmproj_bytes));
+        let driver_version =
+            normalize_key_opt(hw.selected_gpu().and_then(|g| g.driver_version.clone()));
+        let model_fingerprint = normalize_key_str(&compute_model_fingerprint(
+            model_info,
+            file_size_bytes,
+            mmproj_bytes,
+        ));
         Self {
             hardware_fingerprint: normalize_key_str(&hw.fingerprint.hash),
             gpu_name,
@@ -144,11 +145,7 @@ impl ProfileKey {
     }
 
     /// Checks whether this profile key matches the current host hardware & driver (regardless of model).
-    pub fn matches_hardware(
-        &self,
-        hw: &HardwareProfile,
-        backend_version: Option<&str>,
-    ) -> bool {
+    pub fn matches_hardware(&self, hw: &HardwareProfile, backend_version: Option<&str>) -> bool {
         let n = self.normalized();
         let cur_hw = normalize_key_str(&hw.fingerprint.hash);
         let cur_gpu = hw
@@ -436,7 +433,7 @@ pub fn migrate_v1_to_v2(raw: serde_json::Value) -> Result<ProfileStoreFile> {
     })
 }
 
-fn infer_vram_tier_from_name(gpu_name: &str) -> VramTier {
+pub fn infer_vram_tier_from_name(gpu_name: &str) -> VramTier {
     let n = gpu_name.to_ascii_lowercase();
     if n.contains("cpu") || n.trim().is_empty() || n == "none" {
         return VramTier::CpuOnly;
@@ -444,8 +441,10 @@ fn infer_vram_tier_from_name(gpu_name: &str) -> VramTier {
     if n.contains("4090")
         || n.contains("3090")
         || n.contains("5090")
+        || n.contains("5080")
         || n.contains("4080")
         || n.contains("4070 ti super")
+        || (n.contains("4060 ti") && (n.contains("16gb") || n.contains("16 gb")))
         || n.contains("a100")
         || n.contains("h100")
         || n.contains("a40")

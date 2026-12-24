@@ -40,14 +40,26 @@ param(
         Write-Verbose "Could not update SecurityProtocol: $_"
     }
 
+    if ($Version -ne "latest" -and $Version -notmatch '^v?\d+\.\d+\.\d+([\-+][A-Za-z0-9\.\-]+)?$') {
+        throw "Invalid -Version format '$Version'. Expected 'latest' or semver (e.g. '0.9.3' or 'v0.9.3')."
+    }
+
     function Get-ConfigPort {
         param([string]$Path)
         if (-not (Test-Path -LiteralPath $Path)) {
             return 8080
         }
-        $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-        if ($content -match '(?ms)\[server\].*?^\s*port\s*=\s*(\d+)') {
-            return [int]$Matches[1]
+        $inServer = $false
+        foreach ($rawLine in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+            $line = ($rawLine -replace '#.*$', '').Trim()
+            if (-not $line) { continue }
+            if ($line -match '^\[([^\]]+)\]$') {
+                $inServer = $Matches[1].Trim().Equals("server", [System.StringComparison]::OrdinalIgnoreCase)
+                continue
+            }
+            if ($inServer -and $line -match '^port\s*=\s*(\d+)$') {
+                return [int]$Matches[1]
+            }
         }
         return 8080
     }
@@ -147,7 +159,8 @@ param(
                 catch { $false }
             })
 
-        if (($existingTask -and $existingTask.State -eq "Running") -or $runningProcs.Count -gt 0) {
+        $wasRunning = ($existingTask -and $existingTask.State -eq "Running") -or $runningProcs.Count -gt 0
+        if ($wasRunning) {
             Write-Host "Stopping running vram-orchestrator instance on port $Port ..."
             try {
                 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/admin/unload?force=true" -TimeoutSec 3 -UseBasicParsing | Out-Null
@@ -283,6 +296,10 @@ WScript.Quit exitCode
 
             Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
             Write-Host "Registered Scheduled Task '$TaskName' for user '$CurrentUser' (AtLogOn + 10s delay)."
+            if ($wasRunning) {
+                Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                Write-Host "Restarted Scheduled Task '$TaskName' after upgrade."
+            }
         } else {
             Write-Host "Skipping Scheduled Task registration (-NoAutoStart specified)."
         }

@@ -11,7 +11,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::benchmark::engine::ResourcePeak;
-use crate::benchmark::metrics::{classify_failure_from_stderr, BenchmarkFailure, BenchmarkSpec, SingleRunSample};
+use crate::benchmark::metrics::{
+    classify_failure_from_stderr, BenchmarkFailure, BenchmarkSpec, SingleRunSample,
+};
 use crate::config::AutoYieldConfig;
 use crate::host::{HostTelemetry, MIB};
 use crate::proxy::routes::SseTimingsInspector;
@@ -27,24 +29,20 @@ pub struct SseRunOutput {
 /// Maps a [`SupervisorError`] into a [`BenchmarkFailure`] and human-readable detail.
 pub fn classify_supervisor_error(err: &SupervisorError) -> (BenchmarkFailure, String) {
     match err {
-        SupervisorError::Cancelled { reason, .. } => {
-            (BenchmarkFailure::Cancelled, reason.clone())
-        }
+        SupervisorError::Cancelled { reason, .. } => (BenchmarkFailure::Cancelled, reason.clone()),
         SupervisorError::BackendTimeout {
             timeout_sec,
             reason,
             ..
         } => {
-            let reason_cls = classify_failure_from_stderr(reason)
-                .unwrap_or(BenchmarkFailure::StartupTimeout);
+            let reason_cls =
+                classify_failure_from_stderr(reason).unwrap_or(BenchmarkFailure::StartupTimeout);
             (
                 reason_cls,
                 format!("startup timed out after {timeout_sec}s: {reason}"),
             )
         }
-        SupervisorError::InsufficientVram { reason, .. } => {
-            (BenchmarkFailure::Oom, reason.clone())
-        }
+        SupervisorError::InsufficientVram { reason, .. } => (BenchmarkFailure::Oom, reason.clone()),
         SupervisorError::BackendStartFailed { reason, .. } => {
             let kind =
                 classify_failure_from_stderr(reason).unwrap_or(BenchmarkFailure::BackendCrash);
@@ -175,7 +173,10 @@ pub async fn run_sse_request(
     max_tokens: u32,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<SseRunOutput, (BenchmarkFailure, String)> {
-    run_sse_request_with_auth(client, base_url, model_id, prompt, spec, max_tokens, None, cancel_rx).await
+    run_sse_request_with_auth(
+        client, base_url, model_id, prompt, spec, max_tokens, None, cancel_rx,
+    )
+    .await
 }
 
 /// Same as [`run_sse_request`], attaching an optional ephemeral bearer API key.
@@ -235,10 +236,7 @@ pub async fn run_sse_request_with_auth(
     if !status.is_success() {
         let err_body = resp.text().await.unwrap_or_default();
         let kind = classify_failure_from_stderr(&err_body).unwrap_or(BenchmarkFailure::HttpError);
-        return Err((
-            kind,
-            format!("HTTP {status} from backend: {err_body}"),
-        ));
+        return Err((kind, format!("HTTP {status} from backend: {err_body}")));
     }
 
     let mut timings_inspector = SseTimingsInspector::new();
@@ -261,7 +259,8 @@ pub async fn run_sse_request_with_auth(
             }
             Some(Err(e)) => {
                 let msg = format!("SSE stream read error: {e}");
-                let kind = classify_failure_from_stderr(&msg).unwrap_or(BenchmarkFailure::HttpError);
+                let kind =
+                    classify_failure_from_stderr(&msg).unwrap_or(BenchmarkFailure::HttpError);
                 return Err((kind, msg));
             }
             None => break,
@@ -452,7 +451,10 @@ fn spawn_resource_monitor_inner(
                 let host = host_c.query_host();
                 let t_ram = host.total_ram_bytes as f64 / MIB as f64;
                 let free_ram_mb = host.available_ram_bytes as f64 / MIB as f64;
-                let used_ram_mb = host.total_ram_bytes.saturating_sub(host.available_ram_bytes) as f64 / MIB as f64;
+                let used_ram_mb =
+                    host.total_ram_bytes
+                        .saturating_sub(host.available_ram_bytes) as f64
+                        / MIB as f64;
                 let gpu_snap = vram_c.list_gpus().ok().and_then(|gpus| {
                     if gpus.is_empty() {
                         return None;
@@ -462,7 +464,14 @@ fn spawn_resource_monitor_inner(
                     let procs = vram_c.query_graphics_processes(idx).unwrap_or_default();
                     Some((info, procs))
                 });
-                (t_ram, used_ram_mb, free_ram_mb, gpu_snap, insp_c, active_pid)
+                (
+                    t_ram,
+                    used_ram_mb,
+                    free_ram_mb,
+                    gpu_snap,
+                    insp_c,
+                    active_pid,
+                )
             })
             .await;
 

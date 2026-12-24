@@ -85,9 +85,11 @@ pub fn compute_fit_verdict(
     let projected_vram_mb = plan.memory.total_projected_bytes as f64 / MIB as f64;
 
     // Total weights exceeding physical host RAM when CPU offload is required cannot run safely.
-    let total_weights_mb =
-        (plan.memory.weights_gpu_bytes.saturating_add(plan.memory.weights_cpu_bytes)) as f64
-            / MIB as f64;
+    let total_weights_mb = (plan
+        .memory
+        .weights_gpu_bytes
+        .saturating_add(plan.memory.weights_cpu_bytes)) as f64
+        / MIB as f64;
 
     if total_vram_mb <= 0.0 {
         if total_ram_mb > 0.0 && total_weights_mb > total_ram_mb * 1.05 {

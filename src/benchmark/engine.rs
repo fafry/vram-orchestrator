@@ -160,7 +160,11 @@ impl BenchmarkEngine {
         let start_t0 = Instant::now();
         let mut backend = match self
             .runner
-            .start_cancellable_with_pid(&launch_spec, eff_cancel_rx.clone(), Arc::clone(&backend_pid))
+            .start_cancellable_with_pid(
+                &launch_spec,
+                eff_cancel_rx.clone(),
+                Arc::clone(&backend_pid),
+            )
             .await
         {
             Ok(b) => b,
@@ -169,7 +173,10 @@ impl BenchmarkEngine {
                 let (mut kind, detail) = classify_supervisor_error(&err);
                 let peak = mon_guard.stop_and_join().await;
                 forward_handle.abort();
-                if kind == BenchmarkFailure::Cancelled && !peak.foreign_processes.is_empty() && !*cancel_rx.borrow() {
+                if kind == BenchmarkFailure::Cancelled
+                    && !peak.foreign_processes.is_empty()
+                    && !*cancel_rx.borrow()
+                {
                     kind = BenchmarkFailure::Cancelled;
                 }
                 let mut res = BenchmarkResult::failed(kind, detail, Some(startup_ms), environment);
@@ -284,7 +291,8 @@ impl BenchmarkEngine {
         let host = Arc::clone(&self.host);
         tokio::task::spawn_blocking(move || {
             let h = host.query_host();
-            let used_ram_mb = h.total_ram_bytes.saturating_sub(h.available_ram_bytes) as f64 / MIB as f64;
+            let used_ram_mb =
+                h.total_ram_bytes.saturating_sub(h.available_ram_bytes) as f64 / MIB as f64;
             let free_ram_mb = h.available_ram_bytes as f64 / MIB as f64;
             let (used_vram_mb, free_vram_mb) = match vram.list_gpus() {
                 Ok(gpus) if !gpus.is_empty() => {
@@ -474,9 +482,9 @@ pub fn aggregate_samples_with_debounce(
     let min_free = res.min_free_vram_mb;
     let critical_vram = min_free.is_some_and(|f| f < CRITICAL_FREE_VRAM_FLOOR_MB);
     let sustained_danger = peak.max_danger_floor_streak >= debounce_ticks.max(1);
-    let spillover_symptom = res.vram_delta_mb.is_some_and(|d| {
-        res.predicted_vram_mb > 0.0 && d + 192.0 < res.predicted_vram_mb
-    });
+    let spillover_symptom = res
+        .vram_delta_mb
+        .is_some_and(|d| res.predicted_vram_mb > 0.0 && d + 192.0 < res.predicted_vram_mb);
     if min_free.is_some_and(|f| f < DEFAULT_DANGER_FREE_FLOOR_MB)
         && ((sustained_danger && spillover_symptom) || critical_vram)
     {

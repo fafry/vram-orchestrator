@@ -42,8 +42,8 @@ use vram_orchestrator::storage::{
     total_shard_file_bytes, ProfileKey, ProfileStore, TunedMetricsSummary, TunedProfile,
 };
 use vram_orchestrator::supervisor::{
-    AutoYieldEvaluator, BackendLaunchSpec, BackendRunner, ModelMetadataLoader,
-    ProcessInspector, RunningBackend, Supervisor, SupervisorError, SupervisorOptions,
+    AutoYieldEvaluator, BackendLaunchSpec, BackendRunner, ModelMetadataLoader, ProcessInspector,
+    RunningBackend, Supervisor, SupervisorError, SupervisorOptions,
 };
 use vram_orchestrator::tuner::{TuningConfig, TuningGoal};
 use vram_orchestrator::vram::{GpuProcess, VramInfo, VramProvider};
@@ -289,7 +289,10 @@ impl MockTunerRunner {
 
 #[async_trait]
 impl BackendRunner for MockTunerRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         let (_tx, rx) = watch::channel(false);
         self.start_cancellable(spec, rx).await
     }
@@ -302,7 +305,10 @@ impl BackendRunner for MockTunerRunner {
         let idx = self.starts.fetch_add(1, Ordering::AcqRel);
         self.first_started.notify_waiters();
 
-        if self.slow_after_start_index.is_some_and(|after| idx >= after) {
+        if self
+            .slow_after_start_index
+            .is_some_and(|after| idx >= after)
+        {
             tokio::select! {
                 biased;
                 _ = async {
@@ -434,7 +440,12 @@ fn build_test_harness(
     (sup, router, gguf)
 }
 
-fn loopback_req(method: &str, uri: &str, body: Option<Value>, bearer: Option<&str>) -> Request<Body> {
+fn loopback_req(
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    bearer: Option<&str>,
+) -> Request<Body> {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(tok) = bearer {
         builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -481,7 +492,10 @@ async fn full_optimize_lifecycle_blocks_inference_and_applies_tuned_profile_live
     // Pre-load idle model to confirm start_optimization unloads it cleanly.
     let lease = sup.acquire("mock-llm").await.unwrap();
     drop(lease);
-    assert_eq!(sup.admin_status().state, vram_orchestrator::supervisor::RuntimePhase::Ready);
+    assert_eq!(
+        sup.admin_status().state,
+        vram_orchestrator::supervisor::RuntimePhase::Ready
+    );
 
     // Start optimization.
     let start_resp = app
@@ -530,7 +544,10 @@ async fn full_optimize_lifecycle_blocks_inference_and_applies_tuned_profile_live
         .unwrap();
     assert_eq!(chat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        chat_resp.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+        chat_resp
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
         Some("15")
     );
     let chat_json = read_json(chat_resp).await;
@@ -590,14 +607,20 @@ async fn full_optimize_lifecycle_blocks_inference_and_applies_tuned_profile_live
         if snap["status"] != "running" {
             break snap;
         }
-        assert!(tokio::time::Instant::now() < deadline, "optimization timed out: {snap}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "optimization timed out: {snap}"
+        );
         tokio::time::sleep(Duration::from_millis(40)).await;
     };
 
     assert_eq!(final_snap["status"], "completed", "snapshot: {final_snap}");
     assert!(final_snap["saved_profile_id"].as_str().is_some());
     assert!(!final_snap["trials"].as_array().unwrap().is_empty());
-    assert!(store_path.exists(), "ProfileStore JSON must be written to disk");
+    assert!(
+        store_path.exists(),
+        "ProfileStore JSON must be written to disk"
+    );
 
     // Supervisor immediately exposes tuned: true without restart and returns to idle.
     let after_st = read_json(
@@ -614,7 +637,10 @@ async fn full_optimize_lifecycle_blocks_inference_and_applies_tuned_profile_live
         .iter()
         .find(|m| m["id"] == "mock-llm")
         .unwrap();
-    assert_eq!(model_item["tuned"], true, "expected tuned=true: {model_item}");
+    assert_eq!(
+        model_item["tuned"], true,
+        "expected tuned=true: {model_item}"
+    );
     assert!(model_item["tuned_summary"].is_object());
     assert_eq!(runner.active.load(Ordering::Acquire), 0);
 }
@@ -760,8 +786,7 @@ async fn manual_cancel_stops_backend_saves_partial_trials_and_returns_idle() {
     let store_path = tmp.path().join("profiles.json");
     // Trial #0 finishes fast; Trial #1 blocks in start_cancellable until cancelled.
     let runner = Arc::new(
-        MockTunerRunner::new(Duration::from_millis(10))
-            .with_slow_start(1, Duration::from_secs(30)),
+        MockTunerRunner::new(Duration::from_millis(10)).with_slow_start(1, Duration::from_secs(30)),
     );
     let vram = Arc::new(MockVram::new(12288, 11000));
     let (sup, app, _gguf) = build_test_harness(
@@ -849,8 +874,7 @@ async fn game_lock_and_auto_yield_preempt_active_optimization() {
     // 1. Manual POST /admin/lock preemption
     let tmp = tempfile::tempdir().unwrap();
     let runner = Arc::new(
-        MockTunerRunner::new(Duration::from_millis(10))
-            .with_slow_start(0, Duration::from_secs(30)),
+        MockTunerRunner::new(Duration::from_millis(10)).with_slow_start(0, Duration::from_secs(30)),
     );
     let vram = Arc::new(MockVram::new(12288, 11000));
     let (sup, app, _gguf) = build_test_harness(
@@ -904,8 +928,7 @@ async fn game_lock_and_auto_yield_preempt_active_optimization() {
 
     // 2. Auto-Yield preemption via foreign GPU process
     let runner2 = Arc::new(
-        MockTunerRunner::new(Duration::from_millis(10))
-            .with_slow_start(0, Duration::from_secs(30)),
+        MockTunerRunner::new(Duration::from_millis(10)).with_slow_start(0, Duration::from_secs(30)),
     );
     let procs = Arc::new(Mutex::new(Vec::new()));
     let foreign_pid = Arc::new(AtomicU64::new(0));
@@ -914,7 +937,10 @@ async fn game_lock_and_auto_yield_preempt_active_optimization() {
         tmp.path().join("profiles2.json"),
         Arc::clone(&runner2),
         vram2,
-        Arc::new(ToggleInspector::with_toggle(Arc::clone(&foreign_pid), "game.exe")),
+        Arc::new(ToggleInspector::with_toggle(
+            Arc::clone(&foreign_pid),
+            "game.exe",
+        )),
         None,
         true,
     );
@@ -976,7 +1002,11 @@ async fn validation_auth_localhost_only_and_offline_dashboard_html() {
 
     // 401 without bearer token on all /admin/optimize/* routes.
     for (method, path, body) in [
-        ("POST", "/admin/optimize/start", Some(json!({"model": "mock-llm"}))),
+        (
+            "POST",
+            "/admin/optimize/start",
+            Some(json!({"model": "mock-llm"})),
+        ),
         ("GET", "/admin/optimize/status", None),
         ("POST", "/admin/optimize/cancel", None),
     ] {
@@ -999,8 +1029,16 @@ async fn validation_auth_localhost_only_and_offline_dashboard_html() {
             }
             None => Body::empty(),
         };
-        let resp_no_ci = app.clone().oneshot(req_no_ci.body(b).unwrap()).await.unwrap();
-        assert_eq!(resp_no_ci.status(), StatusCode::FORBIDDEN, "no ConnectInfo {method} {path}");
+        let resp_no_ci = app
+            .clone()
+            .oneshot(req_no_ci.body(b).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_no_ci.status(),
+            StatusCode::FORBIDDEN,
+            "no ConnectInfo {method} {path}"
+        );
 
         // 403 fail-closed when ConnectInfo is non-loopback.
         let mut req_ext = Request::builder()
@@ -1019,7 +1057,11 @@ async fn validation_auth_localhost_only_and_offline_dashboard_html() {
             .extensions_mut()
             .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 55], 50000))));
         let resp_ext = app.clone().oneshot(req_ext).await.unwrap();
-        assert_eq!(resp_ext.status(), StatusCode::FORBIDDEN, "non-loopback {method} {path}");
+        assert_eq!(
+            resp_ext.status(),
+            StatusCode::FORBIDDEN,
+            "non-loopback {method} {path}"
+        );
     }
 
     // 404 unknown model.
@@ -1060,8 +1102,14 @@ async fn validation_auth_localhost_only_and_offline_dashboard_html() {
         .await
         .unwrap();
     let html = String::from_utf8(html_bytes.to_vec()).unwrap();
-    assert!(!html.contains("http://"), "dashboard.html must not contain http://");
-    assert!(!html.contains("https://"), "dashboard.html must not contain https://");
+    assert!(
+        !html.contains("http://"),
+        "dashboard.html must not contain http://"
+    );
+    assert!(
+        !html.contains("https://"),
+        "dashboard.html must not contain https://"
+    );
     assert!(html.contains("optimize-modal"));
     assert!(html.contains("opt-live-panel"));
     assert!(html.contains("opt-trials-tbody"));

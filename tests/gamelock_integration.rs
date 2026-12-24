@@ -167,7 +167,10 @@ struct FakeRunner {
 
 #[async_trait]
 impl BackendRunner for FakeRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         self.started_count.fetch_add(1, Ordering::SeqCst);
         self.start_entered.notify_waiters();
         if let Some(gate) = &self.start_gate {
@@ -425,7 +428,10 @@ async fn auto_locked_returns_503_with_retry_after_and_does_not_spawn_backend() {
         assert_eq!(body["error"]["code"], "gpu_locked");
         assert_eq!(body["error"]["mode"], "auto");
         assert_eq!(body["error"]["reasons"], json!(["game.exe"]));
-        assert!(body["error"]["message"].as_str().unwrap().contains("game.exe"));
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("game.exe"));
     }
 
     assert_eq!(
@@ -569,7 +575,10 @@ async fn cancel_mid_load_on_game_lock_kills_backend_immediately_and_returns_503(
         .expect("mid-load cancel did not unblock HTTP client in time")
         .unwrap();
     let elapsed = t0.elapsed();
-    assert!(elapsed < Duration::from_secs(2), "cancel took too long: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "cancel took too long: {elapsed:?}"
+    );
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(resp.headers().get(RETRY_AFTER).is_some());
     let body: Value = resp.json().await.unwrap();

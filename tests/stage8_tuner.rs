@@ -297,7 +297,8 @@ impl BackendRunner for RecordingRunner {
                 let ot = spec.args.get(pos + 1).map(String::as_str).unwrap_or("");
                 if let Some(start) = ot.find(r"blk\.(").and_then(|i| ot.get(i + 6..)) {
                     if let Some(end) = start.find(')') {
-                        let cpu_count = start[..end].split('|').filter(|s| !s.is_empty()).count() as u32;
+                        let cpu_count =
+                            start[..end].split('|').filter(|s| !s.is_empty()).count() as u32;
                         let gpu_moe = 20u32.saturating_sub(cpu_count);
                         if gpu_moe >= thresh {
                             return Err(SupervisorError::BackendStartFailed {
@@ -318,7 +319,9 @@ impl BackendRunner for RecordingRunner {
     }
 }
 
-async fn spawn_tuner_mock_server(state: TunerMockSseState) -> (u16, String, tokio::task::JoinHandle<()>) {
+async fn spawn_tuner_mock_server(
+    state: TunerMockSseState,
+) -> (u16, String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/v1/chat/completions", post(tuner_mock_sse))
         .with_state(state);
@@ -341,7 +344,17 @@ async fn profile_store_atomic_overwrite_future_schema_compat_and_history_cap() {
     let hw = HardwareProfile::collect(&vram, &host, None);
     let model = fake_dense_gguf("m.gguf", 16, 200, 256);
 
-    let key = ProfileKey::build(&hw, Some("1.0".into()), "m", &model, 1000, 32768, false, 0, false);
+    let key = ProfileKey::build(
+        &hw,
+        Some("1.0".into()),
+        "m",
+        &model,
+        1000,
+        32768,
+        false,
+        0,
+        false,
+    );
     let tuning = TuningConfig {
         context_size: 32768,
         kv_cache_k: KvCacheType::Q8_0,
@@ -469,7 +482,10 @@ async fn profile_store_atomic_overwrite_future_schema_compat_and_history_cap() {
         updated_at_utc: Utc::now(),
     });
     future_store.save_async().await;
-    assert_eq!(std::fs::read_to_string(&future_path).unwrap(), future_content);
+    assert_eq!(
+        std::fs::read_to_string(&future_path).unwrap(),
+        future_content
+    );
 }
 
 #[test]
@@ -504,9 +520,9 @@ fn search_space_generates_moe_and_dense_candidates_within_budget() {
     );
     assert_eq!(moe_cands.len(), 6);
     assert_eq!(moe_cands[0].label, "baseline");
-    assert!(moe_cands.iter().any(|c| {
-        c.phase == vram_orchestrator::tuner::CandidatePhase::Phase1Coarse
-    }));
+    assert!(moe_cands
+        .iter()
+        .any(|c| { c.phase == vram_orchestrator::tuner::CandidatePhase::Phase1Coarse }));
     let p2_count = moe_cands
         .iter()
         .filter(|c| c.phase == vram_orchestrator::tuner::CandidatePhase::Phase2Fine)
@@ -515,7 +531,9 @@ fn search_space_generates_moe_and_dense_candidates_within_budget() {
         p2_count >= 2,
         "Quick budget (max_trials=6) must reserve at least 2 slots for Phase2Fine, got {p2_count}: {moe_cands:?}"
     );
-    assert!(moe_cands.iter().any(|c| c.label.contains("gpu_moe=") || c.label.contains("moe=")));
+    assert!(moe_cands
+        .iter()
+        .any(|c| c.label.contains("gpu_moe=") || c.label.contains("moe=")));
     assert!(moe_cands.iter().any(|c| c.label.contains("(on P1 winner)")));
 
     let dense = fake_dense_gguf("dense.gguf", 32, 400, 512);
@@ -638,8 +656,14 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
         .await;
 
     srv.abort();
-    assert_eq!(res_bal.winner_tuning.as_ref().map(|t| t.batch_size), Some(256));
-    assert_eq!(res_pre.winner_tuning.as_ref().map(|t| t.batch_size), Some(1024));
+    assert_eq!(
+        res_bal.winner_tuning.as_ref().map(|t| t.batch_size),
+        Some(256)
+    );
+    assert_eq!(
+        res_pre.winner_tuning.as_ref().map(|t| t.batch_size),
+        Some(1024)
+    );
 
     // 2. OOM watermark pruning test on MoE model
     let state2 = TunerMockSseState {
@@ -768,17 +792,15 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
         .await;
     srv_q.abort();
     assert!(
-        res_q
-            .trials
-            .iter()
-            .any(|t| t.phase == vram_orchestrator::tuner::CandidatePhase::Phase1Coarse && t.status == TrialStatus::Ok),
+        res_q.trials.iter().any(|t| t.phase
+            == vram_orchestrator::tuner::CandidatePhase::Phase1Coarse
+            && t.status == TrialStatus::Ok),
         "Quick budget must run Phase1Coarse candidates"
     );
     assert!(
-        res_q
-            .trials
-            .iter()
-            .any(|t| t.phase == vram_orchestrator::tuner::CandidatePhase::Phase2Fine && t.status == TrialStatus::Ok),
+        res_q.trials.iter().any(|t| t.phase
+            == vram_orchestrator::tuner::CandidatePhase::Phase2Fine
+            && t.status == TrialStatus::Ok),
         "Quick budget must run Phase2Fine candidates"
     );
 
@@ -966,7 +988,10 @@ async fn supervisor_auto_apply_fallback_spillover_disable_and_admin_profiles_aut
     // 1. Auto-apply succeeds when VRAM is plentiful.
     let lease = sup.acquire("m1").await.unwrap();
     let args = launched.lock().unwrap().last().unwrap().clone();
-    assert!(args.windows(2).any(|w| w == ["-b", "1024"]), "expected -b 1024 in {args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["-b", "1024"]),
+        "expected -b 1024 in {args:?}"
+    );
     let status = sup.admin_status();
     let lp = status.launch_plan.unwrap();
     assert!(lp.tuned_applied);
@@ -1098,7 +1123,9 @@ async fn supervisor_auto_apply_fallback_spillover_disable_and_admin_profiles_aut
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 5555))));
     let resp_reset = app.oneshot(req_reset).await.unwrap();
     assert_eq!(resp_reset.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp_reset.into_body(), usize::MAX).await.unwrap();
+    let body = axum::body::to_bytes(resp_reset.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let val: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(val["removed_count"], json!(1));
 }

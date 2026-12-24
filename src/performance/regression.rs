@@ -2,7 +2,7 @@
 //! solved via Gaussian elimination with partial pivoting.
 
 /// Number of input features consumed by Ridge regression.
-pub const RIDGE_DIM: usize = 10;
+pub const RIDGE_DIM: usize = 13;
 /// Augmented dimension including the unregularized bias/intercept term.
 pub const AUG_DIM: usize = RIDGE_DIM + 1;
 /// Minimum number of relevant samples required to fit a Ridge model.
@@ -122,7 +122,8 @@ impl WeightedRidgeModel {
         for _ in 0..iters {
             let mut abs_res: Vec<f64> = Vec::with_capacity(reweighted.len());
             for (x, y, w) in samples {
-                if !y.is_finite() || !w.is_finite() || *w <= 0.0 || x.iter().any(|v| !v.is_finite()) {
+                if !y.is_finite() || !w.is_finite() || *w <= 0.0 || x.iter().any(|v| !v.is_finite())
+                {
                     continue;
                 }
                 let pred = model.predict(x);
@@ -145,7 +146,11 @@ impl WeightedRidgeModel {
 
             for (dst, (x, y, base_w)) in reweighted.iter_mut().zip(samples.iter()) {
                 let pred = model.predict(x);
-                let r = if pred.is_finite() { (y - pred).abs() } else { delta };
+                let r = if pred.is_finite() {
+                    (y - pred).abs()
+                } else {
+                    delta
+                };
                 let huber_w = if r <= delta { 1.0 } else { delta / r.max(1e-9) };
                 dst.2 = (*base_w * huber_w).max(0.0);
             }
@@ -170,7 +175,10 @@ impl WeightedRidgeModel {
 }
 
 /// Solves `A x = b` (`AUG_DIM × AUG_DIM`) via Gaussian elimination with partial pivoting.
-pub fn solve_linear_system(a_in: &[[f64; AUG_DIM]; AUG_DIM], b_in: &[f64; AUG_DIM]) -> Option<[f64; AUG_DIM]> {
+pub fn solve_linear_system(
+    a_in: &[[f64; AUG_DIM]; AUG_DIM],
+    b_in: &[f64; AUG_DIM],
+) -> Option<[f64; AUG_DIM]> {
     let mut a = *a_in;
     let mut b = *b_in;
 

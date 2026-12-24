@@ -235,7 +235,10 @@ impl CrashableRunner {
 
 #[async_trait]
 impl BackendRunner for CrashableRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         let seq = self.starts.fetch_add(1, Ordering::AcqRel) + 1;
         *self.last_args.lock().unwrap() = spec.args.clone();
         let dead = Arc::new(AtomicBool::new(false));
@@ -510,11 +513,17 @@ fn c3_detects_and_strips_conflicting_extra_args_without_orphans() {
     let plan = solve_with_options(&model, None, None, &vram, &host, &cfg);
     let launch_args = TuningConfig::apply_to_launch_args(&plan, 41234, &extra);
 
-    assert!(!launch_args.iter().any(|a| a == "--spec-type" || a == "draft-mtp"));
-    assert!(!launch_args.iter().any(|a| a == "--spec-draft-n-max" || a == "2"));
+    assert!(!launch_args
+        .iter()
+        .any(|a| a == "--spec-type" || a == "draft-mtp"));
+    assert!(!launch_args
+        .iter()
+        .any(|a| a == "--spec-draft-n-max" || a == "2"));
     assert!(!launch_args.iter().any(|a| a.starts_with("--moe-cache-mib")));
     assert!(!launch_args.iter().any(|a| a == "8192"));
-    assert!(!launch_args.iter().any(|a| a == "0.0.0.0" || a == "--port=9999"));
+    assert!(!launch_args
+        .iter()
+        .any(|a| a == "0.0.0.0" || a == "--port=9999"));
     assert!(launch_args.iter().any(|a| a == "--jinja"));
     assert!(launch_args.iter().any(|a| a == "--cache-type-k-draft"));
 }
@@ -531,10 +540,30 @@ async fn c4_profile_key_matches_trimmed_ctx_parallel_and_case_normalization() {
     let model = fake_dense_gguf("m_ctx.gguf", 8, 128, 32768);
 
     // 1. parallel=1 vs parallel=2 produce distinct keys & IDs.
-    let k_p1 = ProfileKey::build(&hw, Some("b5000".into()), "Qwen4-Q2", &model, 1000, 32768, false, 0, false)
-        .with_parallel(1);
-    let k_p2 = ProfileKey::build(&hw, Some("b5000".into()), "Qwen4-Q2", &model, 1000, 32768, false, 0, false)
-        .with_parallel(2);
+    let k_p1 = ProfileKey::build(
+        &hw,
+        Some("b5000".into()),
+        "Qwen4-Q2",
+        &model,
+        1000,
+        32768,
+        false,
+        0,
+        false,
+    )
+    .with_parallel(1);
+    let k_p2 = ProfileKey::build(
+        &hw,
+        Some("b5000".into()),
+        "Qwen4-Q2",
+        &model,
+        1000,
+        32768,
+        false,
+        0,
+        false,
+    )
+    .with_parallel(2);
     assert_ne!(k_p1.as_id(), k_p2.as_id());
     assert!(!k_p1.is_compatible_with(&k_p2));
 
@@ -568,7 +597,8 @@ async fn c4_profile_key_matches_trimmed_ctx_parallel_and_case_normalization() {
         "mmproj_enabled": false,
         "mmproj_offload_cpu": false
     });
-    let deserialized: ProfileKey = serde_json::from_value(legacy_json).expect("legacy v2 ProfileKey");
+    let deserialized: ProfileKey =
+        serde_json::from_value(legacy_json).expect("legacy v2 ProfileKey");
     assert_eq!(deserialized.parallel, 1);
     assert_eq!(deserialized.draft_model_fingerprint, None);
     assert!(deserialized.is_compatible_with(&k_p1));
@@ -673,7 +703,10 @@ async fn c4_profile_key_matches_trimmed_ctx_parallel_and_case_normalization() {
     )
     .with_profile_store(store);
 
-    let lease = sup.acquire("m_ctx").await.expect("acquire with trimmed ctx");
+    let lease = sup
+        .acquire("m_ctx")
+        .await
+        .expect("acquire with trimmed ctx");
     assert_eq!(lease.state().plan.ctx_size, 32768);
     assert_eq!(
         lease.state().plan.batch_size,
@@ -801,8 +834,20 @@ fn c5_mtp_nextn_blk40_preserves_40_working_layers_and_blk39() {
         write_tensor_info(&mut tensors, &name, &[256, 64], 8, 0);
     }
     // External MTP layer at blk.40 (index == block_count).
-    write_tensor_info(&mut tensors, "blk.40.ffn_gate_exps.weight", &[256, 64], 8, 0);
-    write_tensor_info(&mut tensors, "blk.40.nextn.eh_proj.weight", &[256, 16], 8, 0);
+    write_tensor_info(
+        &mut tensors,
+        "blk.40.ffn_gate_exps.weight",
+        &[256, 64],
+        8,
+        0,
+    );
+    write_tensor_info(
+        &mut tensors,
+        "blk.40.nextn.eh_proj.weight",
+        &[256, 16],
+        8,
+        0,
+    );
 
     let raw = build_gguf_bytes(8, &kv, 42, &tensors);
     let mut cur = Cursor::new(raw);
@@ -811,10 +856,20 @@ fn c5_mtp_nextn_blk40_preserves_40_working_layers_and_blk39() {
     assert_eq!(info.block_count, 40, "total_layers must stay 40, not 41");
     assert_eq!(info.layers.len(), 40);
     assert!(info.has_mtp);
-    assert_eq!(info.mtp_layer_indices, vec![40], "only blk.40 is MTP, not blk.39");
+    assert_eq!(
+        info.mtp_layer_indices,
+        vec![40],
+        "only blk.40 is MTP, not blk.39"
+    );
     assert_eq!(info.moe_layer_bytes.len(), 40);
-    assert!(info.moe_layer_bytes.contains_key(&39), "blk.39 must stay a normal MoE layer");
-    assert!(!info.moe_layer_bytes.contains_key(&40), "blk.40 must not be in moe_layer_bytes");
+    assert!(
+        info.moe_layer_bytes.contains_key(&39),
+        "blk.39 must stay a normal MoE layer"
+    );
+    assert!(
+        !info.moe_layer_bytes.contains_key(&40),
+        "blk.40 must not be in moe_layer_bytes"
+    );
     assert!(info.mtp_bytes > 0);
 }
 
@@ -867,12 +922,13 @@ fn c5_dense_fit_ngl_zero_and_tuner_ngl_plus_minus_one_steps() {
         .unwrap();
     let base_plan = solve_with_options(&model, None, None, &mid_vram, &host, &cfg);
     let fit_ngl = base_plan.ngl;
-    assert!(fit_ngl > 1 && fit_ngl < 30, "expected partial offload, got {fit_ngl}");
+    assert!(
+        fit_ngl > 1 && fit_ngl < 30,
+        "expected partial offload, got {fit_ngl}"
+    );
 
     let cli_ngl_of = |args: &[String]| -> u32 {
-        args.windows(2)
-            .find(|w| w[0] == "-ngl")
-            .unwrap()[1]
+        args.windows(2).find(|w| w[0] == "-ngl").unwrap()[1]
             .parse()
             .unwrap()
     };

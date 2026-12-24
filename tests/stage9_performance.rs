@@ -112,7 +112,12 @@ fn fake_dense_gguf(name: &str, layers: u32, per_layer_mb: u64) -> GgufModelInfo 
     }
 }
 
-fn fake_moe_gguf(name: &str, total_layers: u32, shared_mb: u64, moe_layer_mb: u64) -> GgufModelInfo {
+fn fake_moe_gguf(
+    name: &str,
+    total_layers: u32,
+    shared_mb: u64,
+    moe_layer_mb: u64,
+) -> GgufModelInfo {
     let mut moe_map = BTreeMap::new();
     let mut layers = Vec::new();
     let moe_bytes = moe_layer_mb * MIB;
@@ -168,7 +173,12 @@ fn fake_moe_gguf(name: &str, total_layers: u32, shared_mb: u64, moe_layer_mb: u6
     }
 }
 
-fn make_tuning(ctx: u32, batch: u32, gpu_moe: Option<u32>, gpu_layers: Option<u32>) -> TuningConfig {
+fn make_tuning(
+    ctx: u32,
+    batch: u32,
+    gpu_moe: Option<u32>,
+    gpu_layers: Option<u32>,
+) -> TuningConfig {
     TuningConfig {
         context_size: ctx,
         kv_cache_k: KvCacheType::Q8_0,
@@ -287,7 +297,10 @@ impl BackendRunner for CountingRunner {
     }
 }
 
-async fn spawn_fast_mock_sse(decode_tps: f64, prefill_tps: f64) -> (u16, String, tokio::task::JoinHandle<()>) {
+async fn spawn_fast_mock_sse(
+    decode_tps: f64,
+    prefill_tps: f64,
+) -> (u16, String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
@@ -458,8 +471,12 @@ fn vram_tier_classification_and_policies_cover_4_to_16plus_gb() {
     );
     let want_m1 = base_sp.gpu_moe_layers.saturating_sub(1);
     let want_m2 = base_sp.gpu_moe_layers.saturating_sub(2);
-    assert!(cands_m.iter().any(|c| c.tuning.gpu_moe_layers == Some(want_m1)));
-    assert!(cands_m.iter().any(|c| c.tuning.gpu_moe_layers == Some(want_m2)));
+    assert!(cands_m
+        .iter()
+        .any(|c| c.tuning.gpu_moe_layers == Some(want_m1)));
+    assert!(cands_m
+        .iter()
+        .any(|c| c.tuning.gpu_moe_layers == Some(want_m2)));
 }
 
 #[test]
@@ -599,19 +616,10 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
     assert!(cold.confidence >= 0.10 && cold.confidence <= 0.25);
 
     let bad_feat = PerfFeatures::from_raw(
-        12.0,
-        16.0,
-        12.0,
-        1.0,
-        24.0,
-        false,
-        32768,
-        0.10, // low GPU layer ratio -> PCIe penalty
+        12.0, 16.0, 12.0, 1.0, 24.0, false, 32768,
+        0.10,    // low GPU layer ratio -> PCIe penalty
         12000.0, // 97.6% VRAM -> WDDM cliff penalty
-        12288.0,
-        14000.0,
-        16384.0,
-        &tuning,
+        12288.0, 14000.0, 16384.0, &tuning,
     );
     let bad_q = QueryContext {
         hardware_fingerprint: &hw.fingerprint.hash,
@@ -632,8 +640,14 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
     };
     let policy = TierTuningPolicy::for_tier(VramTier::MidRange10To12Gb, true, 16384);
     let cold_bad = pm.predict_from_context(&bad_q, &policy, &[]);
-    assert!(cold_bad.rationale.iter().any(|r| r.contains("PCIe offload penalty")));
-    assert!(cold_bad.rationale.iter().any(|r| r.contains("WDDM cliff penalty")));
+    assert!(cold_bad
+        .rationale
+        .iter()
+        .any(|r| r.contains("PCIe offload penalty")));
+    assert!(cold_bad
+        .rationale
+        .iter()
+        .any(|r| r.contains("WDDM cliff penalty")));
 
     // 2. Historical similarity across DIFFERENT GPU of the SAME tier (RTX 3080 10 GB)
     let feat_base = PerfFeatures::extract(&hw, &model, 0, &tuning, &plan);
@@ -678,7 +692,12 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
             12288.0,
             10000.0,
             16384.0,
-            &make_tuning(32768, 256 + (i % 3) as u32 * 256, Some((offload * 40.0) as u32), None),
+            &make_tuning(
+                32768,
+                256 + (i % 3) as u32 * 256,
+                Some((offload * 40.0) as u32),
+                None,
+            ),
         );
         let true_decode = (20.0 + 35.0 * offload).max(5.0);
         let true_prefill = (120.0 + 220.0 * offload).max(20.0);
@@ -689,7 +708,12 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
             12288.0,
             "qwen",
             &model_fp,
-            make_tuning(32768, 256 + (i % 3) as u32 * 256, Some((offload * 40.0) as u32), None),
+            make_tuning(
+                32768,
+                256 + (i % 3) as u32 * 256,
+                Some((offload * 40.0) as u32),
+                None,
+            ),
             f,
             true_decode,
             true_prefill,
@@ -747,7 +771,11 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
         "expected positive VRAM correction near +320 MiB, got {}",
         ridge_pred.vram_correction_mb
     );
-    assert!(ridge_pred.confidence >= 0.70, "expected high confidence, got {}", ridge_pred.confidence);
+    assert!(
+        ridge_pred.confidence >= 0.70,
+        "expected high confidence, got {}",
+        ridge_pred.confidence
+    );
 
     // 4. OOM risk increases when history contains OOM on lighter/equal config
     let mut oom_hist = ridge_hist;
@@ -766,14 +794,20 @@ fn performance_model_cold_start_similarity_ridge_and_oom_risk() {
         Some(BenchmarkFailure::Oom),
     ));
     let oom_pred = pm.predict_from_context(&q_ridge, &policy, &oom_hist);
-    assert!(oom_pred.oom_risk >= 0.80, "expected high OOM risk, got {}", oom_pred.oom_risk);
+    assert!(
+        oom_pred.oom_risk >= 0.80,
+        "expected high OOM risk, got {}",
+        oom_pred.oom_risk
+    );
 }
 
 #[tokio::test]
 async fn autotuner_model_guided_pruning_respects_flag_and_computes_accuracy() {
     let model = fake_dense_gguf("dense.gguf", 24, 250);
     let model_fp = compute_model_fingerprint(&model, 0, 0);
-    let vram = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 11000).with_compute_capability(8, 6));
+    let vram = Arc::new(
+        MockVramProvider::from_mb("RTX 3080 Ti", 12288, 11000).with_compute_capability(8, 6),
+    );
     let host = Arc::new(MockHostTelemetry::from_mb(16384, 12000, 6, 12));
     let hw = HardwareProfile::collect(vram.as_ref(), host.as_ref(), None);
     let mut cfg = AppConfig::default().solver;
@@ -924,11 +958,17 @@ async fn autotuner_model_guided_pruning_respects_flag_and_computes_accuracy() {
     assert_eq!(res_pruned.trials[0].phase, CandidatePhase::Baseline);
     assert_eq!(res_pruned.trials[0].status, TrialStatus::Ok);
     assert!(
-        res_pruned.trials.iter().any(|t| t.status == TrialStatus::PrunedByModel),
+        res_pruned
+            .trials
+            .iter()
+            .any(|t| t.status == TrialStatus::PrunedByModel),
         "expected PrunedByModel when confidence >= 0.70 and oom_risk >= 0.75"
     );
     assert!(
-        res_no_prune.trials.iter().all(|t| t.status != TrialStatus::PrunedByModel),
+        res_no_prune
+            .trials
+            .iter()
+            .all(|t| t.status != TrialStatus::PrunedByModel),
         "expected zero PrunedByModel when model_prune=false"
     );
     assert!(starts1.load(Ordering::SeqCst) < starts2.load(Ordering::SeqCst));
@@ -973,7 +1013,10 @@ fn extra_args_conflict_detector_catches_all_managed_flags() {
         "-fa",
         "--spec-type",
     ] {
-        assert!(conflicts.contains(&flag.to_string()), "missing {flag} in {conflicts:?}");
+        assert!(
+            conflicts.contains(&flag.to_string()),
+            "missing {flag} in {conflicts:?}"
+        );
     }
     assert!(!conflicts.contains(&"--jinja".to_string()));
 }
@@ -1003,7 +1046,9 @@ async fn admin_predict_endpoint_auth_404_and_status_cache() {
         threads: None,
         threads_batch: None,
     };
-    let vram = Arc::new(MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10000).with_compute_capability(8, 6));
+    let vram = Arc::new(
+        MockVramProvider::from_mb("RTX 3080 Ti", 12288, 10000).with_compute_capability(8, 6),
+    );
     let runner = Arc::new(CountingRunner {
         base_url: "http://127.0.0.1:1".into(),
         port: 1,
@@ -1069,11 +1114,18 @@ async fn admin_predict_endpoint_auth_404_and_status_cache() {
     req_ok.extensions_mut().insert(loopback);
     let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
     assert_eq!(resp_ok.status(), StatusCode::OK);
-    let body_bytes = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024).await.unwrap();
+    let body_bytes = axum::body::to_bytes(resp_ok.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     let json_ok: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(json_ok["model_id"], "demo-dense");
     assert_eq!(json_ok["vram_tier"], "mid_range_10_to_12gb");
-    assert!(json_ok["prediction"]["predicted_decode_tps"].as_f64().unwrap() > 0.0);
+    assert!(
+        json_ok["prediction"]["predicted_decode_tps"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
 
     // 5. GET /admin/status includes gpu.vram_tier and cached models[].prediction
     let mut req_st = Request::builder()
@@ -1084,8 +1136,15 @@ async fn admin_predict_endpoint_auth_404_and_status_cache() {
     req_st.extensions_mut().insert(loopback);
     let resp_st = app.oneshot(req_st).await.unwrap();
     assert_eq!(resp_st.status(), StatusCode::OK);
-    let st_bytes = axum::body::to_bytes(resp_st.into_body(), 1024 * 1024).await.unwrap();
+    let st_bytes = axum::body::to_bytes(resp_st.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     let st_json: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
     assert_eq!(st_json["gpu"]["vram_tier"], "mid_range_10_to_12gb");
-    assert!(st_json["models"][0]["prediction"]["decode_tps"].as_f64().unwrap() > 0.0);
+    assert!(
+        st_json["models"][0]["prediction"]["decode_tps"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
 }

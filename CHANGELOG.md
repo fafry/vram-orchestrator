@@ -2,6 +2,44 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.9.4] - 2026-12-24
+
+### Fixed
+- **Logging (`src/logging.rs`, `src/main.rs`)**:
+  - Added non-blocking `NonBlockingLogWriter` backed by a dedicated writer thread with periodic `sync_data()` every `2s` (reporting live file size on NTFS while running), `10 MiB` rotation (up to 3 archives), and flushing of fatal startup errors before exit.
+- **Web UI (`src/assets/dashboard.html`)**:
+  - Escaped `j.current_file` and other dynamic strings against DOM XSS.
+  - Fixed `pendingLoadModel`, `authPromptDismissed`, `busyActionCount`, `discoverInspectCache`, `401` handling in `cancelDownload`, `downloadsInFlight`, and stopping polling once optimization completes.
+- **WDDM Guard 2.0 & Lifecycle (`src/supervisor/wddm.rs`, `src/supervisor/process.rs`, `src/config.rs`)**:
+  - Isolated `apply_timings` by `model_id` and `baseline_key(model, preset, ctx)`, used the current baseline in `wddm_recheck`, ignored 0-request sessions in `clean_runs`, and resolved `calibration_file` relative to `config_dir`.
+  - Switched Windows backend spawning to `CREATE_SUSPENDED` → `AssignProcessToJobObject` → `ResumeThread`, added a `5s` timeout on `child.wait()`, and drained/cleaned up `_log_tasks`.
+  - Used `actual_vram_bytes` for `reclaimable` calculations and honored `auto_yield.poll_interval_sec`.
+- **Proxy & Auth (`src/proxy/routes.rs`, `src/config.rs`)**:
+  - Implemented `constant_time_eq` using 32-byte SHA-256 digests, rejected empty `api_key = ""`, and marked API keys with `skip_serializing`.
+  - Hid internal backend port numbers in `/v1/*` error messages, added `OPTIONS` CORS preflight support on `/v1/*` and `/tokenize`, and added `/v1/models/{model}`, `/v1/embeddings`, and `/tokenize` routes.
+- **Tray / Tuner / Performance / Discovery / Doctor / Host (`src/tray.rs`, `src/tuner/`, `src/performance/`, `src/discovery/`, `src/doctor.rs`, `src/host.rs`)**:
+  - Reset the `Warning` tray icon when cleared, handled `TaskbarCreated` and `WM_NULL`, and mapped `0.0.0.0` to `127.0.0.1` when opening the dashboard.
+  - Skipped `mtp=on` when `!has_mtp` and applied MoE strategy handling in `failed_max_layers_by_kv`.
+  - Expanded `RIDGE_DIM = 13`, removed the PCIe penalty for CPU-only plans, and fixed GPU specs for `RTX 4060 Ti 16GB` and `RTX 5080`.
+  - Improved `select_mmproj_index`, switched `.part` cleanup checks to `symlink_metadata`, added a `5s` timeout in `doctor`, and used `read_unaligned` + `OnceLock` in `host.rs`.
+- **Linux / Unix (`src/supervisor/process.rs`, `src/supervisor/autoyield.rs`, `src/host.rs`)**:
+  - Spawned child backends with `process_group(0)` and terminated process groups via `killpg`, added `/proc/{pid}/cmdline` fallback for process naming, respected `cgroup v2` (`memory.max`) limits, and added ARM64 `/proc/cpuinfo` parsing.
+- **Installers, Docs & CI/CD (`scripts/`, `config.example.toml`, `.github/workflows/`, `.gitignore`)**:
+  - Added `-Purge` protection in `uninstall.ps1`, `WaitForExit` and `Get-ConfigPort` fixes in `install*.ps1`, and service restart + semver validation in `install-release.ps1`.
+  - Documented native fields in `config.example.toml` and added `.codegraph/` to `.gitignore`.
+  - SHA-pinned GitHub Actions, added a cross-OS `verify` job, and added `linux-x64.tar.gz` release builds in `release.yml`.
+
+### Русский (v0.9.4)
+
+#### Исправлено
+- **Logging:** неблокирующий `NonBlockingLogWriter` с фоновым потоком, периодическим `sync_data()` каждые `2s` (реальный размер файла на NTFS при работе), ротацией `10 MiB` (до 3 архивов) и сбросом фатальных ошибок старта.
+- **Web UI (`dashboard.html`):** экранирование `j.current_file` и динамических строк против DOM XSS, фиксы `pendingLoadModel`, `authPromptDismissed`, `busyActionCount`, `discoverInspectCache`, `401` в `cancelDownload`, `downloadsInFlight` и остановки polling после завершения оптимизации.
+- **WDDM Guard 2.0 & Lifecycle:** изоляция `apply_timings` по `model_id` и `baseline_key(model, preset, ctx)`, актуальная база в `wddm_recheck`, игнор 0-request сессий в `clean_runs`, резолв `calibration_file` от `config_dir`, Windows `CREATE_SUSPENDED` → `AssignProcessToJobObject` → `ResumeThread`, таймаут `5s` на `child.wait()` и очистка `_log_tasks`, `actual_vram_bytes` для `reclaimable`, уважение `auto_yield.poll_interval_sec`.
+- **Proxy & Auth:** `constant_time_eq` через 32-байтовые SHA-256 дайджесты, запрет пустого `api_key = ""`, `skip_serializing` на ключах, скрытие внутреннего порта в ошибках `/v1/*`, `OPTIONS` CORS preflight на `/v1/*` и `/tokenize`, маршруты `/v1/models/{model}`, `/v1/embeddings` и `/tokenize`.
+- **Tray / Tuner / Performance / Discovery / Doctor / Host:** сброс `Warning`-иконки, обработка `TaskbarCreated` и `WM_NULL`, подмена `0.0.0.0` на `127.0.0.1`, пропуск `mtp=on` при `!has_mtp`, стратегия MoE в `failed_max_layers_by_kv`, расширение `RIDGE_DIM = 13`, снятие PCIe-штрафа для CPU-only, фикс `RTX 4060 Ti 16GB` / `RTX 5080`, умный `select_mmproj_index`, `symlink_metadata` на `.part`, таймаут `5s` в `doctor` и `read_unaligned` + `OnceLock` в `host.rs`.
+- **Linux / Unix:** `process_group(0)` + `killpg`, `/proc/{pid}/cmdline` fallback, лимиты `cgroup v2` (`memory.max`) и ARM64 `/proc/cpuinfo`.
+- **Installers, Docs & CI/CD:** защита `-Purge` в `uninstall.ps1`, `WaitForExit` и фикс `Get-ConfigPort` в `install*.ps1`, перезапуск службы и валидация semver в `install-release.ps1`, нативные поля в `config.example.toml`, SHA-пиннинг Actions, `verify`-job и сборка `linux-x64.tar.gz` в `release.yml`, добавление `.codegraph/` в `.gitignore`.
+
 ## [0.9.3] - 2026-12-24
 
 ### Security

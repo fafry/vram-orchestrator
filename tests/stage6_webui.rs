@@ -336,8 +336,14 @@ async fn dashboard_serves_html_on_loopback_and_blocks_non_loopback_or_missing_co
     assert!(html.contains("id=\"vram-dashboard\""));
     assert!(html.contains("vram-orchestrator"));
     assert!(!html.contains("super-secret-token"));
-    assert!(!html.contains("http://"), "dashboard HTML must not contain http:// links");
-    assert!(!html.contains("https://"), "dashboard HTML must not contain https:// links");
+    assert!(
+        !html.contains("http://"),
+        "dashboard HTML must not contain http:// links"
+    );
+    assert!(
+        !html.contains("https://"),
+        "dashboard HTML must not contain https:// links"
+    );
 
     // GET /ui redirects to /.
     let ui_resp = app
@@ -347,7 +353,10 @@ async fn dashboard_serves_html_on_loopback_and_blocks_non_loopback_or_missing_co
         .unwrap();
     assert!(ui_resp.status().is_redirection());
     assert_eq!(
-        ui_resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()),
+        ui_resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok()),
         Some("/")
     );
 
@@ -387,7 +396,13 @@ async fn admin_status_includes_extended_telemetry_without_leaking_secrets() {
     // Missing auth returns 401.
     let unauth = app
         .clone()
-        .oneshot(req_with_peer("GET", "/admin/status", Some(loopback), None, None))
+        .oneshot(req_with_peer(
+            "GET",
+            "/admin/status",
+            Some(loopback),
+            None,
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -470,7 +485,8 @@ async fn admin_load_validates_unknown_locked_and_loads_detached() {
     assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
 
     // Query parameter with active Game Lock -> 503 Service Unavailable with Retry-After.
-    sup.manual_lock(Some(5), Some("Unit test lock".into())).await;
+    sup.manual_lock(Some(5), Some("Unit test lock".into()))
+        .await;
     let locked = app
         .clone()
         .oneshot(req_with_peer(
@@ -516,7 +532,10 @@ async fn admin_load_validates_unknown_locked_and_loads_detached() {
             assert!(!st.launch_plan.unwrap().strategy.is_empty());
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for Ready");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Ready"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 

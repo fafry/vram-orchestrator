@@ -145,7 +145,63 @@ pub struct DoctorConfigSection {
     pub models: Vec<DoctorModelReport>,
 }
 
-/// Probes a backend executable (`--version` and `--help`) for version and flag support.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn run_probe_command(path: &Path, arg: &str) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut cmd = Command::new(path);
+    cmd.arg(arg).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("{arg} timed out after {}s", PROBE_TIMEOUT.as_secs()),
+                ));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(25)),
+        }
+    };
+    let stdout = stdout_task.join().unwrap_or_default();
+    let stderr = stderr_task.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Probes a backend executable (`--version` and `--help`) for version and flag support
+/// with a 5-second timeout and exit code validation.
 pub fn probe_backend_binary(name: &str, path: &Path) -> DoctorBackendSection {
     let exists = path.exists();
     let mut flags = BTreeMap::new();
@@ -165,15 +221,11 @@ pub fn probe_backend_binary(name: &str, path: &Path) -> DoctorBackendSection {
 
     let mut version = None;
     let mut error = None;
-    let mut cmd_ver = Command::new(path);
-    cmd_ver.arg("--version");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd_ver.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd_ver.output() {
+    match run_probe_command(path, "--version") {
         Ok(out) => {
+            if !out.status.success() {
+                error = Some(format!("--version exited with {}", out.status));
+            }
             let combined = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -190,15 +242,11 @@ pub fn probe_backend_binary(name: &str, path: &Path) -> DoctorBackendSection {
         }
     }
 
-    let mut cmd_help = Command::new(path);
-    cmd_help.arg("--help");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd_help.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd_help.output() {
+    match run_probe_command(path, "--help") {
         Ok(out) => {
+            if !out.status.success() && error.is_none() {
+                error = Some(format!("--help exited with {}", out.status));
+            }
             let help_text = format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -228,7 +276,9 @@ pub fn probe_backend_binary(name: &str, path: &Path) -> DoctorBackendSection {
 
 /// Matches a CLI flag token in `--help` text without false positives (e.g. `-t` inside `-ts`).
 fn help_flag_present(help_text: &str, flag: &str) -> bool {
-    for token in help_text.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '[' || c == ']') {
+    for token in
+        help_text.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == '[' || c == ']')
+    {
         if token == flag {
             return true;
         }
@@ -285,13 +335,42 @@ pub fn collect_doctor_report(
             })
             .collect();
         let eval = AutoYieldEvaluator::new(&cfg.auto_yield);
-        let procs = vram
+        let backend_exe_names: Vec<String> = {
+            let mut names = Vec::new();
+            if cfg.backends.is_empty() {
+                if let Some(n) = cfg
+                    .server
+                    .llama_server_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                {
+                    names.push(n.to_ascii_lowercase());
+                }
+            } else {
+                for path in cfg.backends.values() {
+                    if let Some(n) = path.file_name().and_then(|s| s.to_str()) {
+                        let lower = n.to_ascii_lowercase();
+                        if !names.contains(&lower) {
+                            names.push(lower);
+                        }
+                    }
+                }
+            }
+            names
+        };
+        let procs: Vec<DoctorGpuProcess> = vram
             .query_all_processes(selected)
             .unwrap_or_default()
             .into_iter()
             .map(|p| {
                 let name = inspector.process_name(p.pid);
-                let ignored = name.as_deref().is_some_and(|n| eval.is_ignored(n));
+                let is_self_backend = name.as_deref().is_some_and(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    backend_exe_names.iter().any(|b| b == &lower)
+                });
+                let ignored = is_self_backend
+                    || p.pid == std::process::id()
+                    || name.as_deref().is_some_and(|n| eval.is_ignored(n));
                 DoctorGpuProcess {
                     pid: p.pid,
                     name,
@@ -368,7 +447,11 @@ pub fn collect_doctor_report(
     // 4. Config & Models dry-run
     let (config_valid, validation_error, resolved_models) = match cfg.validate() {
         Ok(models) => (true, None, models),
-        Err(e) => (false, Some(format!("{e:#}")), cfg.resolved_models().unwrap_or_else(|_| cfg.models.clone())),
+        Err(e) => (
+            false,
+            Some(format!("{e:#}")),
+            cfg.resolved_models().unwrap_or_else(|_| cfg.models.clone()),
+        ),
     };
 
     let mut config_warnings = Vec::new();
@@ -392,6 +475,12 @@ pub fn collect_doctor_report(
     }
 
     let mut model_reports = Vec::new();
+    let backend_holding_vram = gpu_section.active_processes.iter().any(|p| {
+        p.name.as_deref().is_some_and(|n| {
+            let lower = n.to_ascii_lowercase();
+            lower.contains("llama-server") || lower.contains("vram-orchestrator")
+        })
+    });
     for m in resolved_models {
         let backend_name = cfg
             .resolve_backend(m.backend.as_deref())
@@ -434,7 +523,10 @@ pub fn collect_doctor_report(
         }
         match GgufModelInfo::parse(&m.path) {
             Ok(info) => {
-                let draft_info = m.draft_path.as_deref().and_then(|p| GgufModelInfo::parse(p).ok());
+                let draft_info = m
+                    .draft_path
+                    .as_deref()
+                    .and_then(|p| GgufModelInfo::parse(p).ok());
                 let mmproj_spec = m.mmproj_path.as_deref().and_then(|p| {
                     estimate_mmproj_bytes(p).ok().map(|bytes| MmprojSpec {
                         path: p.to_path_buf(),
@@ -453,6 +545,10 @@ pub fn collect_doctor_report(
                         &host,
                         &solver_cfg,
                     );
+                    let mut warnings = res.warnings;
+                    if backend_holding_vram && !res.strict_gpu_satisfied {
+                        warnings.push("Note: a local llama-server / vram-orchestrator instance is currently holding VRAM; dry-run reflects currently free VRAM".to_string());
+                    }
                     DoctorDryRunSummary {
                         strategy: format!("{:?}", res.strategy),
                         context_size: res.ctx_size,
@@ -465,7 +561,7 @@ pub fn collect_doctor_report(
                         projected_vram_mb: res.memory.total_projected_bytes as f64 / MIB as f64,
                         host_offload_mb: res.host_offload_bytes as f64 / MIB as f64,
                         strict_gpu_satisfied: res.strict_gpu_satisfied,
-                        warnings: res.warnings,
+                        warnings,
                     }
                 });
                 model_reports.push(DoctorModelReport {
@@ -595,7 +691,12 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
             lines.push(format!(
                 "  Active processes: {} ({} ignored)",
                 report.gpu.active_processes.len(),
-                report.gpu.active_processes.iter().filter(|p| p.ignored).count()
+                report
+                    .gpu
+                    .active_processes
+                    .iter()
+                    .filter(|p| p.ignored)
+                    .count()
             ));
             for p in &report.gpu.active_processes {
                 let name = p.name.as_deref().unwrap_or("<protected>");
@@ -810,10 +911,16 @@ mod tests {
         assert_eq!(json["gpu"]["selected_gpu_index"], 0);
         assert_eq!(json["gpu"]["selection_mode"], "auto_max_vram");
         assert_eq!(json["gpu"]["gpus"][0]["vendor"], "NVIDIA");
-        assert_eq!(json["gpu"]["gpus"][0]["compute_capability"], serde_json::json!([8, 6]));
+        assert_eq!(
+            json["gpu"]["gpus"][0]["compute_capability"],
+            serde_json::json!([8, 6])
+        );
         assert_eq!(json["host"]["cpu_model"], "Mock CPU");
         assert_eq!(json["host"]["base_freq_mhz"], 3600);
-        assert_eq!(json["host"]["isa_features"], serde_json::json!(["AVX2", "FMA"]));
+        assert_eq!(
+            json["host"]["isa_features"],
+            serde_json::json!(["AVX2", "FMA"])
+        );
         assert_eq!(json["host"]["recommended_threads"], 8);
         assert_eq!(json["host"]["recommended_threads_batch"], 10);
         assert!(json["hardware"]["fingerprint"]["hash"].is_string());
@@ -866,16 +973,17 @@ mod tests {
         let mut safe_cfg = cfg;
         safe_cfg.auto_yield.min_free_vram_mb = 256;
         safe_cfg.solver.safety_margin_mb = 512;
-        let safe_report = collect_doctor_report(&safe_cfg, None, &vram, &host, &insp, |name, path| {
-            DoctorBackendSection {
-                name: name.into(),
-                path: path.to_string_lossy().into_owned(),
-                exists: false,
-                version: None,
-                supported_flags: BTreeMap::new(),
-                error: None,
-            }
-        });
+        let safe_report =
+            collect_doctor_report(&safe_cfg, None, &vram, &host, &insp, |name, path| {
+                DoctorBackendSection {
+                    name: name.into(),
+                    path: path.to_string_lossy().into_owned(),
+                    exists: false,
+                    version: None,
+                    supported_flags: BTreeMap::new(),
+                    error: None,
+                }
+            });
         assert!(safe_report.config.warnings.is_empty());
     }
 }

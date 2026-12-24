@@ -282,7 +282,8 @@ impl AutoYieldEvaluator {
     }
 
     pub fn is_ignored(&self, name: &str) -> bool {
-        self.ignore_lower.contains(&name.trim().to_ascii_lowercase())
+        self.ignore_lower
+            .contains(&name.trim().to_ascii_lowercase())
     }
 
     pub fn is_force_lock(&self, name: &str) -> bool {
@@ -419,9 +420,9 @@ impl AutoYieldEvaluator {
         if report.force_match {
             self.consecutive_hits = 0;
             return Some(YieldDecision {
-                reason: report
-                    .reason
-                    .unwrap_or_else(|| format!("force-lock process: {}", report.triggers.join(", "))),
+                reason: report.reason.unwrap_or_else(|| {
+                    format!("force-lock process: {}", report.triggers.join(", "))
+                }),
                 triggering_process: report.triggering_process,
                 triggers: report.triggers,
                 immediate: true,
@@ -475,10 +476,31 @@ pub(crate) fn extract_linux_exe_name(target: &std::path::Path) -> Option<String>
     }
 }
 
+/// Extracts the basename from `argv[0]` inside `/proc/<pid>/cmdline` bytes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn extract_linux_cmdline_name(cmdline: &[u8]) -> Option<String> {
+    let first = cmdline.split(|&b| b == 0).next()?;
+    let s = std::str::from_utf8(first).ok()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(s).file_name()?.to_str()?.trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_process_name(pid: u32) -> Option<String> {
     if let Ok(exe_path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
         if let Some(name) = extract_linux_exe_name(&exe_path) {
+            return Some(name);
+        }
+    }
+    if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+        if let Some(name) = extract_linux_cmdline_name(&cmdline) {
             return Some(name);
         }
     }
@@ -538,15 +560,32 @@ mod tests {
         let inspector = MockInspector { names };
 
         let procs = vec![
-            GpuProcess { pid: 10, used_memory_bytes: None },
-            GpuProcess { pid: 11, used_memory_bytes: None },
-            GpuProcess { pid: 12, used_memory_bytes: Some(200 * MIB) },
-            GpuProcess { pid: 777, used_memory_bytes: None }, // protected system PID (None name)
-            GpuProcess { pid: 99, used_memory_bytes: Some(5000 * MIB) }, // own llama-server PID
+            GpuProcess {
+                pid: 10,
+                used_memory_bytes: None,
+            },
+            GpuProcess {
+                pid: 11,
+                used_memory_bytes: None,
+            },
+            GpuProcess {
+                pid: 12,
+                used_memory_bytes: Some(200 * MIB),
+            },
+            GpuProcess {
+                pid: 777,
+                used_memory_bytes: None,
+            }, // protected system PID (None name)
+            GpuProcess {
+                pid: 99,
+                used_memory_bytes: Some(5000 * MIB),
+            }, // own llama-server PID
         ];
 
         for _ in 0..5 {
-            assert!(eval.evaluate(true, Some(99), &vram(4000), &procs, &inspector).is_none());
+            assert!(eval
+                .evaluate(true, Some(99), &vram(4000), &procs, &inspector)
+                .is_none());
         }
     }
 
@@ -567,17 +606,26 @@ mod tests {
         }];
 
         // Tick 1: transient spike must NOT trigger.
-        assert!(eval.evaluate(true, Some(99), &vram(4000), &game, &inspector).is_none());
+        assert!(eval
+            .evaluate(true, Some(99), &vram(4000), &game, &inspector)
+            .is_none());
         // Spike disappears -> debounce resets.
-        assert!(eval.evaluate(true, Some(99), &vram(4000), &[], &inspector).is_none());
+        assert!(eval
+            .evaluate(true, Some(99), &vram(4000), &[], &inspector)
+            .is_none());
         // Tick 1 again -> still must NOT trigger.
-        assert!(eval.evaluate(true, Some(99), &vram(4000), &game, &inspector).is_none());
+        assert!(eval
+            .evaluate(true, Some(99), &vram(4000), &game, &inspector)
+            .is_none());
         // Tick 2 consecutive -> MUST trigger!
         let decision = eval
             .evaluate(true, Some(99), &vram(4000), &game, &inspector)
             .expect("expected Auto-Yield trigger on tick 2");
         assert!(decision.reason.contains("game.exe"));
-        assert_eq!(decision.triggering_process.as_deref(), Some("game.exe (pid 4242)"));
+        assert_eq!(
+            decision.triggering_process.as_deref(),
+            Some("game.exe (pid 4242)")
+        );
     }
 
     #[test]
@@ -592,7 +640,9 @@ mod tests {
             names: HashMap::new(),
         };
 
-        assert!(eval.evaluate(true, None, &vram(300), &[], &inspector).is_none());
+        assert!(eval
+            .evaluate(true, None, &vram(300), &[], &inspector)
+            .is_none());
         let decision = eval
             .evaluate(true, None, &vram(300), &[], &inspector)
             .expect("expected low-VRAM trigger");

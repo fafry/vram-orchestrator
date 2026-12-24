@@ -54,7 +54,10 @@ pub enum OffloadStrategy {
     },
     MoeExpertsCpu,
     MoeAndPerLayerEmbdCpu,
-    PartialLayers { gpu_layers: u32, total_layers: u32 },
+    PartialLayers {
+        gpu_layers: u32,
+        total_layers: u32,
+    },
 }
 
 /// Optional multimodal projector (`--mmproj`) specification for the solver.
@@ -248,7 +251,13 @@ pub fn kv_cache_bytes(
     ctx_size: u32,
     parallel: u32,
 ) -> u64 {
-    kv_cache_bytes_with_batch(model, kv_type, ctx_size, parallel, DEFAULT_SWA_BATCH_FALLBACK)
+    kv_cache_bytes_with_batch(
+        model,
+        kv_type,
+        ctx_size,
+        parallel,
+        DEFAULT_SWA_BATCH_FALLBACK,
+    )
 }
 
 /// Conservative upper-bound VRAM estimate for a single recurrent / SSM layer state (FP32).
@@ -792,8 +801,7 @@ fn build_partial_moe_plan(
                 override_tensors,
                 gpu_moe_layers,
                 total_moe_layers,
-                gpu_moe_bytes: gpu_moe_static_bytes
-                    .saturating_add(unindexed_moe),
+                gpu_moe_bytes: gpu_moe_static_bytes.saturating_add(unindexed_moe),
                 cpu_moe_bytes,
                 mtp_enabled,
                 moe_cache_mib: Some(cache_mib),
@@ -941,7 +949,9 @@ fn build_weight_strategies(model: &GgufModelInfo, cfg: &SolverConfig) -> Vec<Wei
                 cpu_moe_bytes: model.moe_expert_bytes,
             });
         } else {
-            let gpu_after_moe = model.total_weights_bytes.saturating_sub(model.moe_expert_bytes);
+            let gpu_after_moe = model
+                .total_weights_bytes
+                .saturating_sub(model.moe_expert_bytes);
             strategies.push(WeightStrategy {
                 kind: OffloadStrategy::MoeExpertsCpu,
                 weights_gpu_bytes: gpu_after_moe,
@@ -967,7 +977,10 @@ pub fn enforce_flash_attn_invariant(
 ) -> (FlashAttnMode, bool) {
     let forced_for_quant = kv_k.requires_flash_attn() || kv_v.requires_flash_attn();
     if configured != FlashAttnMode::On {
-        (FlashAttnMode::On, forced_for_quant || configured == FlashAttnMode::Off)
+        (
+            FlashAttnMode::On,
+            forced_for_quant || configured == FlashAttnMode::Off,
+        )
     } else {
         (FlashAttnMode::On, false)
     }
@@ -1109,14 +1122,9 @@ pub fn solve_with_capabilities(
                 for &kv in &kv_prefs {
                     let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
                     let mtp_on = should_enable_mtp(model, cfg, 0);
-                    let compute_bytes = estimate_compute_buffer_bytes(
-                        model,
-                        ctx,
-                        cfg.ubatch_size,
-                        parallel,
-                        fa,
-                    )
-                    .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
+                    let compute_bytes =
+                        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa)
+                            .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
                     let draft_bytes = validated_draft
                         .map(|d| {
                             estimate_draft_model_bytes_with_batch(
@@ -1291,14 +1299,9 @@ pub fn solve_with_capabilities(
                 for &kv in &kv_prefs {
                     let (fa, forced) = enforce_flash_attn_invariant(kv, kv, cfg.flash_attn);
                     let mtp_on = should_enable_mtp(model, cfg, 0);
-                    let compute_bytes = estimate_compute_buffer_bytes(
-                        model,
-                        ctx,
-                        cfg.ubatch_size,
-                        parallel,
-                        fa,
-                    )
-                    .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
+                    let compute_bytes =
+                        estimate_compute_buffer_bytes(model, ctx, cfg.ubatch_size, parallel, fa)
+                            .saturating_add(if mtp_on { MTP_EXTRA_RESERVE_BYTES } else { 0 });
                     let draft_bytes = validated_draft
                         .map(|d| {
                             estimate_draft_model_bytes_with_batch(
@@ -1829,10 +1832,10 @@ fn quote_arg(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use super::*;
     use crate::gguf::{LayerFootprint, SsmInfo};
     use crate::vram::{MockVramProvider, VramProvider};
+    use std::collections::BTreeMap;
 
     fn make_llama_8b() -> GgufModelInfo {
         let dense_per_layer = 135 * MIB; // ~4320 MiB total layers
@@ -2070,7 +2073,11 @@ mod tests {
             .map(|i| LayerFootprint {
                 index: i,
                 dense_bytes: 50 * MIB,
-                moe_expert_bytes: if i == 0 || i == 3 { 400 * MIB } else { 200 * MIB },
+                moe_expert_bytes: if i == 0 || i == 3 {
+                    400 * MIB
+                } else {
+                    200 * MIB
+                },
                 head_count_kv: 2,
                 is_recurrent: i != 3,
             })
@@ -2103,7 +2110,8 @@ mod tests {
             strict_gpu: true,
             ..Default::default()
         };
-        let compute_base = estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
+        let compute_base =
+            estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
         let kv_b = kv_cache_bytes(&m, KvCacheType::F16, 4096, 1);
         let rec_b = recurrent_state_bytes(&m, 1);
         let skeleton = 400 * MIB + kv_b + rec_b;
@@ -2161,16 +2169,19 @@ mod tests {
             strict_gpu: true,
             ..Default::default()
         };
-        let compute_base = estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
+        let compute_base =
+            estimate_compute_buffer_bytes(&m, 4096, cfg.ubatch_size, 1, FlashAttnMode::On);
         let kv_b = kv_cache_bytes(&m, KvCacheType::F16, 4096, 1);
         let rec_b = recurrent_state_bytes(&m, 1);
-        let skeleton = (m.total_weights_bytes
-            - m.moe_expert_bytes
-            - m.per_layer_embd_bytes
-            - m.mtp_bytes)
-            + kv_b
-            + rec_b;
-        let free_tight = cfg.safety_margin_mb * MIB + cfg.cuda_overhead_mb * MIB + compute_base + skeleton + 100 * MIB;
+        let skeleton =
+            (m.total_weights_bytes - m.moe_expert_bytes - m.per_layer_embd_bytes - m.mtp_bytes)
+                + kv_b
+                + rec_b;
+        let free_tight = cfg.safety_margin_mb * MIB
+            + cfg.cuda_overhead_mb * MIB
+            + compute_base
+            + skeleton
+            + 100 * MIB;
         let vram = VramInfo {
             index: 0,
             vendor: "NVIDIA".into(),
@@ -2229,13 +2240,12 @@ mod tests {
         assert_eq!(arg_value(&r_static.args, "-t"), Some("8")); // 6 + (12-6)/3
         assert_eq!(arg_value(&r_static.args, "-tb"), Some("10")); // max(6, 12-2)
         let ot_s = arg_value(&r_static.args, "-ot").unwrap();
-        assert!(!ot_s.contains("40"), "MTP layer 40 must not be in -ot: {ot_s}");
+        assert!(
+            !ot_s.contains("40"),
+            "MTP layer 40 must not be in -ot: {ot_s}"
+        );
         assert!(r_static.ram_warning.is_some());
-        assert!(r_static
-            .ram_warning
-            .as_deref()
-            .unwrap()
-            .contains("1.2x"));
+        assert!(r_static.ram_warning.as_deref().unwrap().contains("1.2x"));
 
         // 2. dynamic_cache puts blk.0..39 on CPU (never blk.40!) and sizes --moe-cache-mib.
         let cfg_dyn = SolverConfig {
@@ -2244,7 +2254,10 @@ mod tests {
             ..cfg_static.clone()
         };
         let r_dyn = solve_with_host(&m, None, &vram, &host, &cfg_dyn);
-        assert!(matches!(r_dyn.strategy, OffloadStrategy::MoeDynamicCache { .. }));
+        assert!(matches!(
+            r_dyn.strategy,
+            OffloadStrategy::MoeDynamicCache { .. }
+        ));
         assert!(r_dyn.mtp_enabled);
         let cache_mib = r_dyn.moe_cache_mib.expect("expected moe_cache_mib");
         assert_eq!(cache_mib % MOE_CACHE_GRANULARITY_MIB, 0);
@@ -2253,9 +2266,15 @@ mod tests {
             arg_value(&r_dyn.args, "--moe-cache-mib"),
             Some(cache_mib.to_string().as_str())
         );
-        assert_eq!(arg_value(&r_dyn.args, "--moe-cache-cpu-share"), Some("0.95"));
+        assert_eq!(
+            arg_value(&r_dyn.args, "--moe-cache-cpu-share"),
+            Some("0.95")
+        );
         let ot_d = arg_value(&r_dyn.args, "-ot").unwrap();
-        assert!(!ot_d.contains("40"), "MTP layer 40 must stay on GPU: {ot_d}");
+        assert!(
+            !ot_d.contains("40"),
+            "MTP layer 40 must stay on GPU: {ot_d}"
+        );
         assert!(ot_d.contains("39"));
         assert!(r_dyn.memory.headroom_after_load_bytes >= 0);
 
@@ -2266,10 +2285,16 @@ mod tests {
             ..cfg_static.clone()
         };
         let r_hyb = solve_with_host(&m, None, &vram, &host, &cfg_hyb);
-        assert!(matches!(r_hyb.strategy, OffloadStrategy::HybridMoeCache { .. }));
+        assert!(matches!(
+            r_hyb.strategy,
+            OffloadStrategy::HybridMoeCache { .. }
+        ));
         assert!(r_hyb.gpu_moe_layers > 0 && r_hyb.gpu_moe_layers < 40);
         assert!(r_hyb.moe_cache_mib.unwrap() >= MOE_CACHE_MIN_MIB);
-        assert_eq!(arg_value(&r_hyb.args, "--moe-cache-cpu-share"), Some("0.50"));
+        assert_eq!(
+            arg_value(&r_hyb.args, "--moe-cache-cpu-share"),
+            Some("0.50")
+        );
         assert!(r_hyb.mtp_enabled);
         let ot_h = arg_value(&r_hyb.args, "-ot").unwrap();
         assert!(!ot_h.contains("40"));
@@ -2292,7 +2317,10 @@ mod tests {
             ..cfg_static
         };
         let r_auto = solve_with_host(&m, None, &vram, &host, &cfg_auto);
-        assert!(matches!(r_auto.strategy, OffloadStrategy::PartialMoeOffload { .. }));
+        assert!(matches!(
+            r_auto.strategy,
+            OffloadStrategy::PartialMoeOffload { .. }
+        ));
         assert!(r_auto.gpu_moe_layers < r_auto.total_moe_layers);
         assert!(!r_auto.mtp_enabled);
         assert!(arg_value(&r_auto.args, "--spec-type").is_none());
@@ -2322,7 +2350,10 @@ mod tests {
             ..Default::default()
         };
         let res = solve(&m, None, &vram, &cfg);
-        assert!(matches!(res.strategy, OffloadStrategy::PartialLayers { .. }));
+        assert!(matches!(
+            res.strategy,
+            OffloadStrategy::PartialLayers { .. }
+        ));
         assert!(res.ngl < 32);
         assert!(res.strict_gpu_satisfied);
         assert!(res.memory.headroom_after_load_bytes >= 0);
@@ -2432,7 +2463,10 @@ mod tests {
         let r1 = solve(&main, Some(&draft_bad_vocab), &vram, &cfg);
         assert!(r1.draft_model_path.is_none());
         assert_eq!(r1.memory.draft_model_bytes, 0);
-        assert!(r1.warnings.iter().any(|w| w.contains("vocab_size mismatch")));
+        assert!(r1
+            .warnings
+            .iter()
+            .any(|w| w.contains("vocab_size mismatch")));
 
         let r2 = solve(&main, Some(&draft_bad_tok), &vram, &cfg);
         assert!(r2.draft_model_path.is_none());
@@ -2555,7 +2589,10 @@ mod tests {
             ..Default::default()
         };
         let res = solve(&m, None, &vram, &cfg);
-        assert!(matches!(res.strategy, OffloadStrategy::PartialLayers { .. }));
+        assert!(matches!(
+            res.strategy,
+            OffloadStrategy::PartialLayers { .. }
+        ));
         // Full KV alone (4096 MiB) + fixed (580 MiB) = 4676 MiB > usable (~4300 MiB),
         // so the old code gave ngl = 0. Layer-wise KV puts > 10 layers on GPU cleanly!
         assert!(
@@ -2640,7 +2677,10 @@ mod tests {
         };
         let res = solve(&m, None, &vram, &cfg);
         assert!(res.strict_gpu_satisfied);
-        assert_eq!(res.ctx_size, 32768, "must preserve target_context instead of shrinking to min_ctx for AllGpu");
+        assert_eq!(
+            res.ctx_size, 32768,
+            "must preserve target_context instead of shrinking to min_ctx for AllGpu"
+        );
         assert_eq!(res.kv_type_k, KvCacheType::F16);
         assert!(matches!(
             res.strategy,
@@ -2672,7 +2712,10 @@ mod tests {
             OffloadStrategy::PartialLayers { gpu_layers, total_layers: 32 } if gpu_layers == res_partial.ngl && gpu_layers > 0
         ));
         let expected_cli_ngl = (res_partial.ngl + 1).to_string();
-        assert_eq!(arg_value(&res_partial.args, "-ngl"), Some(expected_cli_ngl.as_str()));
+        assert_eq!(
+            arg_value(&res_partial.args, "-ngl"),
+            Some(expected_cli_ngl.as_str())
+        );
 
         // Case 2: fit_ngl == 0 -> report/plan and CLI flag both remain 0.
         let vram_tiny = MockVramProvider::from_mb("Tiny GPU", 1024, 512)

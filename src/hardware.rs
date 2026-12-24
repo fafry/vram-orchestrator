@@ -263,10 +263,7 @@ impl HardwareProfile {
             })
             .collect();
 
-        let selected_gpu = gpus
-            .iter()
-            .find(|g| g.selected)
-            .or_else(|| gpus.first());
+        let selected_gpu = gpus.iter().find(|g| g.selected).or_else(|| gpus.first());
 
         let (est_t, est_tb) = compute_auto_threads(&host);
         let cpu = CpuProfile {
@@ -300,7 +297,10 @@ impl HardwareProfile {
             kind: BackendKind::Cpu,
             available: true,
             detail: Some(if cpu.isa_features.is_empty() {
-                format!("{} physical / {} logical cores", cpu.physical_cores, cpu.logical_cores)
+                format!(
+                    "{} physical / {} logical cores",
+                    cpu.physical_cores, cpu.logical_cores
+                )
             } else {
                 format!(
                     "{} physical / {} logical cores ({})",
@@ -385,9 +385,13 @@ mod tests {
 
     #[test]
     fn fingerprint_is_stable_and_changes_with_hardware() {
-        let h1 = MockHostTelemetry::from_mb(16384, 10000, 6, 12)
-            .with_cpu_details(Some("Intel i5-12400".into()), Some(2500), vec!["AVX2".into()]);
-        let v1 = MockVramProvider::from_mb("RTX 3080 Ti", 12288, 9000).with_compute_capability(8, 6);
+        let h1 = MockHostTelemetry::from_mb(16384, 10000, 6, 12).with_cpu_details(
+            Some("Intel i5-12400".into()),
+            Some(2500),
+            vec!["AVX2".into()],
+        );
+        let v1 =
+            MockVramProvider::from_mb("RTX 3080 Ti", 12288, 9000).with_compute_capability(8, 6);
         let p1 = HardwareProfile::collect(&v1, &h1, None);
         let p2 = HardwareProfile::collect(&v1, &h1, None);
         assert_eq!(p1.fingerprint, p2.fingerprint);

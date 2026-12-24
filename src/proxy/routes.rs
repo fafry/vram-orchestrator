@@ -7,16 +7,19 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER,
+};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, options, post};
 use axum::{Json, Router};
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::config::ResolvedAuth;
@@ -63,7 +66,10 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/status", get(admin_status_handler))
         .route("/admin/load", post(admin_load_handler))
         .route("/admin/unload", post(admin_unload_handler))
-        .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
+        .route(
+            "/admin/calibration/reset",
+            post(admin_calibration_reset_handler),
+        )
         .route("/admin/profiles", get(admin_profiles_handler))
         .route("/admin/profiles/reset", post(admin_profiles_reset_handler))
         .route("/admin/predict", get(admin_predict_handler))
@@ -71,21 +77,52 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/unlock", post(admin_unlock_handler))
         .route("/admin/preset", post(admin_preset_handler))
         .route("/admin/models/rescan", post(admin_models_rescan_handler))
-        .route("/admin/discover/recommended", get(admin_discover_recommended_handler))
+        .route(
+            "/admin/discover/recommended",
+            get(admin_discover_recommended_handler),
+        )
         .route("/admin/discover/search", get(admin_discover_search_handler))
-        .route("/admin/discover/inspect", get(admin_discover_inspect_handler))
+        .route(
+            "/admin/discover/inspect",
+            get(admin_discover_inspect_handler),
+        )
         .route("/admin/downloads", get(admin_downloads_handler))
-        .route("/admin/downloads/start", post(admin_downloads_start_handler))
-        .route("/admin/downloads/cancel", post(admin_downloads_cancel_handler))
+        .route(
+            "/admin/downloads/start",
+            post(admin_downloads_start_handler),
+        )
+        .route(
+            "/admin/downloads/cancel",
+            post(admin_downloads_cancel_handler),
+        )
         .route("/admin/optimize/start", post(admin_optimize_start_handler))
         .route("/admin/optimize/status", get(admin_optimize_status_handler))
-        .route("/admin/optimize/cancel", post(admin_optimize_cancel_handler))
+        .route(
+            "/admin/optimize/cancel",
+            post(admin_optimize_cancel_handler),
+        )
         .layer(DefaultBodyLimit::max(ADMIN_MAX_BODY_BYTES));
 
     let v1_routes = Router::new()
         .route("/v1/models", get(list_models_handler))
-        .route("/v1/chat/completions", post(proxy_completion_handler))
-        .route("/v1/completions", post(proxy_completion_handler))
+        .route("/v1/models/{model}", get(get_model_handler))
+        .route(
+            "/v1/chat/completions",
+            post(proxy_completion_handler).options(v1_cors_preflight_handler),
+        )
+        .route(
+            "/v1/completions",
+            post(proxy_completion_handler).options(v1_cors_preflight_handler),
+        )
+        .route(
+            "/v1/embeddings",
+            post(proxy_completion_handler).options(v1_cors_preflight_handler),
+        )
+        .route(
+            "/tokenize",
+            post(proxy_completion_handler).options(v1_cors_preflight_handler),
+        )
+        .route("/v1/models", options(v1_cors_preflight_handler))
         .layer(DefaultBodyLimit::max(V1_MAX_BODY_BYTES));
 
     Router::new()
@@ -94,7 +131,10 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/health", get(health_handler))
         .merge(admin_routes)
         .merge(v1_routes)
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -103,18 +143,9 @@ async fn dashboard_handler() -> impl IntoResponse {
         [
             (CONTENT_TYPE, "text/html; charset=utf-8"),
             (CACHE_CONTROL, "no-store"),
-            (
-                HeaderName::from_static("x-frame-options"),
-                "DENY",
-            ),
-            (
-                HeaderName::from_static("x-content-type-options"),
-                "nosniff",
-            ),
-            (
-                HeaderName::from_static("referrer-policy"),
-                "no-referrer",
-            ),
+            (HeaderName::from_static("x-frame-options"), "DENY"),
+            (HeaderName::from_static("x-content-type-options"), "nosniff"),
+            (HeaderName::from_static("referrer-policy"), "no-referrer"),
             (
                 HeaderName::from_static("content-security-policy"),
                 DASHBOARD_CSP,
@@ -128,11 +159,12 @@ async fn ui_redirect_handler() -> Redirect {
     Redirect::temporary("/")
 }
 
-/// Constant-time comparison against an expected secret byte slice (prevents timing leaks).
+/// Constant-time comparison using fixed-length SHA-256 digests (does not leak secret length).
 pub fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
-    let mut diff: u8 = u8::from(provided.len() != expected.len());
-    for (i, &eb) in expected.iter().enumerate() {
-        let pb = provided.get(i).copied().unwrap_or(0);
+    let provided_hash = Sha256::digest(provided);
+    let expected_hash = Sha256::digest(expected);
+    let mut diff: u8 = 0;
+    for (pb, eb) in provided_hash.iter().zip(expected_hash.iter()) {
         diff |= pb ^ eb;
     }
     diff == 0
@@ -171,7 +203,11 @@ fn parse_host_and_port(raw: &str) -> Option<(&str, Option<u16>)> {
         }
         let port_str = after.strip_prefix(':')?;
         let port: u16 = port_str.parse().ok()?;
-        return if port > 0 { Some((host, Some(port))) } else { None };
+        return if port > 0 {
+            Some((host, Some(port)))
+        } else {
+            None
+        };
     }
     match trimmed.rsplit_once(':') {
         Some((h, port_str)) if !h.contains(':') => {
@@ -246,7 +282,10 @@ fn has_non_empty_content_length(headers: &HeaderMap) -> bool {
 }
 
 fn check_csrf_headers(headers: &HeaderMap, method: &Method, path: &str) -> Option<Response> {
-    if !matches!(*method, Method::POST | Method::PUT | Method::DELETE | Method::PATCH) {
+    if !matches!(
+        *method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) {
         return None;
     }
 
@@ -316,7 +355,7 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
 
     let is_ui = path == "/" || path == "/ui";
     let is_admin = path == "/admin" || path.starts_with("/admin/");
-    let is_v1 = path == "/v1" || path.starts_with("/v1/");
+    let is_v1 = path == "/v1" || path.starts_with("/v1/") || path == "/tokenize";
     let is_loopback_bind =
         crate::config::is_loopback_host(&state.supervisor.app_config().server.host);
 
@@ -402,6 +441,9 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
             }
         }
     } else if is_v1 {
+        if *req.method() == Method::OPTIONS {
+            return next.run(req).await;
+        }
         if state.auth.api_key.is_none() {
             if let Some(resp) = check_csrf_headers(req.headers(), req.method(), path) {
                 return resp;
@@ -494,10 +536,10 @@ struct DownloadCancelRequest {
 
 async fn admin_models_rescan_handler(State(state): State<ProxyState>) -> Response {
     match state.supervisor.rescan_models().await {
-        Ok(summary) => Json(
-            serde_json::to_value(summary).unwrap_or_else(|e| json!({"error": e.to_string()})),
-        )
-        .into_response(),
+        Ok(summary) => {
+            Json(serde_json::to_value(summary).unwrap_or_else(|e| json!({"error": e.to_string()})))
+                .into_response()
+        }
         Err(e) => openai_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -551,11 +593,7 @@ async fn admin_discover_search_handler(
             "repos": repos,
         }))
         .into_response(),
-        Err(e) => openai_error(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            format!("{e:#}"),
-        ),
+        Err(e) => openai_error(StatusCode::BAD_GATEWAY, "upstream_error", format!("{e:#}")),
     }
 }
 
@@ -612,15 +650,11 @@ async fn admin_discover_inspect_handler(
         .inspect_repo(repo, probe_top, &hw, &solver_cfg, &history)
         .await
     {
-        Ok(res) => Json(
-            serde_json::to_value(res).unwrap_or_else(|e| json!({"error": e.to_string()})),
-        )
-        .into_response(),
-        Err(e) => openai_error(
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            format!("{e:#}"),
-        ),
+        Ok(res) => {
+            Json(serde_json::to_value(res).unwrap_or_else(|e| json!({"error": e.to_string()})))
+                .into_response()
+        }
+        Err(e) => openai_error(StatusCode::BAD_GATEWAY, "upstream_error", format!("{e:#}")),
     }
 }
 
@@ -629,10 +663,7 @@ async fn admin_downloads_handler(State(state): State<ProxyState>) -> Json<serde_
     Json(serde_json::to_value(snap).unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
 
-async fn admin_downloads_start_handler(
-    State(state): State<ProxyState>,
-    body: Bytes,
-) -> Response {
+async fn admin_downloads_start_handler(State(state): State<ProxyState>, body: Bytes) -> Response {
     let req: crate::discovery::DownloadStartRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -670,11 +701,7 @@ async fn admin_downloads_start_handler(
     let (quants, mmprojs) = match state.supervisor.hf_client().fetch_repo_tree(repo).await {
         Ok(t) => t,
         Err(e) => {
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_error",
-                format!("{e:#}"),
-            );
+            return openai_error(StatusCode::BAD_GATEWAY, "upstream_error", format!("{e:#}"));
         }
     };
     let Some(matched_quant) = quants
@@ -689,8 +716,15 @@ async fn admin_downloads_start_handler(
     };
     let mut files = matched_quant.files;
     if req.include_mmproj {
-        let selected = match req.mmproj_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(mp) => mmprojs.into_iter().find(|m| m.path == mp || m.filename == mp),
+        let selected = match req
+            .mmproj_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(mp) => mmprojs
+                .into_iter()
+                .find(|m| m.path == mp || m.filename == mp),
             None => mmprojs.into_iter().next(),
         };
         if let Some(mp) = selected {
@@ -718,10 +752,7 @@ async fn admin_downloads_start_handler(
     }
 }
 
-async fn admin_downloads_cancel_handler(
-    State(state): State<ProxyState>,
-    body: Bytes,
-) -> Response {
+async fn admin_downloads_cancel_handler(State(state): State<ProxyState>, body: Bytes) -> Response {
     let req: DownloadCancelRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -737,22 +768,15 @@ async fn admin_downloads_cancel_handler(
         .downloader()
         .cancel(req.id.trim(), req.cleanup)
     {
-        Ok(job) => Json(
-            serde_json::to_value(job).unwrap_or_else(|e| json!({"error": e.to_string()})),
-        )
-        .into_response(),
-        Err(e) => openai_error(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("{e:#}"),
-        ),
+        Ok(job) => {
+            Json(serde_json::to_value(job).unwrap_or_else(|e| json!({"error": e.to_string()})))
+                .into_response()
+        }
+        Err(e) => openai_error(StatusCode::NOT_FOUND, "not_found", format!("{e:#}")),
     }
 }
 
-async fn admin_optimize_start_handler(
-    State(state): State<ProxyState>,
-    body: Bytes,
-) -> Response {
+async fn admin_optimize_start_handler(State(state): State<ProxyState>, body: Bytes) -> Response {
     let params: OptimizeStartParams = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -862,14 +886,17 @@ async fn admin_preset_handler(
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "missing 'preset' parameter (pass JSON {\"preset\": \"...\"} or query ?preset=...)".to_string(),
+            "missing 'preset' parameter (pass JSON {\"preset\": \"...\"} or query ?preset=...)"
+                .to_string(),
         );
     }
 
     let should_unload = unload_active.or(query.unload_active).unwrap_or(true);
     match state.supervisor.set_preset(preset_id, should_unload).await {
-        Ok(report) => Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
-            .into_response(),
+        Ok(report) => {
+            Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+                .into_response()
+        }
         Err(err) => map_supervisor_error(err),
     }
 }
@@ -933,7 +960,8 @@ async fn admin_load_handler(
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "missing 'model' parameter (pass JSON {\"model\": \"...\"} or query ?model=...)".to_string(),
+            "missing 'model' parameter (pass JSON {\"model\": \"...\"} or query ?model=...)"
+                .to_string(),
         );
     };
 
@@ -1018,10 +1046,10 @@ async fn admin_predict_handler(
     };
 
     match state.supervisor.predict_model_async(model_id).await {
-        Ok(report) => Json(
-            serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})),
-        )
-        .into_response(),
+        Ok(report) => {
+            Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+                .into_response()
+        }
         Err(err) => map_supervisor_error(err),
     }
 }
@@ -1135,6 +1163,72 @@ async fn health_handler() -> Json<serde_json::Value> {
     }))
 }
 
+async fn v1_cors_preflight_handler(headers: HeaderMap) -> Response {
+    let host_header = headers.get(HOST).and_then(|v| v.to_str().ok());
+    let origin_val = headers.get(ORIGIN).and_then(|v| v.to_str().ok());
+    if let Some(origin) = origin_val {
+        if !is_allowed_loopback_origin(origin, host_header) {
+            return openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "CORS preflight rejected for non-loopback Origin".to_string(),
+            );
+        }
+    }
+    let mut resp = Response::builder().status(StatusCode::NO_CONTENT);
+    if let Some(h) = resp.headers_mut() {
+        if let Some(origin) = origin_val {
+            if let Ok(hv) = HeaderValue::from_str(origin) {
+                h.insert(HeaderName::from_static("access-control-allow-origin"), hv);
+            }
+        }
+        h.insert(
+            HeaderName::from_static("access-control-allow-methods"),
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        h.insert(
+            HeaderName::from_static("access-control-allow-headers"),
+            HeaderValue::from_static("Content-Type, Authorization, X-Api-Key, X-Force-Load"),
+        );
+        h.insert(
+            HeaderName::from_static("access-control-max-age"),
+            HeaderValue::from_static("600"),
+        );
+        h.insert(
+            HeaderName::from_static("vary"),
+            HeaderValue::from_static("Origin"),
+        );
+    }
+    resp.body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+}
+
+async fn get_model_handler(
+    State(state): State<ProxyState>,
+    AxumPath(model_id): AxumPath<String>,
+) -> Response {
+    let exists = state
+        .supervisor
+        .model_profiles()
+        .into_iter()
+        .any(|m| m.id == model_id);
+    if exists {
+        Json(OpenAiModelObject {
+            id: model_id,
+            object: "model",
+            created: 0,
+            owned_by: "local",
+        })
+        .into_response()
+    } else {
+        openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            format!("model '{model_id}' not found"),
+        )
+    }
+}
+
 async fn list_models_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
     let data: Vec<OpenAiModelObject> = state
         .supervisor
@@ -1170,10 +1264,17 @@ async fn proxy_completion_handler(
         }
     };
 
+    let active_fallback_model = if uri.path() == "/tokenize" {
+        state.supervisor.active_state().await.map(|s| s.model_id)
+    } else {
+        None
+    };
     let Some(model_id) = parsed
         .get("model")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or(active_fallback_model)
     else {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -1181,6 +1282,7 @@ async fn proxy_completion_handler(
             "missing required string field 'model'".to_string(),
         );
     };
+    let model_id = model_id.as_str();
 
     let force_load = headers
         .get("x-force-load")
@@ -1239,12 +1341,13 @@ async fn proxy_completion_handler(
             return openai_error(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
-                format!("failed to reach backend for model '{model_id}': {e}"),
+                format!("failed to reach backend for model '{model_id}'"),
             );
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream.headers().get(CONTENT_TYPE).cloned();
     let is_sse = content_type
         .as_ref()
@@ -1291,12 +1394,15 @@ async fn proxy_completion_handler(
             return openai_error(
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
-                format!("failed reading backend response for model '{model_id}': {e}"),
+                format!("failed reading backend response for model '{model_id}'"),
             );
         }
     };
     if let Some(sample) = extract_timings_from_json_bytes(&resp_bytes) {
-        state.supervisor.record_timings_async(model_id, sample).await;
+        state
+            .supervisor
+            .record_timings_async(model_id, sample)
+            .await;
     }
     drop(lease);
 
@@ -1504,12 +1610,16 @@ fn openai_error(status: StatusCode, err_type: &str, message: String) -> Response
 
 fn map_supervisor_error(err: SupervisorError) -> Response {
     match err {
-        SupervisorError::ModelNotFound(msg) => {
-            openai_error(StatusCode::NOT_FOUND, "invalid_request_error", format!("model '{msg}' not found"))
-        }
-        SupervisorError::InvalidPreset(msg) => {
-            openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("unknown preset '{msg}'"))
-        }
+        SupervisorError::ModelNotFound(msg) => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            format!("model '{msg}' not found"),
+        ),
+        SupervisorError::InvalidPreset(msg) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("unknown preset '{msg}'"),
+        ),
         SupervisorError::GpuLocked(info) => {
             let mut resp = (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1545,21 +1655,29 @@ fn map_supervisor_error(err: SupervisorError) -> Response {
                 .insert(RETRY_AFTER, HeaderValue::from_static("15"));
             resp
         }
-        SupervisorError::Busy { reason } => {
-            openai_error(StatusCode::CONFLICT, "conflict", reason)
-        }
-        SupervisorError::Cancelled { .. } => {
-            openai_error(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", err.to_string())
-        }
-        SupervisorError::InsufficientVram { .. } => {
-            openai_error(StatusCode::INSUFFICIENT_STORAGE, "insufficient_vram", err.to_string())
-        }
+        SupervisorError::Busy { reason } => openai_error(StatusCode::CONFLICT, "conflict", reason),
+        SupervisorError::Cancelled { .. } => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backend_unavailable",
+            err.to_string(),
+        ),
+        SupervisorError::InsufficientVram { .. } => openai_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "insufficient_vram",
+            err.to_string(),
+        ),
         SupervisorError::BackendStartFailed { .. } | SupervisorError::BackendTimeout { .. } => {
-            openai_error(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", err.to_string())
+            openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "backend_unavailable",
+                err.to_string(),
+            )
         }
-        SupervisorError::MetadataError { .. } | SupervisorError::GpuError(_) => {
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", err.to_string())
-        }
+        SupervisorError::MetadataError { .. } | SupervisorError::GpuError(_) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            err.to_string(),
+        ),
     }
 }
 

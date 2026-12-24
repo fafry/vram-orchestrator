@@ -247,14 +247,8 @@ async fn setup_hotfix(start_delay: Duration, wddm_cfg: Option<WddmGuardConfig>) 
     let tmp = tempfile::tempdir().unwrap();
     let cal_file = tmp.path().join("vram_calibration.json");
     let mut models_map = HashMap::new();
-    models_map.insert(
-        PathBuf::from("a.gguf"),
-        fake_model("a.gguf", "arch_a", 500),
-    );
-    models_map.insert(
-        PathBuf::from("b.gguf"),
-        fake_model("b.gguf", "arch_b", 550),
-    );
+    models_map.insert(PathBuf::from("a.gguf"), fake_model("a.gguf", "arch_a", 500));
+    models_map.insert(PathBuf::from("b.gguf"), fake_model("b.gguf", "arch_b", 550));
 
     let models = vec![
         ModelProfile {
@@ -428,12 +422,11 @@ async fn switching_out_resets_when_switch_is_interrupted() {
     assert_eq!(*h.runner.started_models.lock().unwrap(), vec!["model-a"]);
 
     let sup = Arc::clone(&h.supervisor);
-    let switch_res = tokio::time::timeout(
-        Duration::from_millis(120),
-        sup.acquire("model-b"),
-    )
-    .await;
-    assert!(switch_res.is_err(), "switch should time out while model-a lease is held");
+    let switch_res = tokio::time::timeout(Duration::from_millis(120), sup.acquire("model-b")).await;
+    assert!(
+        switch_res.is_err(),
+        "switch should time out while model-a lease is held"
+    );
 
     // Release lease after switch future was dropped/interrupted.
     drop(held_lease);
@@ -549,7 +542,10 @@ async fn background_load_cancels_immediately_on_shutdown() {
         .unwrap();
     assert_eq!(req_res.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(h.runner.cancelled_mid_load.load(Ordering::SeqCst));
-    assert_eq!(h.supervisor.admin_status().state, vram_orchestrator::supervisor::RuntimePhase::Idle);
+    assert_eq!(
+        h.supervisor.admin_status().state,
+        vram_orchestrator::supervisor::RuntimePhase::Idle
+    );
 }
 
 #[tokio::test]

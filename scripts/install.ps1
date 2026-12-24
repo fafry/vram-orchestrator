@@ -23,9 +23,17 @@ function Get-ConfigPort {
     if (-not (Test-Path -LiteralPath $Path)) {
         return 8080
     }
-    $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-    if ($content -match '(?ms)\[server\].*?^\s*port\s*=\s*(\d+)') {
-        return [int]$Matches[1]
+    $inServer = $false
+    foreach ($rawLine in (Get-Content -LiteralPath $Path -ErrorAction SilentlyContinue)) {
+        $line = ($rawLine -replace '#.*$', '').Trim()
+        if (-not $line) { continue }
+        if ($line -match '^\[([^\]]+)\]$') {
+            $inServer = $Matches[1].Trim().Equals("server", [System.StringComparison]::OrdinalIgnoreCase)
+            continue
+        }
+        if ($inServer -and $line -match '^port\s*=\s*(\d+)$') {
+            return [int]$Matches[1]
+        }
     }
     return 8080
 }
@@ -92,8 +100,24 @@ $runningProcs = Get-Process -Name "vram-orchestrator" -ErrorAction SilentlyConti
     }
 if ($runningProcs) {
     if ($PSCmdlet.ShouldProcess($InstalledExe, "Stop existing vram-orchestrator process")) {
-        $runningProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 500
+        foreach ($proc in $runningProcs) {
+            try {
+                $proc | Stop-Process -Force -ErrorAction SilentlyContinue
+                $null = $proc.WaitForExit(5000)
+            } catch {
+                Write-Verbose "WaitForExit skipped: $_"
+            }
+        }
+        # Verify executable file lock is released before overwriting.
+        for ($i = 0; $i -lt 10; $i++) {
+            try {
+                $fs = [System.IO.File]::Open($InstalledExe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                $fs.Close()
+                break
+            } catch {
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
 }
 

@@ -5,8 +5,38 @@
 //! with zero extra DLL dependencies and no subprocess spawning.
 
 use serde::Serialize;
+use std::sync::OnceLock;
 
 pub const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct StaticCpuInfo {
+    logical_cores: u32,
+    physical_cores: u32,
+    cpu_model: Option<String>,
+    base_freq_mhz: Option<u32>,
+    isa_features: Vec<String>,
+}
+
+fn cached_static_cpu_info() -> &'static StaticCpuInfo {
+    static CACHE: OnceLock<StaticCpuInfo> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+            .max(1);
+        let physical_cores = detect_physical_cores(logical_cores);
+        let (cpu_model, base_freq_mhz) = detect_cpu_identity();
+        let isa_features = detect_isa_features();
+        StaticCpuInfo {
+            logical_cores,
+            physical_cores,
+            cpu_model,
+            base_freq_mhz,
+            isa_features,
+        }
+    })
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HostInfo {
@@ -31,22 +61,16 @@ pub struct RealHostTelemetry;
 
 impl HostTelemetry for RealHostTelemetry {
     fn query_host(&self) -> HostInfo {
-        let logical_cores = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1)
-            .max(1);
-        let physical_cores = detect_physical_cores(logical_cores);
+        let cpu = cached_static_cpu_info();
         let (total_ram_bytes, available_ram_bytes) = detect_ram_bytes();
-        let (cpu_model, base_freq_mhz) = detect_cpu_identity();
-        let isa_features = detect_isa_features();
         HostInfo {
             total_ram_bytes,
             available_ram_bytes,
-            physical_cores,
-            logical_cores,
-            cpu_model,
-            base_freq_mhz,
-            isa_features,
+            physical_cores: cpu.physical_cores,
+            logical_cores: cpu.logical_cores,
+            cpu_model: cpu.cpu_model.clone(),
+            base_freq_mhz: cpu.base_freq_mhz,
+            isa_features: cpu.isa_features.clone(),
         }
     }
 }
@@ -57,7 +81,12 @@ pub struct MockHostTelemetry {
 }
 
 impl MockHostTelemetry {
-    pub fn from_mb(total_mb: u64, available_mb: u64, physical_cores: u32, logical_cores: u32) -> Self {
+    pub fn from_mb(
+        total_mb: u64,
+        available_mb: u64,
+        physical_cores: u32,
+        logical_cores: u32,
+    ) -> Self {
         Self {
             info: HostInfo {
                 total_ram_bytes: total_mb.saturating_mul(MIB),
@@ -129,11 +158,7 @@ fn detect_physical_cores(logical_fallback: u32) -> u32 {
 
     let mut needed: u32 = 0;
     unsafe {
-        GetLogicalProcessorInformationEx(
-            RelationProcessorCore,
-            std::ptr::null_mut(),
-            &mut needed,
-        );
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut needed);
     }
     if needed == 0 {
         return (logical_fallback / 2).max(1);
@@ -145,7 +170,8 @@ fn detect_physical_cores(logical_fallback: u32) -> u32 {
     let ok = unsafe {
         GetLogicalProcessorInformationEx(
             RelationProcessorCore,
-            buf.as_mut_ptr().cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            buf.as_mut_ptr()
+                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
             &mut needed,
         )
     };
@@ -155,16 +181,17 @@ fn detect_physical_cores(logical_fallback: u32) -> u32 {
 
     let bytes = buf.as_ptr().cast::<u8>();
     let total = needed as usize;
+    let header_min = std::mem::size_of::<i32>() + std::mem::size_of::<u32>();
     let mut offset = 0usize;
     let mut cores = 0u32;
-    while offset + std::mem::size_of::<u32>() * 2 <= total {
-        let entry = unsafe {
-            bytes
-                .add(offset)
-                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
-        };
-        let (rel, size) = unsafe { ((*entry).Relationship, (*entry).Size as usize) };
-        if size == 0 || offset + size > total {
+    while offset.saturating_add(header_min) <= total {
+        // SAFETY: `offset + header_min <= total <= buf.len() * 8`; use read_unaligned because
+        // variable-sized entries are not guaranteed to match full struct alignment.
+        let rel = unsafe { std::ptr::read_unaligned(bytes.add(offset).cast::<i32>()) };
+        let size = unsafe {
+            std::ptr::read_unaligned(bytes.add(offset + std::mem::size_of::<i32>()).cast::<u32>())
+        } as usize;
+        if size < header_min || offset.saturating_add(size) > total {
             break;
         }
         if rel == RelationProcessorCore {
@@ -182,23 +209,58 @@ fn detect_physical_cores(logical_fallback: u32) -> u32 {
 
 #[cfg(unix)]
 fn detect_ram_bytes() -> (u64, u64) {
-    let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
-        return (0, 0);
-    };
     let mut total = 0u64;
     let mut avail = 0u64;
-    for line in content.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                total = kb.saturating_mul(1024);
+    if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    total = kb.saturating_mul(1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    avail = kb.saturating_mul(1024);
+                }
             }
-        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
-                avail = kb.saturating_mul(1024);
+        }
+    }
+    // Respect Linux container cgroup v2 memory limits when smaller than physical RAM.
+    if let Some((cg_max, cg_cur)) = read_cgroup_v2_memory() {
+        if total == 0 || cg_max < total {
+            total = cg_max;
+            let cg_avail = cg_max.saturating_sub(cg_cur);
+            if avail == 0 || cg_avail < avail {
+                avail = cg_avail;
             }
         }
     }
     (total, avail)
+}
+
+#[cfg(unix)]
+fn read_cgroup_v2_memory() -> Option<(u64, u64)> {
+    let raw_max = std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?;
+    let trimmed = raw_max.trim();
+    if trimmed == "max" || trimmed.is_empty() {
+        return None;
+    }
+    let max_bytes = trimmed.parse::<u64>().ok()?;
+    if max_bytes == 0 {
+        return None;
+    }
+    let cur_bytes = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((max_bytes, cur_bytes))
 }
 
 #[cfg(unix)]
@@ -241,7 +303,8 @@ fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
         .collect();
     let mut hkey: HKEY = std::ptr::null_mut();
     // SAFETY: read-only registry open on well-known HKLM CPU key.
-    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    let status =
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
     if status != 0 || hkey.is_null() {
         return (None, None);
     }
@@ -319,6 +382,7 @@ fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
     let mut base_freq_mhz = None;
 
     if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
+        let mut arm_model_fallback = None;
         for line in content.lines() {
             if cpu_model.is_none() {
                 if let Some(rest) = line.strip_prefix("model name") {
@@ -326,6 +390,18 @@ fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
                         let trimmed = val.trim();
                         if !trimmed.is_empty() {
                             cpu_model = Some(trimmed.to_string());
+                        }
+                    }
+                } else if arm_model_fallback.is_none() {
+                    if let Some(rest) = line
+                        .strip_prefix("Model")
+                        .or_else(|| line.strip_prefix("Hardware"))
+                    {
+                        if let Some((_, val)) = rest.split_once(':') {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() {
+                                arm_model_fallback = Some(trimmed.to_string());
+                            }
                         }
                     }
                 }
@@ -345,10 +421,15 @@ fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
                 break;
             }
         }
+        if cpu_model.is_none() {
+            cpu_model = arm_model_fallback;
+        }
     }
 
     if base_freq_mhz.is_none() {
-        if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency") {
+        if let Ok(raw) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency")
+        {
             if let Ok(khz) = raw.trim().parse::<u64>() {
                 if khz > 0 {
                     base_freq_mhz = Some((khz / 1000) as u32);

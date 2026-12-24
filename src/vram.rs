@@ -162,7 +162,11 @@ pub fn select_gpu_index(configured: Option<u32>, gpus: &[VramInfo]) -> u32 {
         return idx;
     }
     gpus.iter()
-        .max_by(|a, b| a.total_bytes.cmp(&b.total_bytes).then_with(|| b.index.cmp(&a.index)))
+        .max_by(|a, b| {
+            a.total_bytes
+                .cmp(&b.total_bytes)
+                .then_with(|| b.index.cmp(&a.index))
+        })
         .map(|g| g.index)
         .unwrap_or(0)
 }
@@ -191,9 +195,7 @@ impl NvmlProvider {
         F: Fn(&Nvml) -> std::result::Result<T, NvmlError>,
     {
         let cell = NVML_CACHE.get_or_init(|| Mutex::new(None));
-        let mut guard = cell
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         for attempt in 0..2 {
             if guard.is_none() {
@@ -437,7 +439,10 @@ mod tests {
 
     #[test]
     fn unavailable_wddm_gpu_memory_keeps_process() {
-        assert_eq!(map_used_gpu_memory(UsedGpuMemory::Used(512 * MIB)), Some(512 * MIB));
+        assert_eq!(
+            map_used_gpu_memory(UsedGpuMemory::Used(512 * MIB)),
+            Some(512 * MIB)
+        );
         assert_eq!(map_used_gpu_memory(UsedGpuMemory::Unavailable), None);
     }
 

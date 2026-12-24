@@ -1841,10 +1841,12 @@
       let countdownTimer = null;
       let lastPollAtMs = 0;
       let inFlight = false;
+      let downloadsInFlight = false;
       let authModalOpen = false;
+      let authPromptDismissed = false;
       let pendingLoadModel = null;
       let pendingLoadUntilMs = 0;
-      let busyAction = false;
+      let busyActionCount = 0;
       let currentTab = "dashboard";
       let discoverFilter = "recommended";
       let discoverRecommended = [];
@@ -1854,6 +1856,8 @@
       let prevDownloadStatuses = {};
       let downloadsPollTimer = null;
       let mmprojSelections = {};
+
+      const isBusy = () => busyActionCount > 0;
 
       const el = (id) => document.getElementById(id);
 
@@ -1932,15 +1936,20 @@
         return `${r}s`;
       }
 
-      function openAuthModal(errorMsg = "") {
+      function openAuthModal(errorMsg = "", force = false) {
+        if (!force && authPromptDismissed) return;
+        authPromptDismissed = false;
         authModalOpen = true;
         el("auth-modal-error").textContent = errorMsg;
         el("auth-modal").classList.add("open");
         setTimeout(() => el("auth-key-input").focus(), 40);
       }
 
-      function closeAuthModal() {
+      function closeAuthModal(cancelled = false) {
         authModalOpen = false;
+        if (cancelled) {
+          authPromptDismissed = true;
+        }
         el("auth-modal-error").textContent = "";
         el("auth-modal").classList.remove("open");
       }
@@ -2177,13 +2186,13 @@
           }
         }
         const optDisabledTitle = isOptimizing ? "Disabled while optimization is running" : "";
-        el("quick-load-btn").disabled = modelIds.length === 0 || lock.locked || busyAction || isOptimizing;
+        el("quick-load-btn").disabled = modelIds.length === 0 || lock.locked || isBusy() || isOptimizing;
         el("quick-load-btn").title = optDisabledTitle;
 
         // Preset buttons
         el("preset-buttons").innerHTML = presets.map((p) => {
           const isAct = p.id === activePreset;
-          const dis = busyAction || isOptimizing;
+          const dis = isBusy() || isOptimizing;
           return `<button type="button" class="preset-btn ${isAct ? "active" : ""}" data-preset="${escapeHtml(p.id)}" ${dis ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>${escapeHtml(p.label)}</button>`;
         }).join("");
 
@@ -2246,7 +2255,7 @@
               tunedMetaHtml = `
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.25);font-size:12px;">
                   <span class="mono" style="color:#6ee7b7;">Tuned: ${Number(ts.decode_tps).toFixed(1)} tok/s decode · ${escapeHtml(spd)}</span>
-                  <button class="btn btn-danger-outline btn-sm" type="button" data-action="reset-profile" data-model="${escapeHtml(m.id)}" style="padding:2px 8px;font-size:11px;" ${busyAction ? "disabled" : ""}>Reset</button>
+                  <button class="btn btn-danger-outline btn-sm" type="button" data-action="reset-profile" data-model="${escapeHtml(m.id)}" style="padding:2px 8px;font-size:11px;" ${isBusy() ? "disabled" : ""}>Reset</button>
                 </div>
               `;
             } else if (m.prediction) {
@@ -2269,8 +2278,8 @@
             if (isActive) {
               actionHtml = `
                 <span class="badge green">ACTIVE</span>
-                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || busyAction ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
-                <button class="btn btn-danger-outline btn-sm" type="button" data-action="unload" ${busyAction ? "disabled" : ""}>UNLOAD</button>
+                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || isBusy() ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
+                <button class="btn btn-danger-outline btn-sm" type="button" data-action="unload" ${isBusy() ? "disabled" : ""}>UNLOAD</button>
               `;
             } else if (isLoading) {
               actionHtml = `
@@ -2280,8 +2289,8 @@
               `;
             } else {
               actionHtml = `
-                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || busyAction ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
-                <button class="btn btn-accent btn-sm" type="button" data-action="load" data-model="${escapeHtml(m.id)}" ${lock.locked || busyAction || isOptimizing ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>LOAD MODEL</button>
+                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || isBusy() ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
+                <button class="btn btn-accent btn-sm" type="button" data-action="load" data-model="${escapeHtml(m.id)}" ${lock.locked || isBusy() || isOptimizing ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>LOAD MODEL</button>
               `;
             }
 
@@ -2346,11 +2355,11 @@
                 <option value="60">1h</option>
                 <option value="120">2h</option>
               </select>
-              <button class="btn btn-purple-outline btn-sm" id="panel-lock-btn" type="button" ${busyAction ? "disabled" : ""}>${escapeHtml(btnLabel)}</button>
+              <button class="btn btn-purple-outline btn-sm" id="panel-lock-btn" type="button" ${isBusy() ? "disabled" : ""}>${escapeHtml(btnLabel)}</button>
             `;
             el("lock-duration-select").value = savedDur;
           } else {
-            el("panel-lock-btn").disabled = busyAction;
+            el("panel-lock-btn").disabled = isBusy();
           }
         };
         if (lock.locked) {
@@ -2366,9 +2375,9 @@
           renderLockTimersOnly();
           if (lock.mode === "manual") {
             if (!el("panel-unlock-btn")) {
-              lockControls.innerHTML = `<button class="btn btn-green-outline btn-sm" id="panel-unlock-btn" type="button" ${busyAction ? "disabled" : ""}>Unlock</button>`;
+              lockControls.innerHTML = `<button class="btn btn-green-outline btn-sm" id="panel-unlock-btn" type="button" ${isBusy() ? "disabled" : ""}>Unlock</button>`;
             } else {
-              el("panel-unlock-btn").disabled = busyAction;
+              el("panel-unlock-btn").disabled = isBusy();
             }
           } else {
             renderLockForm("Manual Lock");
@@ -2474,7 +2483,11 @@
           render(data);
 
           const runningNow = Boolean(data.optimization?.running || data.state === "optimizing");
-          if (runningNow || wasOptimizing || (data.optimization && data.optimization.job_id && data.optimization.job_id !== dismissedOptJobId)) {
+          const optJobId = data.optimization?.job_id || null;
+          const optStatus = data.optimization?.status || "idle";
+          const optTerminal = optStatus === "completed" || optStatus === "cancelled_by_user" || optStatus === "cancelled_by_game_lock" || optStatus === "failed";
+          const alreadyFetchedTerminal = optTerminal && lastOptSnapshot && lastOptSnapshot.job_id === optJobId && lastOptSnapshot.status === optStatus;
+          if (runningNow || wasOptimizing || (optJobId && optJobId !== dismissedOptJobId && !alreadyFetchedTerminal)) {
             await fetchOptimizeStatus();
           }
 
@@ -2506,8 +2519,8 @@
       }
 
       async function triggerLoad(modelId) {
-        if (!modelId || busyAction) return;
-        busyAction = true;
+        if (!modelId || isBusy()) return;
+        busyActionCount++;
         pendingLoadModel = modelId;
         pendingLoadUntilMs = Date.now() + 8000;
         if (lastStatus) render(lastStatus);
@@ -2518,11 +2531,13 @@
           });
           if (resp.status === 401) {
             pendingLoadModel = null;
-            openAuthModal("Authentication required.");
+            pendingLoadUntilMs = 0;
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
             pendingLoadModel = null;
+            pendingLoadUntilMs = 0;
             const msg = await readErrorMessage(resp);
             toast(`Load failed: ${msg}`, "error");
             return;
@@ -2530,26 +2545,28 @@
           const data = await resp.json();
           if (data.status === "already_ready") {
             pendingLoadModel = null;
+            pendingLoadUntilMs = 0;
             toast(`Model '${modelId}' is already ready`, "success");
           } else {
             toast(`Model loading: ${modelId}...`, "warn");
           }
         } catch (err) {
           pendingLoadModel = null;
+          pendingLoadUntilMs = 0;
           toast(`Load error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
 
       async function triggerUnload() {
-        if (busyAction) return;
-        busyAction = true;
+        if (isBusy()) return;
+        busyActionCount++;
         try {
           const resp = await apiFetch("/admin/unload", { method: "POST" });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -2561,14 +2578,14 @@
         } catch (err) {
           toast(`Unload error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
 
       async function triggerLock(minutes) {
-        if (busyAction) return;
-        busyAction = true;
+        if (isBusy()) return;
+        busyActionCount++;
         try {
           const body = { reason: "Web UI manual lock" };
           if (minutes > 0) body.minutes = minutes;
@@ -2577,7 +2594,7 @@
             body: JSON.stringify(body),
           });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -2588,18 +2605,18 @@
         } catch (err) {
           toast(`Lock error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
 
       async function triggerUnlock() {
-        if (busyAction) return;
-        busyAction = true;
+        if (isBusy()) return;
+        busyActionCount++;
         try {
           const resp = await apiFetch("/admin/unlock", { method: "POST" });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -2615,21 +2632,21 @@
         } catch (err) {
           toast(`Unlock error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
 
       async function triggerPreset(presetId) {
-        if (!presetId || busyAction) return;
-        busyAction = true;
+        if (!presetId || isBusy()) return;
+        busyActionCount++;
         try {
           const resp = await apiFetch("/admin/preset", {
             method: "POST",
             body: JSON.stringify({ preset: presetId, unload_active: true }),
           });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -2641,18 +2658,18 @@
         } catch (err) {
           toast(`Preset error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
 
       async function triggerResetCalibration() {
-        if (busyAction) return;
-        busyAction = true;
+        if (isBusy()) return;
+        busyActionCount++;
         try {
           const resp = await apiFetch("/admin/calibration/reset", { method: "POST" });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -2663,7 +2680,7 @@
         } catch (err) {
           toast(`Reset error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           await fetchStatus();
         }
       }
@@ -2980,11 +2997,11 @@
 
       async function triggerResetProfile(modelId) {
         if (!confirm(`Reset saved tuned profile for "${modelId}"?`)) return;
-        busyAction = true;
+        busyActionCount++;
         try {
           const resp = await apiFetch(`/admin/profiles/reset?model=${encodeURIComponent(modelId)}`, { method: "POST" });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           const data = await resp.json().catch(() => ({}));
@@ -2997,7 +3014,7 @@
         } catch (err) {
           toast(`Network error: ${err}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
         }
       }
 
@@ -3041,15 +3058,15 @@
       }
 
       async function triggerRescanLocal() {
-        if (busyAction) return;
-        busyAction = true;
+        if (isBusy()) return;
+        busyActionCount++;
         const btn = el("rescan-local-btn");
         btn.disabled = true;
         btn.textContent = "Scanning...";
         try {
           const resp = await apiFetch("/admin/models/rescan", { method: "POST" });
           if (resp.status === 401) {
-            openAuthModal("Authentication required.");
+            openAuthModal("Authentication required.", true);
             return;
           }
           if (!resp.ok) {
@@ -3062,7 +3079,7 @@
         } catch (err) {
           toast(`Rescan error: ${err.message}`, "error");
         } finally {
-          busyAction = false;
+          busyActionCount = Math.max(0, busyActionCount - 1);
           btn.disabled = false;
           btn.textContent = "Rescan Local";
         }
@@ -3136,18 +3153,21 @@
           return;
         }
         expandedRepo = repoId;
-        if (!discoverInspectCache[repoId]) {
+        const cached = discoverInspectCache[repoId];
+        if (!cached || cached.error) {
           discoverInspectCache[repoId] = { loading: true, data: null, error: null };
           renderDiscoverRepos();
           try {
             const resp = await apiFetch(`/admin/discover/inspect?repo=${encodeURIComponent(repoId)}&probe_top=4`);
             if (resp.status === 401) {
-              openAuthModal("Authentication required.");
-              discoverInspectCache[repoId] = null;
+              openAuthModal("Authentication required.", true);
+              delete discoverInspectCache[repoId];
               return;
             }
             if (!resp.ok) {
-              discoverInspectCache[repoId] = { loading: false, data: null, error: await readErrorMessage(resp) };
+              // Do not cache failed responses permanently; show error briefly and allow retry on next open.
+              const errMsg = await readErrorMessage(resp);
+              discoverInspectCache[repoId] = { loading: false, data: null, error: errMsg };
             } else {
               const data = await resp.json();
               discoverInspectCache[repoId] = { loading: false, data, error: null };
@@ -3157,6 +3177,10 @@
           }
         }
         renderDiscoverRepos();
+        // Drop error entries from persistent cache after rendering so reopening retries cleanly.
+        if (discoverInspectCache[repoId] && discoverInspectCache[repoId].error) {
+          delete discoverInspectCache[repoId];
+        }
       }
 
       function renderInspectPanelHtml(repoId) {
@@ -3306,6 +3330,10 @@
             method: "POST",
             body: JSON.stringify({ id: jobId, cleanup: false }),
           });
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.", true);
+            return;
+          }
           if (!resp.ok) {
             toast(`Cancel failed: ${await readErrorMessage(resp)}`, "error");
             return;
@@ -3318,7 +3346,8 @@
       }
 
       async function fetchDownloads() {
-        if (authModalOpen) return;
+        if (downloadsInFlight || authModalOpen) return;
+        downloadsInFlight = true;
         try {
           const resp = await apiFetch("/admin/downloads");
           if (resp.status === 401 || !resp.ok) return;
@@ -3373,7 +3402,7 @@
                 <div class="bar-track"><div class="bar-fill${st === "failed" ? " crit" : ""}" style="width:${pct.toFixed(1)}%;"></div></div>
                 <div class="dl-meta">
                   <span>${pct.toFixed(1)}% · ${(done / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MiB</span>
-                  <span>${st === "downloading" ? `${speedMb.toFixed(2)} MB/s · ETA ${fmtDurationSec(j.eta_sec)}` : (j.current_file || "")}</span>
+                  <span>${st === "downloading" ? `${speedMb.toFixed(2)} MB/s · ETA ${fmtDurationSec(j.eta_sec)}` : escapeHtml(j.current_file || "")}</span>
                 </div>
                 ${errMsg ? `<div class="ram-warning">${escapeHtml(errMsg)}</div>` : ""}
               </div>
@@ -3381,6 +3410,8 @@
           }).join("");
         } catch {
           // ignore transient poll errors
+        } finally {
+          downloadsInFlight = false;
         }
       }
 
@@ -3513,19 +3544,20 @@
       el("reset-cal-btn").addEventListener("click", () => triggerResetCalibration());
 
       el("auth-badge").addEventListener("click", () => {
-        if (lastStatus?.security?.auth_enabled || authModalOpen) {
+        if (lastStatus?.security?.auth_enabled || authModalOpen || authPromptDismissed) {
           el("auth-key-input").value = getToken();
-          openAuthModal("");
+          openAuthModal("", true);
         }
       });
 
       el("clear-key-btn").addEventListener("click", () => {
         setToken("");
+        authPromptDismissed = false;
         toast("Stored API key cleared", "info");
         fetchStatus(true);
       });
 
-      el("auth-cancel-btn").addEventListener("click", () => closeAuthModal());
+      el("auth-cancel-btn").addEventListener("click", () => closeAuthModal(true));
 
       el("auth-form").addEventListener("submit", async (e) => {
         e.preventDefault();
@@ -3535,7 +3567,8 @@
           return;
         }
         setToken(key);
-        closeAuthModal();
+        authPromptDismissed = false;
+        closeAuthModal(false);
         await fetchStatus(true);
       });
 

@@ -25,8 +25,8 @@ use crate::storage::{
 };
 use crate::supervisor::{pick_free_local_port, BackendLaunchSpec, BackendRunner, ProcessInspector};
 use crate::tuner::search_space::{
-    generate_phase1_candidates, generate_phase2_candidates, phase1_trial_cap,
-    plan_dry_candidates, BackendCapabilities,
+    generate_phase1_candidates, generate_phase2_candidates, phase1_trial_cap, plan_dry_candidates,
+    BackendCapabilities,
 };
 use crate::tuner::tier_policy::detect_windows_wddm;
 use crate::tuner::types::{
@@ -404,7 +404,10 @@ impl AutoTuner {
 
         // Watermarks from failed OOM / WDDM spillover candidates.
         let mut failed_vram_watermark_mb: Option<f64> = None;
-        let mut failed_max_layers_by_kv: HashMap<(KvCacheType, KvCacheType), u32> = HashMap::new();
+        let mut failed_max_layers_by_kv: HashMap<
+            (KvCacheType, KvCacheType, Option<crate::config::MoeStrategy>),
+            u32,
+        > = HashMap::new();
 
         let mut base_decode = 0.0f64;
         let mut base_prefill = 0.0f64;
@@ -560,7 +563,8 @@ impl AutoTuner {
                                     trial_index: tidx,
                                     stage,
                                 });
-                            }) as Arc<dyn Fn(BenchProgressStage) + Send + Sync>
+                            })
+                                as Arc<dyn Fn(BenchProgressStage) + Send + Sync>
                         });
 
                     let record = self
@@ -636,9 +640,10 @@ impl AutoTuner {
             }
 
             if req.apply && !cancelled {
-                let draft_fp = req.draft_info.as_ref().map(|d| {
-                    compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
-                });
+                let draft_fp = req
+                    .draft_info
+                    .as_ref()
+                    .map(|d| compute_model_fingerprint(d, total_shard_file_bytes(d), 0));
                 let key = ProfileKey::build(
                     &req.hardware,
                     req.backend_version.clone(),
@@ -709,7 +714,10 @@ impl AutoTuner {
         mmproj_offload_cpu: bool,
         history: &[StoredBenchmarkEntry],
         failed_vram_watermark_mb: &mut Option<f64>,
-        failed_max_layers_by_kv: &mut HashMap<(KvCacheType, KvCacheType), u32>,
+        failed_max_layers_by_kv: &mut HashMap<
+            (KvCacheType, KvCacheType, Option<crate::config::MoeStrategy>),
+            u32,
+        >,
         base_decode: &mut f64,
         base_prefill: &mut f64,
         base_ttft: &mut f64,
@@ -774,7 +782,11 @@ impl AutoTuner {
                 };
             }
         }
-        let kv_pair = (cand.tuning.kv_cache_k, cand.tuning.kv_cache_v);
+        let kv_pair = (
+            cand.tuning.kv_cache_k,
+            cand.tuning.kv_cache_v,
+            cand.tuning.moe_strategy,
+        );
         if let Some(&max_bad_layers) = failed_max_layers_by_kv.get(&kv_pair) {
             let cur_layers = cand
                 .tuning
@@ -963,9 +975,10 @@ impl AutoTuner {
             )
             .await;
 
-        let draft_fp = req.draft_info.as_ref().map(|d| {
-            compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
-        });
+        let draft_fp = req
+            .draft_info
+            .as_ref()
+            .map(|d| compute_model_fingerprint(d, total_shard_file_bytes(d), 0));
         let key = ProfileKey::build(
             &req.hardware,
             req.backend_version.clone(),
@@ -1006,23 +1019,19 @@ impl AutoTuner {
             } else {
                 TrialStatus::Failed
             };
-            let entry = StoredBenchmarkEntry::from_benchmark(
-                key,
-                cand.tuning.clone(),
-                &bench_res,
-                None,
-            )
-            .with_performance_context(
-                tier,
-                total_vram_mb,
-                total_ram_mb,
-                live_host.logical_cores,
-                is_wddm,
-                Some(features),
-                Some(prediction.predicted_decode_tps),
-                Some(prediction.predicted_prefill_tps),
-                Some(prediction.confidence),
-            );
+            let entry =
+                StoredBenchmarkEntry::from_benchmark(key, cand.tuning.clone(), &bench_res, None)
+                    .with_performance_context(
+                        tier,
+                        total_vram_mb,
+                        total_ram_mb,
+                        live_host.logical_cores,
+                        is_wddm,
+                        Some(features),
+                        Some(prediction.predicted_decode_tps),
+                        Some(prediction.predicted_prefill_tps),
+                        Some(prediction.confidence),
+                    );
             self.store.record_benchmark(entry);
             return TrialRecord {
                 index: cand.index,
@@ -1075,23 +1084,19 @@ impl AutoTuner {
             }
         }
 
-        let entry = StoredBenchmarkEntry::from_benchmark(
-            key,
-            cand.tuning.clone(),
-            &bench_res,
-            Some(score),
-        )
-        .with_performance_context(
-            tier,
-            total_vram_mb,
-            total_ram_mb,
-            live_host.logical_cores,
-            is_wddm,
-            Some(features),
-            Some(prediction.predicted_decode_tps),
-            Some(prediction.predicted_prefill_tps),
-            Some(prediction.confidence),
-        );
+        let entry =
+            StoredBenchmarkEntry::from_benchmark(key, cand.tuning.clone(), &bench_res, Some(score))
+                .with_performance_context(
+                    tier,
+                    total_vram_mb,
+                    total_ram_mb,
+                    live_host.logical_cores,
+                    is_wddm,
+                    Some(features),
+                    Some(prediction.predicted_decode_tps),
+                    Some(prediction.predicted_prefill_tps),
+                    Some(prediction.confidence),
+                );
         self.store.record_benchmark(entry);
 
         TrialRecord {

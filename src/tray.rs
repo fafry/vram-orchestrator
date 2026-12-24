@@ -47,7 +47,10 @@ impl TrayVisualState {
             RuntimePhase::Optimizing => Self::Optimizing,
             RuntimePhase::Ready => Self::Ready,
             RuntimePhase::Idle => {
-                if status.auto_yield.last_triggered_at.is_some() {
+                if status.auto_yield.last_triggered_at.is_some()
+                    && (status.auto_yield.triggering_process.is_some()
+                        || status.game_lock.cooldown_remaining_sec.is_some())
+                {
                     Self::Warning
                 } else {
                     Self::Idle
@@ -174,10 +177,13 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
         }
     };
 
-    let vram_part = status
-        .gpu
-        .as_ref()
-        .map(|g| format!("VRAM: {:.1}/{:.1} GB", g.free_mb / 1024.0, g.total_mb / 1024.0));
+    let vram_part = status.gpu.as_ref().map(|g| {
+        format!(
+            "VRAM: {:.1}/{:.1} GB",
+            g.free_mb / 1024.0,
+            g.total_mb / 1024.0
+        )
+    });
 
     let yield_part = if !status.game_lock.locked && status.state == RuntimePhase::Idle {
         status
@@ -291,7 +297,9 @@ pub fn resolve_logs_target(
             return Some(logs);
         }
     }
-    config_dir.map(Path::to_path_buf).or_else(|| exe_dir.map(Path::to_path_buf))
+    config_dir
+        .map(Path::to_path_buf)
+        .or_else(|| exe_dir.map(Path::to_path_buf))
 }
 
 fn truncate_utf16(s: &str, max_units: usize) -> String {
@@ -311,6 +319,20 @@ fn truncate_utf16(s: &str, max_units: usize) -> String {
     }
     out.push_str("...");
     out
+}
+
+/// Normalizes wildcard bind hosts (`0.0.0.0`, `[::]`, `::`) in local URLs to `127.0.0.1`.
+pub fn normalize_status_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("http://0.0.0.0:") {
+        return format!("http://127.0.0.1:{rest}");
+    }
+    if let Some(rest) = url.strip_prefix("http://[::]:") {
+        return format!("http://127.0.0.1:{rest}");
+    }
+    if let Some(rest) = url.strip_prefix("http://:::") {
+        return format!("http://127.0.0.1:{rest}");
+    }
+    url.to_string()
 }
 
 pub struct TrayConfigRuntime {
@@ -417,16 +439,18 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
         DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
-        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-        SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+        SetForegroundWindow, SetTimer, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
+        CW_USEDEFAULT, GWLP_USERDATA, HICON, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
     use super::{
-        format_menu_headers, format_tooltip, render_tray_icon_rgba, resolve_logs_target,
-        try_borrow_tray_mut, HwndSlot, TrayConfigRuntime, TrayHandle, TrayVisualState, ICON_SIZE,
+        format_menu_headers, format_tooltip, normalize_status_url, render_tray_icon_rgba,
+        resolve_logs_target, try_borrow_tray_mut, HwndSlot, TrayConfigRuntime, TrayHandle,
+        TrayVisualState, ICON_SIZE,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -446,6 +470,7 @@ mod win {
     struct TrayState {
         cfg: TrayConfigRuntime,
         nid: NOTIFYICONDATAW,
+        taskbar_created_msg: u32,
         current_icon_state: TrayVisualState,
         current_hicon: HICON,
         last_tooltip: String,
@@ -491,7 +516,10 @@ mod win {
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn copy_tooltip(dst: &mut [u16; 128], text: &str) {
@@ -613,9 +641,8 @@ mod win {
             let status = state.cfg.supervisor.admin_status();
             let (line1, line2) = format_menu_headers(&status);
             let model_loaded = status.active_model.is_some();
-            let is_manual_locked =
-                status.game_lock.mode == crate::supervisor::GameLockMode::Manual
-                    && status.game_lock.locked;
+            let is_manual_locked = status.game_lock.mode == crate::supervisor::GameLockMode::Manual
+                && status.game_lock.locked;
             state.menu_preset_ids = status
                 .available_presets
                 .iter()
@@ -706,6 +733,7 @@ mod win {
                 hwnd,
                 ptr::null(),
             );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
         }
     }
@@ -758,8 +786,12 @@ mod win {
                     rt: state.cfg.rt_handle.clone(),
                     force: true,
                 },
-                CMD_OPEN_WEB_UI => CommandAction::OpenUrl(state.cfg.web_ui_url.clone()),
-                CMD_OPEN_STATUS => CommandAction::OpenUrl(state.cfg.status_url.clone()),
+                CMD_OPEN_WEB_UI => {
+                    CommandAction::OpenUrl(normalize_status_url(&state.cfg.web_ui_url))
+                }
+                CMD_OPEN_STATUS => {
+                    CommandAction::OpenUrl(normalize_status_url(&state.cfg.status_url))
+                }
                 CMD_OPEN_LOGS => CommandAction::OpenLogs {
                     log_file: state.cfg.log_file.clone(),
                     config_dir: state.cfg.config_dir.clone(),
@@ -848,12 +880,7 @@ mod win {
         }
     }
 
-    unsafe fn dispatch_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
+    unsafe fn dispatch_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayState>;
         match msg {
             WM_TRAY_CALLBACK => {
@@ -867,7 +894,7 @@ mod win {
                         let status_url = state_rc
                             .try_borrow()
                             .ok()
-                            .map(|s| s.cfg.status_url.clone());
+                            .map(|s| normalize_status_url(&s.cfg.status_url));
                         if let Some(url) = status_url {
                             shell_open(&url);
                         }
@@ -906,7 +933,21 @@ mod win {
                 PostQuitMessage(0);
                 return 0;
             }
-            _ => {}
+            _ => {
+                if let Some(state_rc) = clone_state_rc(ptr) {
+                    let is_taskbar_created = state_rc.try_borrow().ok().is_some_and(|st| {
+                        st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg
+                    });
+                    if is_taskbar_created {
+                        let _ = try_borrow_tray_mut(&state_rc, |st| {
+                            st.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                            st.icon_removed = Shell_NotifyIconW(NIM_ADD, &st.nid) == 0;
+                        });
+                        info!("re-registered Windows system tray icon after TaskbarCreated");
+                        return 0;
+                    }
+                }
+            }
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
@@ -917,7 +958,9 @@ mod win {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        match catch_unwind(AssertUnwindSafe(|| dispatch_wnd_proc(hwnd, msg, wparam, lparam))) {
+        match catch_unwind(AssertUnwindSafe(|| {
+            dispatch_wnd_proc(hwnd, msg, wparam, lparam)
+        })) {
             Ok(res) => res,
             Err(_) => {
                 error!(
@@ -1009,9 +1052,13 @@ mod win {
                     return;
                 }
 
+                let tb_msg_name = to_wide_null("TaskbarCreated");
+                let taskbar_created_msg = RegisterWindowMessageW(tb_msg_name.as_ptr());
+
                 let state = Rc::new(RefCell::new(TrayState {
                     cfg,
                     nid,
+                    taskbar_created_msg,
                     current_icon_state: visual,
                     current_hicon: hicon,
                     last_tooltip: tip,
@@ -1061,7 +1108,11 @@ mod tests {
     use crate::supervisor::{AdminTelemetry, AutoYieldStatus, GameLockStatus};
     use std::collections::BTreeMap;
 
-    fn sample_status(phase: RuntimePhase, model_id: Option<&str>, trigger: Option<&str>) -> AdminStatus {
+    fn sample_status(
+        phase: RuntimePhase,
+        model_id: Option<&str>,
+        trigger: Option<&str>,
+    ) -> AdminStatus {
         AdminStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             state: phase,
@@ -1196,9 +1247,15 @@ mod tests {
             cooldown_remaining_sec: Some(12),
             expires_in_sec: None,
         };
-        assert_eq!(TrayVisualState::from_status(&st_auto_lock), TrayVisualState::Locked);
+        assert_eq!(
+            TrayVisualState::from_status(&st_auto_lock),
+            TrayVisualState::Locked
+        );
         let tip_auto = format_tooltip(&st_auto_lock);
-        assert!(tip_auto.contains("Locked (auto): game.exe"), "got: {tip_auto}");
+        assert!(
+            tip_auto.contains("Locked (auto): game.exe"),
+            "got: {tip_auto}"
+        );
         assert!(tip_auto.contains("cooldown: 12s"), "got: {tip_auto}");
 
         let mut st_manual_lock = sample_status(RuntimePhase::Idle, None, None);
@@ -1209,7 +1266,10 @@ mod tests {
             cooldown_remaining_sec: None,
             expires_in_sec: None,
         };
-        assert_eq!(TrayVisualState::from_status(&st_manual_lock), TrayVisualState::Locked);
+        assert_eq!(
+            TrayVisualState::from_status(&st_manual_lock),
+            TrayVisualState::Locked
+        );
         let tip_manual = format_tooltip(&st_manual_lock);
         assert!(tip_manual.contains("Locked (manual)"), "got: {tip_manual}");
     }

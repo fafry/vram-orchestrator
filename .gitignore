@@ -9,8 +9,9 @@ REPORT.md
 REPORT*.md
 BENCHMARK_*.md
 
-# Logs, temp files, and binaries
+# Logs, temp files, binaries, and local tooling
 logs/
 *.log
 *.tmp
 *.exe
+.codegraph/

@@ -46,8 +46,10 @@ fn infer_tier_from_gpu_name(name: &str) -> VramTier {
     if n.contains("4090")
         || n.contains("3090")
         || n.contains("5090")
+        || n.contains("5080")
         || n.contains("4080")
         || n.contains("4070 ti super")
+        || (n.contains("4060 ti") && (n.contains("16gb") || n.contains("16 gb")))
         || n.contains("a100")
         || n.contains("h100")
         || n.contains("a40")
@@ -141,7 +143,9 @@ pub fn model_similarity(q: &QueryContext<'_>, entry: &StoredBenchmarkEntry) -> f
         .features
         .as_ref()
         .map(|f| f.is_moe >= 0.5)
-        .unwrap_or_else(|| entry.tuning.moe_strategy.is_some() || entry.tuning.gpu_moe_layers.is_some());
+        .unwrap_or_else(|| {
+            entry.tuning.moe_strategy.is_some() || entry.tuning.gpu_moe_layers.is_some()
+        });
 
     if entry_is_moe != q.is_moe {
         return 0.15;
@@ -195,8 +199,8 @@ pub fn resolve_entry_features(entry: &StoredBenchmarkEntry, q: &QueryContext<'_>
 
     let same_hw = !q.hardware_fingerprint.is_empty()
         && entry.key.hardware_fingerprint == q.hardware_fingerprint;
-    let same_model = !q.model_fingerprint.is_empty()
-        && entry.key.model_fingerprint == q.model_fingerprint;
+    let same_model =
+        !q.model_fingerprint.is_empty() && entry.key.model_fingerprint == q.model_fingerprint;
 
     let total_vram_mb = entry.total_vram_mb.unwrap_or_else(|| {
         if same_hw {
@@ -205,15 +209,18 @@ pub fn resolve_entry_features(entry: &StoredBenchmarkEntry, q: &QueryContext<'_>
             default_tier_vram_mb(infer_entry_vram_tier(entry))
         }
     });
-    let total_ram_mb = entry
-        .total_ram_mb
-        .unwrap_or(if same_hw { q.total_ram_mb } else { 16_384.0 });
+    let total_ram_mb =
+        entry
+            .total_ram_mb
+            .unwrap_or(if same_hw { q.total_ram_mb } else { 16_384.0 });
     let logical_cores = entry
         .logical_cores
         .unwrap_or(if same_hw { q.logical_cores } else { 8 });
-    let is_wddm = entry
-        .is_windows_wddm
-        .unwrap_or(if same_hw { q.is_windows_wddm } else { cfg!(windows) });
+    let is_wddm = entry.is_windows_wddm.unwrap_or(if same_hw {
+        q.is_windows_wddm
+    } else {
+        cfg!(windows)
+    });
 
     let is_moe = entry.tuning.moe_strategy.is_some() || entry.tuning.gpu_moe_layers.is_some();
     let gpu_offload_ratio = if same_model && is_moe && q.total_moe_layers > 0 {
@@ -371,7 +378,10 @@ pub fn compute_oom_risk(
             }
         };
 
-        if heavier_vram && (same_moe_strategy || failed_vram_mb.is_some_and(|fv| fv > 0.0 && q.predicted_vram_mb >= fv * 1.02)) {
+        if heavier_vram
+            && (same_moe_strategy
+                || failed_vram_mb.is_some_and(|fv| fv > 0.0 && q.predicted_vram_mb >= fv * 1.02))
+        {
             let reason_label = match entry.failure_reason {
                 Some(BenchmarkFailure::Oom) => "OOM",
                 _ => "WDDM spillover",

@@ -146,7 +146,10 @@ struct ScriptedTimingsRunner {
 
 #[async_trait]
 impl BackendRunner for ScriptedTimingsRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         self.started_count.fetch_add(1, Ordering::SeqCst);
         *self.last_visible_gpu.lock().unwrap() = spec.visible_gpu_index;
         let next = Arc::clone(&self.next_timings);
@@ -364,7 +367,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
 
-    let s1: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s1: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s1["telemetry"]["last_prompt_tok_s"], 400.0);
     assert_eq!(s1["telemetry"]["last_gen_tok_s"], 60.0);
     assert_eq!(s1["telemetry"]["baseline_gen_tok_s"], 60.0);
@@ -385,7 +396,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         let _ = c.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
-    let s2: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s2: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s2["telemetry"]["last_gen_tok_s"], 50.0);
     assert!((s2["telemetry"]["baseline_gen_tok_s"].as_f64().unwrap() - 58.0).abs() < 1e-6);
 
@@ -398,7 +417,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         .send()
         .await
         .unwrap();
-    let s3: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s3: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s3["telemetry"]["speed_drop_streak"], 0);
     assert_eq!(s3["wddm_guard"]["spillover_suspected_on_current"], false);
 
@@ -411,7 +438,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         .send()
         .await
         .unwrap();
-    let s4: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s4: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s4["telemetry"]["speed_drop_streak"], 1);
     assert_eq!(s4["wddm_guard"]["spillover_suspected_on_current"], false);
 
@@ -424,7 +459,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         .send()
         .await
         .unwrap();
-    let s5: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s5: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s5["telemetry"]["speed_drop_streak"], 0);
     assert_eq!(s5["wddm_guard"]["spillover_suspected_on_current"], false);
 
@@ -444,7 +487,15 @@ async fn wddm_v2_parses_non_stream_and_sse_timings_and_detects_speed_drop() {
         .send()
         .await
         .unwrap();
-    let s6: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let s6: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(s6["telemetry"]["speed_drop_streak"], 2);
     assert_eq!(s6["wddm_guard"]["spillover_suspected_on_current"], true);
     assert_eq!(s6["wddm_guard"]["spillover_reason"], "speed_drop");
@@ -461,7 +512,10 @@ async fn preload_model_skips_when_locked_and_runs_when_unlocked() {
     let h = setup_stage4(None, single_gpu()).await;
 
     // Locked -> preload must skip and NOT spawn backend.
-    let _ = h.supervisor.manual_lock(Some(5), Some("Gaming".into())).await;
+    let _ = h
+        .supervisor
+        .manual_lock(Some(5), Some("Gaming".into()))
+        .await;
     assert!(!h.supervisor.run_preload_once("qwen-v2").await);
     assert_eq!(h.runner.started_count.load(Ordering::SeqCst), 0);
 
@@ -505,7 +559,15 @@ async fn auto_selects_largest_vram_gpu_and_propagates_to_status_and_backend() {
     let h = setup_stage4(None, gpus).await;
     assert_eq!(h.supervisor.gpu_index(), 1);
 
-    let st: Value = h.client.get(format!("{}/admin/status", h.url)).send().await.unwrap().json().await.unwrap();
+    let st: Value = h
+        .client
+        .get(format!("{}/admin/status", h.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     assert_eq!(st["gpu"]["index"], 1);
     assert_eq!(st["gpu"]["name"], "RTX 3080 Ti 12GB");
 

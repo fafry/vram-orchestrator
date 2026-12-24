@@ -22,8 +22,12 @@ use vram_orchestrator::hardware::HardwareProfile;
 use vram_orchestrator::host::{HostTelemetry, RealHostTelemetry};
 use vram_orchestrator::performance::{PerformanceModel, PerformancePrediction};
 use vram_orchestrator::proxy::{build_router, ProxyState};
-use vram_orchestrator::solver::{format_command, solve_with_options, MmprojSpec, OffloadStrategy, MIB};
-use vram_orchestrator::storage::{resolve_profile_store_path, total_shard_file_bytes, ProfileStore};
+use vram_orchestrator::solver::{
+    format_command, solve_with_options, MmprojSpec, OffloadStrategy, MIB,
+};
+use vram_orchestrator::storage::{
+    resolve_profile_store_path, total_shard_file_bytes, ProfileStore,
+};
 use vram_orchestrator::supervisor::{
     pick_free_local_port, BackendLaunchSpec, LlamaServerRunner, Supervisor, SystemProcessInspector,
 };
@@ -32,7 +36,9 @@ use vram_orchestrator::tuner::{
     detect_extra_args_conflicts, AutoTuner, BackendCapabilities, OptimizationResult,
     OptimizeRequest, TrialStatus, TuningBudget, TuningConfig, TuningGoal,
 };
-use vram_orchestrator::vram::{select_gpu_index, MockVramProvider, NvmlProvider, VramInfo, VramProvider};
+use vram_orchestrator::vram::{
+    select_gpu_index, MockVramProvider, NvmlProvider, VramInfo, VramProvider,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -362,7 +368,10 @@ fn format_bench_table(
     let mut lines = Vec::new();
     lines.push("=== vram-orchestrator bench ===".to_string());
     lines.push(format!("  Model:            {}", res.environment.model_id));
-    lines.push(format!("  Strategy:         {}", strategy_short_label(strategy)));
+    lines.push(format!(
+        "  Strategy:         {}",
+        strategy_short_label(strategy)
+    ));
     lines.push(format!(
         "  Context / KV:     {} tokens | K={} / V={}",
         ctx_size,
@@ -424,7 +433,9 @@ fn format_bench_table(
             ));
         }
         None => {
-            lines.push(format!("  VRAM Predicted:   {predicted:.1} MiB (actual delta N/A)"));
+            lines.push(format!(
+                "  VRAM Predicted:   {predicted:.1} MiB (actual delta N/A)"
+            ));
         }
     }
     lines.push(format!(
@@ -483,7 +494,9 @@ fn parse_tuning_goal(s: &str) -> Result<TuningGoal> {
         "balanced" => Ok(TuningGoal::Balanced),
         "max-decode" | "max_decode" => Ok(TuningGoal::MaxDecode),
         "max-prefill" | "max_prefill" => Ok(TuningGoal::MaxPrefill),
-        other => bail!("unsupported goal '{other}' (expected balanced, max-decode, or max-prefill)"),
+        other => {
+            bail!("unsupported goal '{other}' (expected balanced, max-decode, or max-prefill)")
+        }
     }
 }
 
@@ -511,7 +524,15 @@ fn format_optimize_table(
         lines.push("\n[Dry Plan Candidates]".to_string());
         lines.push(format!(
             "  {:<4} {:<13} {:<28} {:>9} {:>10} {:>10} {:>9} {:>9}  {}",
-            "#", "Phase", "Label", "Pred VRAM", "Pred Dec", "Pred Pre", "Conf", "OOM Risk", "Safety / Hints"
+            "#",
+            "Phase",
+            "Label",
+            "Pred VRAM",
+            "Pred Dec",
+            "Pred Pre",
+            "Conf",
+            "OOM Risk",
+            "Safety / Hints"
         ));
         for c in &res.planned_candidates {
             let phase = format!("{:?}", c.phase);
@@ -535,7 +556,11 @@ fn format_optimize_table(
                 }
                 None => ("—".into(), "—".into(), "—".into(), "—".into(), ""),
             };
-            let ram_flag = if c.high_ram_pressure { " [HIGH RAM]" } else { "" };
+            let ram_flag = if c.high_ram_pressure {
+                " [HIGH RAM]"
+            } else {
+                ""
+            };
             let safety = if c.safe_memory {
                 format!("SAFE{ram_flag}{model_hint}")
             } else {
@@ -723,36 +748,46 @@ async fn main() -> Result<()> {
             .or_else(|| std::env::var_os("VRAM_ORCHESTRATOR_LOG_FILE").map(PathBuf::from)),
         _ => None,
     };
-    if let Some(log_path) = log_file_for_subscriber {
-        if let Some(parent) = log_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("failed to open log file: {}", log_path.display()))?;
+    let _log_guard = if let Some(log_path) = log_file_for_subscriber {
+        let (writer, guard) = vram_orchestrator::logging::spawn_rotating_log_writer(
+            &log_path,
+            vram_orchestrator::logging::DEFAULT_LOG_MAX_BYTES,
+            vram_orchestrator::logging::DEFAULT_LOG_MAX_ARCHIVES,
+            vram_orchestrator::logging::DEFAULT_LOG_SYNC_INTERVAL,
+        )?;
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_target(false)
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
+            .with_writer(writer)
             .init();
+        Some(guard)
     } else if force_stderr_logs {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_target(false)
             .with_writer(std::io::stderr)
             .init();
+        None
     } else {
         tracing_subscriber::fmt()
             .with_env_filter(env_filter)
             .with_target(false)
             .init();
-    }
+        None
+    };
 
+    let run_res = run_command(cli).await;
+    if let Err(ref err) = run_res {
+        tracing::error!(error = %format!("{err:#}"), "fatal error exiting vram-orchestrator");
+    }
+    if let Some(ref guard) = _log_guard {
+        guard.flush();
+    }
+    run_res
+}
+
+async fn run_command(cli: Cli) -> Result<()> {
     let mut cfg = match &cli.config {
         Some(path) => AppConfig::load_from_file(path)?,
         None => AppConfig::default(),
@@ -778,12 +813,9 @@ async fn main() -> Result<()> {
             let mut matched_profile: Option<vram_orchestrator::config::ModelProfile> = None;
             let resolved_path = if let Some(ref mid) = model_id_arg {
                 let models = resolve_cli_models(&cfg, &NvmlProvider).await?;
-                let prof = models
-                    .into_iter()
-                    .find(|m| m.id == *mid)
-                    .with_context(|| {
-                        format!("model '{mid}' not found in configuration or scan_dirs")
-                    })?;
+                let prof = models.into_iter().find(|m| m.id == *mid).with_context(|| {
+                    format!("model '{mid}' not found in configuration or scan_dirs")
+                })?;
                 prof.apply_to_solver(&mut cfg.solver);
                 if let Ok((_, bin_path)) = cfg.resolve_backend(prof.backend.as_deref()) {
                     cfg.server.llama_server_path = bin_path;
@@ -815,22 +847,14 @@ async fn main() -> Result<()> {
             }
             if let Some(kv_str) = kv {
                 let preferred = parse_kv_type(&kv_str)?;
-                cfg.solver
-                    .kv_cache_preferences
-                    .retain(|&t| t != preferred);
+                cfg.solver.kv_cache_preferences.retain(|&t| t != preferred);
                 cfg.solver.kv_cache_preferences.insert(0, preferred);
             }
 
-            let effective_draft = draft.or_else(|| {
-                matched_profile
-                    .as_ref()
-                    .and_then(|p| p.draft_path.clone())
-            });
-            let effective_mmproj = mmproj.or_else(|| {
-                matched_profile
-                    .as_ref()
-                    .and_then(|p| p.mmproj_path.clone())
-            });
+            let effective_draft =
+                draft.or_else(|| matched_profile.as_ref().and_then(|p| p.draft_path.clone()));
+            let effective_mmproj =
+                mmproj.or_else(|| matched_profile.as_ref().and_then(|p| p.mmproj_path.clone()));
             let effective_mmproj_cpu = mmproj_offload_cpu
                 || matched_profile
                     .as_ref()
@@ -884,7 +908,10 @@ async fn main() -> Result<()> {
                 model.name.as_deref().unwrap_or("(unnamed)")
             );
             println!("  Entry:            {}", model.path.display());
-            println!("  Architecture:     {} (GGUF v{})", model.architecture, model.version);
+            println!(
+                "  Architecture:     {} (GGUF v{})",
+                model.architecture, model.version
+            );
             println!(
                 "  Shards / Tensors: {} / {}",
                 model.shards.len(),
@@ -1038,7 +1065,10 @@ async fn main() -> Result<()> {
                 res.host_offload_bytes as f64 / MIB as f64,
                 res.available_ram_bytes as f64 / MIB as f64
             );
-            println!("  Batch (-b / -ub): {} / {}", res.batch_size, res.ubatch_size);
+            println!(
+                "  Batch (-b / -ub): {} / {}",
+                res.batch_size, res.ubatch_size
+            );
             if !res.override_tensors.is_empty() {
                 println!("  Tensor overrides: {}", res.override_tensors.join(","));
             }
@@ -1124,7 +1154,10 @@ async fn main() -> Result<()> {
                 res.args.clone()
             };
             println!("\n=== COMMAND ===");
-            println!("  {}", format_command(&cfg.server.llama_server_path, &cmd_args));
+            println!(
+                "  {}",
+                format_command(&cfg.server.llama_server_path, &cmd_args)
+            );
         }
 
         Commands::Serve {
@@ -1152,7 +1185,10 @@ async fn main() -> Result<()> {
             let bind_addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port)
                 .parse()
                 .with_context(|| {
-                    format!("invalid listen address '{}:{}'", cfg.server.host, cfg.server.port)
+                    format!(
+                        "invalid listen address '{}:{}'",
+                        cfg.server.host, cfg.server.port
+                    )
                 })?;
 
             let (_, server_bin) = cfg.resolve_backend(None)?;
@@ -1162,7 +1198,9 @@ async fn main() -> Result<()> {
                     "default backend binary path does not currently exist on disk"
                 );
             }
-            if cfg.auto_yield.enabled && cfg.auto_yield.min_free_vram_mb >= cfg.solver.safety_margin_mb {
+            if cfg.auto_yield.enabled
+                && cfg.auto_yield.min_free_vram_mb >= cfg.solver.safety_margin_mb
+            {
                 warn!(
                     min_free_vram_mb = cfg.auto_yield.min_free_vram_mb,
                     safety_margin_mb = cfg.solver.safety_margin_mb,
@@ -1194,6 +1232,13 @@ async fn main() -> Result<()> {
             let resolved_store_path =
                 resolve_profile_store_path(&cfg.tuner.profile_store_path, config_dir);
             cfg.tuner.profile_store_path = resolved_store_path;
+            if let Some(cal_path) = cfg.wddm_guard.calibration_file.clone() {
+                cfg.wddm_guard.calibration_file = Some(
+                    vram_orchestrator::supervisor::wddm::resolve_calibration_path(
+                        &cal_path, config_dir,
+                    ),
+                );
+            }
 
             let runner = Arc::new(LlamaServerRunner::new()?);
             let vram = Arc::new(NvmlProvider);
@@ -1222,12 +1267,17 @@ async fn main() -> Result<()> {
                     .config
                     .as_deref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                let tray_host = if bind_addr.ip().is_unspecified() {
+                    std::net::SocketAddr::from(([127, 0, 0, 1], bind_addr.port())).to_string()
+                } else {
+                    bind_addr.to_string()
+                };
                 match TrayHandle::spawn(TrayConfigRuntime {
                     supervisor: Arc::clone(&supervisor),
                     rt_handle: tokio::runtime::Handle::current(),
                     shutdown_tx: shutdown_tx.clone(),
-                    web_ui_url: format!("http://127.0.0.1:{}/", bind_addr.port()),
-                    status_url: format!("http://{bind_addr}/admin/status"),
+                    web_ui_url: format!("http://{tray_host}/"),
+                    status_url: format!("http://{tray_host}/admin/status"),
                     log_file: effective_log_file,
                     config_dir,
                 }) {
@@ -1339,7 +1389,9 @@ async fn main() -> Result<()> {
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
+                .with_context(|| {
+                    format!("model '{model}' not found in configuration or scan_dirs")
+                })?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1347,10 +1399,9 @@ async fn main() -> Result<()> {
                 let norm = preset_id.trim().to_ascii_lowercase();
                 if norm != "default" {
                     let presets = cfg.resolved_presets();
-                    let found = presets
-                        .iter()
-                        .find(|p| p.id == norm)
-                        .with_context(|| format!("preset '{preset_id}' not found in configuration"))?;
+                    let found = presets.iter().find(|p| p.id == norm).with_context(|| {
+                        format!("preset '{preset_id}' not found in configuration")
+                    })?;
                     found.apply_to_solver(&mut solver_cfg);
                 }
             }
@@ -1368,41 +1419,48 @@ async fn main() -> Result<()> {
             let exec_for_probe = executable.clone();
             let bname_for_probe = backend_name.clone();
 
-            let (hw, host_info, gguf_info, draft_info, mmproj_spec, model_file_size_bytes, backend_version) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_index_cfg);
-                    let host_info = RealHostTelemetry.query_host();
-                    let gguf_info = GgufModelInfo::parse(&model_path)?;
-                    let draft_info = draft_path
-                        .as_deref()
-                        .map(GgufModelInfo::parse)
-                        .transpose()?;
-                    let mmproj_spec = match mmproj_path {
-                        Some(mp) => Some(MmprojSpec {
-                            bytes: estimate_mmproj_bytes(&mp)?,
-                            path: mp,
-                            offload_cpu: mmproj_offload_cpu,
-                        }),
-                        None => None,
-                    };
-                    let total_file_bytes: u64 = gguf_info
-                        .shards
-                        .iter()
-                        .filter_map(|s| std::fs::metadata(s).ok().map(|m| m.len()))
-                        .sum();
-                    let probe = probe_backend_binary(&bname_for_probe, &exec_for_probe);
-                    Ok((
-                        hw,
-                        host_info,
-                        gguf_info,
-                        draft_info,
-                        mmproj_spec,
-                        total_file_bytes,
-                        probe.version,
-                    ))
-                })
-                .await
-                .context("benchmark preparation task panicked")??;
+            let (
+                hw,
+                host_info,
+                gguf_info,
+                draft_info,
+                mmproj_spec,
+                model_file_size_bytes,
+                backend_version,
+            ) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_index_cfg);
+                let host_info = RealHostTelemetry.query_host();
+                let gguf_info = GgufModelInfo::parse(&model_path)?;
+                let draft_info = draft_path
+                    .as_deref()
+                    .map(GgufModelInfo::parse)
+                    .transpose()?;
+                let mmproj_spec = match mmproj_path {
+                    Some(mp) => Some(MmprojSpec {
+                        bytes: estimate_mmproj_bytes(&mp)?,
+                        path: mp,
+                        offload_cpu: mmproj_offload_cpu,
+                    }),
+                    None => None,
+                };
+                let total_file_bytes: u64 = gguf_info
+                    .shards
+                    .iter()
+                    .filter_map(|s| std::fs::metadata(s).ok().map(|m| m.len()))
+                    .sum();
+                let probe = probe_backend_binary(&bname_for_probe, &exec_for_probe);
+                Ok((
+                    hw,
+                    host_info,
+                    gguf_info,
+                    draft_info,
+                    mmproj_spec,
+                    total_file_bytes,
+                    probe.version,
+                ))
+            })
+            .await
+            .context("benchmark preparation task panicked")??;
 
             let vram_for_solver = hw
                 .selected_gpu()
@@ -1457,7 +1515,9 @@ async fn main() -> Result<()> {
                 executable,
                 port,
                 args,
-                startup_timeout: std::time::Duration::from_secs(cfg.server.startup_timeout_sec.max(1)),
+                startup_timeout: std::time::Duration::from_secs(
+                    cfg.server.startup_timeout_sec.max(1),
+                ),
                 visible_gpu_index: solver_cfg.gpu_index.or(hw.selected_gpu_index),
                 api_key: None,
             };
@@ -1502,7 +1562,15 @@ async fn main() -> Result<()> {
             } else {
                 println!(
                     "{}",
-                    format_bench_table(&result, &plan.strategy, plan.ctx_size, plan.kv_type_k, plan.kv_type_v, plan.threads, plan.threads_batch)
+                    format_bench_table(
+                        &result,
+                        &plan.strategy,
+                        plan.ctx_size,
+                        plan.kv_type_k,
+                        plan.kv_type_v,
+                        plan.threads,
+                        plan.threads_batch
+                    )
                 );
             }
 
@@ -1540,7 +1608,9 @@ async fn main() -> Result<()> {
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
+                .with_context(|| {
+                    format!("model '{model}' not found in configuration or scan_dirs")
+                })?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1548,10 +1618,9 @@ async fn main() -> Result<()> {
                 let norm = preset_id.trim().to_ascii_lowercase();
                 if norm != "default" {
                     let presets = cfg.resolved_presets();
-                    let found = presets
-                        .iter()
-                        .find(|p| p.id == norm)
-                        .with_context(|| format!("preset '{preset_id}' not found in configuration"))?;
+                    let found = presets.iter().find(|p| p.id == norm).with_context(|| {
+                        format!("preset '{preset_id}' not found in configuration")
+                    })?;
                     found.apply_to_solver(&mut solver_cfg);
                 }
             }
@@ -1574,58 +1643,61 @@ async fn main() -> Result<()> {
             let exec_for_probe = executable.clone();
             let bname_for_probe = backend_name.clone();
 
-            let (hw, gguf_info, draft_info, mmproj_spec, file_size_bytes, backend_version, backend_caps) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_index_cfg);
-                    let gguf_info = GgufModelInfo::parse(&model_path)?;
-                    let draft_info = draft_path
-                        .as_deref()
-                        .map(GgufModelInfo::parse)
-                        .transpose()?;
-                    let mmproj_spec = match mmproj_path {
-                        Some(mp) => Some(MmprojSpec {
-                            bytes: estimate_mmproj_bytes(&mp)?,
-                            path: mp,
-                            offload_cpu: mmproj_offload_cpu,
-                        }),
-                        None => None,
+            let (
+                hw,
+                gguf_info,
+                draft_info,
+                mmproj_spec,
+                file_size_bytes,
+                backend_version,
+                backend_caps,
+            ) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_index_cfg);
+                let gguf_info = GgufModelInfo::parse(&model_path)?;
+                let draft_info = draft_path
+                    .as_deref()
+                    .map(GgufModelInfo::parse)
+                    .transpose()?;
+                let mmproj_spec = match mmproj_path {
+                    Some(mp) => Some(MmprojSpec {
+                        bytes: estimate_mmproj_bytes(&mp)?,
+                        path: mp,
+                        offload_cpu: mmproj_offload_cpu,
+                    }),
+                    None => None,
+                };
+                let file_size_bytes = total_shard_file_bytes(&gguf_info);
+                let (backend_version, backend_caps) = if exec_for_probe.exists() {
+                    let probe = probe_backend_binary(&bname_for_probe, &exec_for_probe);
+                    let caps = BackendCapabilities {
+                        supports_moe_cache: probe
+                            .supported_flags
+                            .get("--moe-cache-mib")
+                            .copied()
+                            .unwrap_or(false),
+                        supports_mtp: probe
+                            .supported_flags
+                            .get("--spec-type")
+                            .copied()
+                            .unwrap_or(false),
+                        supports_fa: probe.supported_flags.get("-fa").copied().unwrap_or(false),
                     };
-                    let file_size_bytes = total_shard_file_bytes(&gguf_info);
-                    let (backend_version, backend_caps) = if exec_for_probe.exists() {
-                        let probe = probe_backend_binary(&bname_for_probe, &exec_for_probe);
-                        let caps = BackendCapabilities {
-                            supports_moe_cache: probe
-                                .supported_flags
-                                .get("--moe-cache-mib")
-                                .copied()
-                                .unwrap_or(false),
-                            supports_mtp: probe
-                                .supported_flags
-                                .get("--spec-type")
-                                .copied()
-                                .unwrap_or(false),
-                            supports_fa: probe
-                                .supported_flags
-                                .get("-fa")
-                                .copied()
-                                .unwrap_or(false),
-                        };
-                        (probe.version, caps)
-                    } else {
-                        (None, BackendCapabilities::default())
-                    };
-                    Ok((
-                        hw,
-                        gguf_info,
-                        draft_info,
-                        mmproj_spec,
-                        file_size_bytes,
-                        backend_version,
-                        backend_caps,
-                    ))
-                })
-                .await
-                .context("optimize preparation task panicked")??;
+                    (probe.version, caps)
+                } else {
+                    (None, BackendCapabilities::default())
+                };
+                Ok((
+                    hw,
+                    gguf_info,
+                    draft_info,
+                    mmproj_spec,
+                    file_size_bytes,
+                    backend_version,
+                    backend_caps,
+                ))
+            })
+            .await
+            .context("optimize preparation task panicked")??;
 
             let profile_store = ProfileStore::load_or_default(Some(store_path));
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -1695,7 +1767,9 @@ async fn main() -> Result<()> {
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
+                .with_context(|| {
+                    format!("model '{model}' not found in configuration or scan_dirs")
+                })?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1703,10 +1777,9 @@ async fn main() -> Result<()> {
                 let norm = preset_id.trim().to_ascii_lowercase();
                 if norm != "default" {
                     let presets = cfg.resolved_presets();
-                    let found = presets
-                        .iter()
-                        .find(|p| p.id == norm)
-                        .with_context(|| format!("preset '{preset_id}' not found in configuration"))?;
+                    let found = presets.iter().find(|p| p.id == norm).with_context(|| {
+                        format!("preset '{preset_id}' not found in configuration")
+                    })?;
                     found.apply_to_solver(&mut solver_cfg);
                 }
             }
@@ -1819,7 +1892,12 @@ async fn main() -> Result<()> {
                 let tier = hw.primary_vram_tier();
                 println!("=== vram-orchestrator predict ===");
                 println!("  Model:            {}", profile.id);
-                println!("  GPU / Tier:       {} | {} ({})", gpu_name, tier.as_str(), tier.display_label());
+                println!(
+                    "  GPU / Tier:       {} | {} ({})",
+                    gpu_name,
+                    tier.as_str(),
+                    tier.display_label()
+                );
                 println!("  Strategy:         {strategy_label} (ctx={ctx_size})");
                 if !extra_conflicts.is_empty() {
                     println!(
@@ -1829,7 +1907,10 @@ async fn main() -> Result<()> {
                 }
                 println!("\n[Prediction]");
                 println!("  Decode:           {:.2} tok/s", pred.predicted_decode_tps);
-                println!("  Prefill:          {:.2} tok/s", pred.predicted_prefill_tps);
+                println!(
+                    "  Prefill:          {:.2} tok/s",
+                    pred.predicted_prefill_tps
+                );
                 println!(
                     "  Peak VRAM:        {:.0} MiB (correction {:+.0} MiB)",
                     pred.predicted_vram_mb, pred.vram_correction_mb
@@ -1863,11 +1944,12 @@ async fn main() -> Result<()> {
                     });
                     let gpu_idx = cfg.solver.gpu_index;
                     let (items, backend_ver) = tokio::task::spawn_blocking(move || {
-                        let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_idx);
+                        let hw =
+                            HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_idx);
                         let ps = ProfileStore::load_or_default(Some(store_path));
-                        let (_, bpath) = cfg
-                            .resolve_backend(None)
-                            .unwrap_or_else(|_| ("default".into(), cfg.server.llama_server_path.clone()));
+                        let (_, bpath) = cfg.resolve_backend(None).unwrap_or_else(|_| {
+                            ("default".into(), cfg.server.llama_server_path.clone())
+                        });
                         let bver = bpath
                             .exists()
                             .then(|| probe_backend_binary("default", &bpath).version)
@@ -1924,7 +2006,9 @@ async fn main() -> Result<()> {
                     let removed = ps.remove_by_model(model.as_deref());
                     ps.save_async().await;
                     match model {
-                        Some(id) => println!("Removed {removed} tuning profile(s) for model '{id}'."),
+                        Some(id) => {
+                            println!("Removed {removed} tuning profile(s) for model '{id}'.")
+                        }
                         None => println!("Cleared {removed} tuning profile(s)."),
                     }
                 }
@@ -2067,7 +2151,10 @@ async fn main() -> Result<()> {
                 if json {
                     println!("{}", serde_json::to_string_pretty(&repos)?);
                 } else {
-                    println!("=== Hugging Face GGUF Search: '{q}' ({} results) ===", repos.len());
+                    println!(
+                        "=== Hugging Face GGUF Search: '{q}' ({} results) ===",
+                        repos.len()
+                    );
                     for r in &repos {
                         println!(
                             "  - {:<52} dl={:<8} likes={}",
@@ -2091,7 +2178,11 @@ async fn main() -> Result<()> {
                         tier.display_label()
                     );
                     for r in &recs {
-                        let mark = if r.recommended_for_current_tier { "*" } else { " " };
+                        let mark = if r.recommended_for_current_tier {
+                            "*"
+                        } else {
+                            " "
+                        };
                         let moe = if r.is_moe { " [MoE]" } else { "" };
                         let vis = if r.supports_vision { " [Vision]" } else { "" };
                         println!(
@@ -2140,7 +2231,13 @@ async fn main() -> Result<()> {
             let catalog = ModelCatalog::new(&cfg, cfg.models.clone());
             let vram: Arc<dyn VramProvider> = Arc::new(NvmlProvider);
             let mgr = DownloadManager::new(hf, catalog, vram, None)?;
-            let job = mgr.enqueue(repo.clone(), matched.quant_name.clone(), files, with_mmproj, dir)?;
+            let job = mgr.enqueue(
+                repo.clone(),
+                matched.quant_name.clone(),
+                files,
+                with_mmproj,
+                dir,
+            )?;
             eprintln!(
                 "Downloading {} ({}) -> {} ({:.2} GiB)...",
                 job.repo_id,
@@ -2177,7 +2274,10 @@ async fn main() -> Result<()> {
                         );
                     }
                     DownloadStatus::Verifying => {
-                        eprint!("\r  Verifying SHA256 for {}...   ", cur.current_file.as_deref().unwrap_or(""));
+                        eprint!(
+                            "\r  Verifying SHA256 for {}...   ",
+                            cur.current_file.as_deref().unwrap_or("")
+                        );
                     }
                     DownloadStatus::Completed => {
                         eprintln!("\nCompleted: {} ({})", cur.repo_id, cur.quant_name);

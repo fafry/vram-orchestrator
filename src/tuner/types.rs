@@ -325,8 +325,11 @@ impl TuningConfig {
                             plan.parallel,
                         ) / 2;
                         gpu_kv_bytes = gpu_kv_bytes.saturating_add(l_k).saturating_add(l_v);
-                        gpu_rec_bytes = gpu_rec_bytes
-                            .saturating_add(layer_recurrent_state_bytes(model, layer, plan.parallel));
+                        gpu_rec_bytes = gpu_rec_bytes.saturating_add(layer_recurrent_state_bytes(
+                            model,
+                            layer,
+                            plan.parallel,
+                        ));
                     }
                     let compute_b = estimate_compute_buffer_bytes(
                         model,
@@ -390,7 +393,11 @@ impl TuningConfig {
 
     /// Appends host/port and sanitized model `extra_args` identically across `Supervisor`,
     /// `AutoTuner`, and `BenchmarkEngine`, stripping any solver/tuner-managed flags.
-    pub fn apply_to_launch_args(plan: &SolveResult, port: u16, extra_args: &[String]) -> Vec<String> {
+    pub fn apply_to_launch_args(
+        plan: &SolveResult,
+        port: u16,
+        extra_args: &[String],
+    ) -> Vec<String> {
         let mut args = plan.args.clone();
         args.push("--host".to_string());
         args.push("127.0.0.1".to_string());
@@ -427,10 +434,7 @@ impl TuningConfig {
             ));
         }
         if self.moe_cache_mib != baseline.moe_cache_mib {
-            parts.push(format!(
-                "moe_cache={}M",
-                self.moe_cache_mib.unwrap_or(0)
-            ));
+            parts.push(format!("moe_cache={}M", self.moe_cache_mib.unwrap_or(0)));
         }
         if self.gpu_layers != baseline.gpu_layers {
             parts.push(format!(
@@ -448,12 +452,19 @@ impl TuningConfig {
             ));
         }
         if self.flash_attention != baseline.flash_attention {
-            parts.push(format!("fa={}", if self.flash_attention { "on" } else { "off" }));
+            parts.push(format!(
+                "fa={}",
+                if self.flash_attention { "on" } else { "off" }
+            ));
         }
         if self.enable_mtp != baseline.enable_mtp {
-            parts.push(format!("mtp={}", if self.enable_mtp { "on" } else { "off" }));
+            parts.push(format!(
+                "mtp={}",
+                if self.enable_mtp { "on" } else { "off" }
+            ));
         }
-        if self.threads_gen != baseline.threads_gen || self.threads_batch != baseline.threads_batch {
+        if self.threads_gen != baseline.threads_gen || self.threads_batch != baseline.threads_batch
+        {
             parts.push(format!("t={}/{}", self.threads_gen, self.threads_batch));
         }
         if self.batch_size != baseline.batch_size {
@@ -574,7 +585,7 @@ impl TuningGoal {
             1.0
         };
         let t_ratio = if ttft_ms > 0.0 && base_ttft > 0.0 {
-            base_ttft / ttft_ms
+            (base_ttft / ttft_ms).clamp(0.1, 3.0)
         } else {
             1.0
         };

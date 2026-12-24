@@ -111,7 +111,10 @@ async fn mock_chat_completions(
             0 => {
                 // Empty delta first — must NOT trigger TTFT.
                 let chunk = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n".to_vec();
-                Some((Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(chunk)), 1))
+                Some((
+                    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(chunk)),
+                    1,
+                ))
             }
             1 => {
                 tokio::time::sleep(delay).await;
@@ -189,7 +192,9 @@ impl BackendRunner for MockRunner {
     }
 }
 
-async fn spawn_mock_sse_server(state: MockServerState) -> (u16, String, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_sse_server(
+    state: MockServerState,
+) -> (u16, String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/v1/chat/completions", post(mock_chat_completions))
         .with_state(state);
@@ -271,7 +276,13 @@ fn median_min_max_and_spread_warning_behave_correctly() {
         max_danger_floor_streak: 0,
         foreign_processes: Vec::new(),
     };
-    let res = aggregate_samples(stable, Some(1500.0), baseline, peak.clone(), dummy_env(8400.0));
+    let res = aggregate_samples(
+        stable,
+        Some(1500.0),
+        baseline,
+        peak.clone(),
+        dummy_env(8400.0),
+    );
     assert!(res.successful);
     assert!(!res.background_load_warning);
     assert_eq!(res.decode_tps_median, Some(51.0));
@@ -299,7 +310,13 @@ fn median_min_max_and_spread_warning_behave_correctly() {
             wall_ms: 2200.0,
         },
     ];
-    let res_noisy = aggregate_samples(noisy, Some(1500.0), baseline, peak.clone(), dummy_env(8400.0));
+    let res_noisy = aggregate_samples(
+        noisy,
+        Some(1500.0),
+        baseline,
+        peak.clone(),
+        dummy_env(8400.0),
+    );
     assert!(res_noisy.background_load_warning);
     assert!(!res_noisy.cold_mmap_warmup_detected);
     assert!(res_noisy
@@ -389,14 +406,8 @@ async fn benchmark_engine_end_to_end_sse_timings_ttft_warmup_and_cache_busting()
     let host = Arc::new(MockHostTelemetry::from_mb(16384, 12000, 6, 12));
     let inspector = Arc::new(DummyInspector(HashMap::new()));
 
-    let engine = BenchmarkEngine::new(
-        runner,
-        vram,
-        host,
-        inspector,
-        AutoYieldConfig::default(),
-    )
-    .unwrap();
+    let engine =
+        BenchmarkEngine::new(runner, vram, host, inspector, AutoYieldConfig::default()).unwrap();
 
     let (_tx, rx) = watch::channel(false);
     let res = engine
@@ -419,8 +430,15 @@ async fn benchmark_engine_end_to_end_sse_timings_ttft_warmup_and_cache_busting()
         .await;
 
     srv.abort();
-    assert!(stopped.load(Ordering::SeqCst), "backend must be stopped after benchmark");
-    assert!(res.successful, "expected success, got {:?}", res.failure_detail);
+    assert!(
+        stopped.load(Ordering::SeqCst),
+        "backend must be stopped after benchmark"
+    );
+    assert!(
+        res.successful,
+        "expected success, got {:?}",
+        res.failure_detail
+    );
     // Warmup excluded -> exactly 2 measured samples
     assert_eq!(res.samples.len(), 2);
     assert_eq!(res.prefill_tps_median, Some(420.5));
@@ -471,14 +489,8 @@ async fn benchmark_engine_cancels_mid_bench_and_stops_backend() {
     let host = Arc::new(MockHostTelemetry::from_mb(16384, 12000, 6, 12));
     let inspector = Arc::new(DummyInspector(HashMap::new()));
 
-    let engine = BenchmarkEngine::new(
-        runner,
-        vram,
-        host,
-        inspector,
-        AutoYieldConfig::default(),
-    )
-    .unwrap();
+    let engine =
+        BenchmarkEngine::new(runner, vram, host, inspector, AutoYieldConfig::default()).unwrap();
 
     let res = engine
         .run(BenchmarkRequest {

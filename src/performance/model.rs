@@ -227,11 +227,15 @@ impl PerformanceModel {
                     (v > 0.0).then_some(f.vram_utilization_ratio * v)
                 });
                 match ref_pred {
-                    Some(stored_pred) if stored_pred > 0.0 => {
-                        Some((delta - stored_pred).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
-                    }
+                    Some(stored_pred) if stored_pred > 0.0 => Some(
+                        (delta - stored_pred)
+                            .clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB),
+                    ),
                     None if hw_sim >= 0.85 && base_sim >= 0.65 && q.predicted_vram_mb > 0.0 => {
-                        Some((delta - q.predicted_vram_mb).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB))
+                        Some(
+                            (delta - q.predicted_vram_mb)
+                                .clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB),
+                        )
                     }
                     _ => None,
                 }
@@ -329,12 +333,10 @@ impl PerformanceModel {
         }
 
         // Weighted kNN estimates in log-space (guarantees strictly positive TPS).
-        let (knn_ln_dec, knn_dec_std, knn_w_sum) = weighted_mean_and_std(
-            strong_matches.iter().map(|m| (m.ln_decode, m.sim)),
-        );
-        let (knn_ln_pre, _knn_pre_std, _) = weighted_mean_and_std(
-            strong_matches.iter().map(|m| (m.ln_prefill, m.sim)),
-        );
+        let (knn_ln_dec, knn_dec_std, knn_w_sum) =
+            weighted_mean_and_std(strong_matches.iter().map(|m| (m.ln_decode, m.sim)));
+        let (knn_ln_pre, _knn_pre_std, _) =
+            weighted_mean_and_std(strong_matches.iter().map(|m| (m.ln_prefill, m.sim)));
         let knn_dec = knn_ln_dec.exp().max(0.1);
         let knn_pre = knn_ln_pre.exp().max(0.1);
         let mean_sim = knn_w_sum / strong_matches.len() as f64;
@@ -390,20 +392,26 @@ impl PerformanceModel {
 
                 // Weight Ridge up smoothly as sample count & fit quality improve.
                 let alpha = ((matched.len() as f64 - 6.0) / 14.0).clamp(0.30, 0.65);
-                let blend_dec = ((1.0 - alpha) * knn_ln_dec + alpha * ridge_dec).exp().max(0.1);
-                let blend_pre = ((1.0 - alpha) * knn_ln_pre + alpha * ridge_pre).exp().max(0.1);
+                let blend_dec = ((1.0 - alpha) * knn_ln_dec + alpha * ridge_dec)
+                    .exp()
+                    .max(0.1);
+                let blend_pre = ((1.0 - alpha) * knn_ln_pre + alpha * ridge_pre)
+                    .exp()
+                    .max(0.1);
 
-                let vram_corr = if let Some(vram_ridge) = WeightedRidgeModel::fit_robust(&vram_data, 1.0, 2) {
-                    let raw_v = vram_ridge.predict(&qx);
-                    if raw_v.is_finite() {
-                        let raw = raw_v.clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB);
-                        (0.45 * knn_vram_corr + 0.55 * raw).clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB)
+                let vram_corr =
+                    if let Some(vram_ridge) = WeightedRidgeModel::fit_robust(&vram_data, 1.0, 2) {
+                        let raw_v = vram_ridge.predict(&qx);
+                        if raw_v.is_finite() {
+                            let raw = raw_v.clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB);
+                            (0.45 * knn_vram_corr + 0.55 * raw)
+                                .clamp(-MAX_VRAM_CORRECTION_MB, MAX_VRAM_CORRECTION_MB)
+                        } else {
+                            knn_vram_corr
+                        }
                     } else {
                         knn_vram_corr
-                    }
-                } else {
-                    knn_vram_corr
-                };
+                    };
 
                 // Calibrated confidence: requires both close neighbors and low fit residual.
                 let n_factor = ((matched.len() as f64) / 20.0).clamp(0.0, 1.0);
@@ -459,7 +467,9 @@ impl PerformanceModel {
             ),
         );
         if knn_vram_corr.abs() >= 32.0 {
-            rationale.push(format!("VRAM empirical correction: {knn_vram_corr:+.0} MiB"));
+            rationale.push(format!(
+                "VRAM empirical correction: {knn_vram_corr:+.0} MiB"
+            ));
         }
 
         PerformancePrediction {
@@ -479,7 +489,9 @@ impl PerformanceModel {
 }
 
 fn weighted_mean_and_std(items: impl Iterator<Item = (f64, f64)>) -> (f64, f64, f64) {
-    let vals: Vec<(f64, f64)> = items.filter(|(v, w)| v.is_finite() && w.is_finite() && *w > 0.0).collect();
+    let vals: Vec<(f64, f64)> = items
+        .filter(|(v, w)| v.is_finite() && w.is_finite() && *w > 0.0)
+        .collect();
     let w_sum: f64 = vals.iter().map(|(_, w)| *w).sum();
     if w_sum <= 0.0 {
         return (0.0, 0.0, 0.0);
@@ -517,9 +529,11 @@ fn cold_start_prior(q: &QueryContext<'_>, policy: &TierTuningPolicy) -> (f64, f6
         q.vram_tier,
         VramTier::Entry4Gb | VramTier::Budget6To8Gb | VramTier::MidRange10To12Gb
     ) && q.vram_tier != VramTier::CpuOnly
+        && offload > 0.0
         && offload < 0.30
     {
         // PCIe transfer overhead dominates when only a thin slice of layers resides on GPU.
+        // Pure CPU-only (`offload == 0.0`) avoids PCIe layer ping-pong and must not get penalized.
         offload_factor *= 0.68;
         notes.push("PCIe offload penalty (low GPU layer ratio)".to_string());
     }
@@ -529,8 +543,8 @@ fn cold_start_prior(q: &QueryContext<'_>, policy: &TierTuningPolicy) -> (f64, f6
         && policy.max_safe_vram_ratio > 0.0
         && q.features.vram_utilization_ratio > policy.max_safe_vram_ratio
     {
-        let over = (q.features.vram_utilization_ratio - policy.max_safe_vram_ratio)
-            .clamp(0.0, 0.25);
+        let over =
+            (q.features.vram_utilization_ratio - policy.max_safe_vram_ratio).clamp(0.0, 0.25);
         wddm_factor = (1.0 - over * 3.0).clamp(0.35, 0.90);
         notes.push(format!(
             "WDDM cliff penalty (>{:.0}% VRAM)",
@@ -539,14 +553,29 @@ fn cold_start_prior(q: &QueryContext<'_>, policy: &TierTuningPolicy) -> (f64, f6
     }
 
     let kv_factor = 1.0 + (0.5 - q.features.kv_bits_norm) * 0.12;
-    let fa_factor = if q.features.flash_attn >= 0.5 { 1.06 } else { 0.94 };
-    let mtp_factor = if q.features.enable_mtp >= 0.5 { 1.18 } else { 1.0 };
+    let fa_factor = if q.features.flash_attn >= 0.5 {
+        1.06
+    } else {
+        0.94
+    };
+    let mtp_factor = if q.features.enable_mtp >= 0.5 {
+        1.18
+    } else {
+        1.0
+    };
     let batch_prefill_factor = (0.75 + 0.35 * q.features.batch_log2_norm).clamp(0.70, 1.35);
 
-    let pred_dec = (base_dec * size_factor * offload_factor * wddm_factor * kv_factor * fa_factor * mtp_factor)
+    let pred_dec = (base_dec
+        * size_factor
+        * offload_factor
+        * wddm_factor
+        * kv_factor
+        * fa_factor
+        * mtp_factor)
         .max(0.5);
-    let pred_pre = (base_pre * size_factor * offload_factor * wddm_factor * fa_factor * batch_prefill_factor)
-        .max(2.0);
+    let pred_pre =
+        (base_pre * size_factor * offload_factor * wddm_factor * fa_factor * batch_prefill_factor)
+            .max(2.0);
 
     (pred_dec, pred_pre, notes)
 }

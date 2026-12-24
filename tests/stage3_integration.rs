@@ -171,7 +171,10 @@ struct FakeRunner {
 
 #[async_trait]
 impl BackendRunner for FakeRunner {
-    async fn start(&self, spec: &BackendLaunchSpec) -> Result<Box<dyn RunningBackend>, SupervisorError> {
+    async fn start(
+        &self,
+        spec: &BackendLaunchSpec,
+    ) -> Result<Box<dyn RunningBackend>, SupervisorError> {
         self.start_entered.notify_waiters();
         if let Some(gate) = &self.start_gate {
             gate.notified().await;
@@ -201,10 +204,13 @@ impl BackendRunner for FakeRunner {
                             )
                                 .into_response();
                         }
-                        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
+                        let (tx, mut rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
                         tokio::spawn(async move {
                             let _ = tx
-                                .send(Ok(Bytes::from(format!("data: {{\"chunk\":1,\"m\":\"{mid}\"}}\n\n"))))
+                                .send(Ok(Bytes::from(format!(
+                                    "data: {{\"chunk\":1,\"m\":\"{mid}\"}}\n\n"
+                                ))))
                                 .await;
                             tokio::select! {
                                 _ = tx.closed() => return,
@@ -265,8 +271,14 @@ async fn setup_stage3(
     let total_bytes = 12_288 * MIB;
     let free_bytes = Arc::new(Mutex::new(free_mb * MIB));
     let gpu_procs = Arc::new(Mutex::new(vec![
-        GpuProcess { pid: 100, used_memory_bytes: None },
-        GpuProcess { pid: 101, used_memory_bytes: Some(120 * MIB) },
+        GpuProcess {
+            pid: 100,
+            used_memory_bytes: None,
+        },
+        GpuProcess {
+            pid: 101,
+            used_memory_bytes: Some(120 * MIB),
+        },
     ]));
     let mut names = HashMap::new();
     names.insert(100, "dwm.exe".into());
@@ -277,7 +289,10 @@ async fn setup_stage3(
     let proc_names = Arc::new(Mutex::new(names));
 
     let mut models_map = HashMap::new();
-    models_map.insert(PathBuf::from("qwen.gguf"), fake_model("qwen.gguf", "qwen2", 500));
+    models_map.insert(
+        PathBuf::from("qwen.gguf"),
+        fake_model("qwen.gguf", "qwen2", 500),
+    );
     let models = vec![ModelProfile {
         id: "qwen-test".into(),
         path: PathBuf::from("qwen.gguf"),
@@ -468,7 +483,10 @@ async fn auto_yield_defers_during_active_sse_then_unloads_on_stream_end() {
     // Trigger Auto-Yield while SSE stream is still open.
     let unloaded_now = h
         .supervisor
-        .trigger_auto_yield("foreign 3D process detected: 'game.exe' (pid 7777)".into(), Some("game.exe (pid 7777)".into()))
+        .trigger_auto_yield(
+            "foreign 3D process detected: 'game.exe' (pid 7777)".into(),
+            Some("game.exe (pid 7777)".into()),
+        )
         .await;
     assert!(!unloaded_now, "must NOT kill model mid-stream");
     let st = h.supervisor.active_state().await.unwrap();
@@ -481,7 +499,10 @@ async fn auto_yield_defers_during_active_sse_then_unloads_on_stream_end() {
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while h.supervisor.active_state().await.is_some() {
-        assert!(Instant::now() < deadline, "model did not yield after SSE ended");
+        assert!(
+            Instant::now() < deadline,
+            "model did not yield after SSE ended"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(h.runner.stopped.load(Ordering::SeqCst), 1);
@@ -512,7 +533,10 @@ async fn wddm_guard_detects_overrun_persists_calibration_and_applies_on_next_lau
         .await
         .unwrap();
     assert_eq!(status["wddm_guard"]["spillover_suspected_on_current"], true);
-    assert_eq!(status["wddm_guard"]["calibration_overrides_mb"]["qwen2"], 256);
+    assert_eq!(
+        status["wddm_guard"]["calibration_overrides_mb"]["qwen2"],
+        256
+    );
 
     // Verify persisted file on disk.
     let saved = CalibrationStore::load(Some(&h.cal_file));
