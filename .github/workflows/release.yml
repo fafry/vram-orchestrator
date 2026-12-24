@@ -37,19 +37,26 @@ jobs:
       - name: Extract changelog section for tag
         id: changelog
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:TAG
           $ver = $tag.TrimStart("v")
-          $text = [System.IO.File]::ReadAllText("CHANGELOG.md", [System.Text.UTF8Encoding]::new($false))
+          if (-not (Test-Path -LiteralPath "CHANGELOG.md")) {
+            "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Warning "CHANGELOG.md not found; falling back to auto-generated release notes."
+            exit 0
+          }
+          $text = [System.IO.File]::ReadAllText("CHANGELOG.md", [System.Text.UTF8Encoding]::new($false)).TrimStart([char]0xFEFF)
           $pattern = "(?ms)^## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
-          if ($text -match $pattern) {
+          if ($text -match $pattern -and -not [string]::IsNullOrWhiteSpace($Matches[1])) {
             $body = $Matches[1].Trim()
             [System.IO.File]::WriteAllText("release_body.md", $body, [System.Text.UTF8Encoding]::new($false))
             "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             Write-Host "Extracted CHANGELOG.md section for v$ver ($($body.Length) chars)"
           } else {
             "found=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Warning "No CHANGELOG.md section found for v$ver; falling back to auto-generated release notes."
+            Write-Warning "No non-empty CHANGELOG.md section found for v$ver; falling back to auto-generated release notes."
           }
 
       - name: Publish GitHub Release (with CHANGELOG.md)

@@ -1,0 +1,77 @@
+name: Hardware Benchmark Report
+description: Share real-world VRAM fit and Prefill / Generation tok/s measurements on your GPU.
+title: "[Benchmark]: "
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Real-world measurements across GPUs, RAM sizes, and MoE/Dense quants help tune Solver v2 defaults.
+        Please **do not** include API keys or private local paths (redact paths to `<USER_HOME>` or `<MODEL_DIR>`).
+
+  - type: input
+    id: gpu_vram
+    attributes:
+      label: GPU & VRAM
+      description: Model, total VRAM, and NVIDIA driver version
+      placeholder: "RTX 3080 Ti 12 GB (Driver 566.xx)"
+    validations:
+      required: true
+
+  - type: input
+    id: ram_cpu
+    attributes:
+      label: System RAM & CPU
+      description: Installed RAM capacity/speed and CPU model (cores/threads)
+      placeholder: "32 GB DDR4-3200 / Ryzen 5 5600 (6C/12T)"
+    validations:
+      required: true
+
+  - type: input
+    id: model_quant
+    attributes:
+      label: Model & Quantization
+      description: Model name, quant, split-shard count, and total file size
+      placeholder: "Qwen3-30B-A3B UD-Q3_K_XL (2 shards, ~19 GB)"
+    validations:
+      required: true
+
+  - type: input
+    id: env_settings
+    attributes:
+      label: OS, Backend & Settings
+      description: OS, `vram-orchestrator` version, `llama-server` / `ik_llama.cpp` build, context/KV/MoE/mmproj flags
+      placeholder: "Windows 11 / v0.4.0 / llama.cpp bXXXX / 32k q8_0 / static_partial"
+    validations:
+      required: true
+
+  - type: textarea
+    id: dry_run
+    attributes:
+      label: Output of `vram-orchestrator dry-run`
+      description: Paste the anonymized `dry-run` memory breakdown and generated command.
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Prefill / Generation tok/s Results
+      description: Include warm/average speeds, actual VRAM used, free VRAM remaining, and whether WDDM spillover occurred.
+      placeholder: |
+        - Prefill: ___ tok/s (cold: ___, warm: ___)
+        - Generation: ___ tok/s
+        - Actual VRAM used: ___ MiB (free remaining: ___ MiB)
+        - WDDM spillover: false / true
+        - Notes (e.g. threads, cache_prompt=false, mmproj, max_tokens):
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy Check
+      options:
+        - label: I removed API keys, tokens, and private local paths from this report.
+          required: true

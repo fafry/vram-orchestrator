@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Quick Start
+    url: https://github.com/fafry/vram-orchestrator#readme
+    about: Setup instructions, configuration reference, and HTTP API docs.
+  - name: Releases & Checksums
+    url: https://github.com/fafry/vram-orchestrator/releases
+    about: Download prebuilt Windows x64 binaries and SHA256SUMS.txt.

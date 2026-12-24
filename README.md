@@ -1,11 +1,22 @@
 # vram-orchestrator
 
-[![CI](https://img.shields.io/github/actions/workflow/status/fafry/vram-orchestrator/ci.yml?branch=main&label=CI)](.github/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/fafry/vram-orchestrator?label=release)](https://github.com/fafry/vram-orchestrator/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/fafry/vram-orchestrator/ci.yml?branch=main&label=CI)](https://github.com/fafry/vram-orchestrator/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D6.svg)](#quick-start)
 
 **English** | [Русский](#русский)
 
 A lightweight, VRAM-aware local LLM orchestrator, `llama-server` supervisor, and OpenAI-compatible SSE proxy written in **Rust** for **Windows** (with Linux support), built for **6–12 GB NVIDIA GPUs** (RTX 20–30 series).
+
+```mermaid
+flowchart LR
+    C["Client (IDE / Chat / Mobile)"] --> P["OpenAI Proxy + Auth"]
+    P --> G["Game Lock (NVML + WinAPI)"]
+    G --> S["Solver v2 (GGUF + VRAM/RAM + Presets + MMProj)"]
+    S --> L["llama-server"]
+    L --> W["WDDM Guard 2.0 (SSE timings + calibration decay)"]
+```
 
 ---
 
@@ -78,16 +89,36 @@ CPU thread sweep on `UD-Q3_K_XL` (`static_partial`, MTP off, `q8_0` KV): default
 
 ## Quick Start
 
-1. Download `vram-orchestrator-windows-x64.exe` from Releases (or build from source below).
-2. Copy `config.example.toml` to `config.toml` and fill in the paths to `llama-server.exe` and your `.gguf` model(s).
-3. Test the memory layout and generated command without starting anything:
-   ```powershell
-   .\vram-orchestrator.exe --config config.toml dry-run "C:\path\to\model.gguf"
-   ```
-4. Start the proxy server (optionally with the Windows tray icon):
-   ```powershell
-   .\vram-orchestrator.exe --config config.toml serve --tray
-   ```
+### Option 1: One-Line Install from GitHub Releases (Windows, no Rust required)
+
+```powershell
+irm https://raw.githubusercontent.com/fafry/vram-orchestrator/main/scripts/install-release.ps1 | iex
+```
+
+What this installer does:
+- Fetches the latest Windows release (`vram-orchestrator-windows-x64.exe` + `SHA256SUMS.txt`) from GitHub Releases and verifies the **SHA-256** checksum before replacing anything.
+- Gracefully stops an already running instance (handling `401 Unauthorized` when `api_key` is enabled).
+- Installs the binary to `%LOCALAPPDATA%\vram-orchestrator\vram-orchestrator.exe`.
+- Downloads `config.example.toml` as `config.toml` **only if it does not exist yet** (existing configs are never overwritten).
+- Registers the interactive-session Windows Scheduled Task (`AtLogOn + 10s`) unless `-NoAutoStart` is passed.
+
+Then edit **2 lines** in `%LOCALAPPDATA%\vram-orchestrator\config.toml` (`llama_cpp` path to `llama-server.exe` and `path` to your `.gguf` model) and verify:
+
+```powershell
+& "$env:LOCALAPPDATA\vram-orchestrator\vram-orchestrator.exe" --config "$env:LOCALAPPDATA\vram-orchestrator\config.toml" doctor
+```
+
+For local runs with custom options, download `scripts/install-release.ps1` and pass `-Version <tag|latest>`, `-InstallDir <path>`, or `-NoAutoStart`.
+
+### Option 2: Build from Source (`cargo`)
+
+If you prefer compiling locally (or running on Linux), see [Building from Source](#building-from-source) below, then run:
+
+```powershell
+Copy-Item config.example.toml config.toml
+.\target\release\vram-orchestrator.exe --config config.toml dry-run "C:\path\to\model.gguf"
+.\target\release\vram-orchestrator.exe --config config.toml serve --tray
+```
 
 ## Configuration
 
@@ -199,6 +230,15 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 Лёгкий локальный LLM-оркестратор на **Rust** с контролем VRAM, супервизором `llama-server` и OpenAI-совместимым SSE-прокси для **Windows** (с поддержкой Linux), рассчитанный на видеокарты **NVIDIA с 6–12 ГБ VRAM** (RTX 20–30 серии).
 
+```mermaid
+flowchart LR
+    C["Client (IDE / Chat / Mobile)"] --> P["OpenAI Proxy + Auth"]
+    P --> G["Game Lock (NVML + WinAPI)"]
+    G --> S["Solver v2 (GGUF + VRAM/RAM + Presets + MMProj)"]
+    S --> L["llama-server"]
+    L --> W["WDDM Guard 2.0 (SSE timings + calibration decay)"]
+```
+
 ---
 
 ## Зачем нужен vram-orchestrator?
@@ -270,16 +310,36 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 ## Быстрый старт (Quick Start)
 
-1. Скачайте `vram-orchestrator-windows-x64.exe` из Releases (или соберите из исходников ниже).
-2. Скопируйте `config.example.toml` в `config.toml` и укажите пути к `llama-server.exe` и вашим `.gguf` моделям.
-3. Проверьте расчёт памяти и итоговую команду без запуска сервера:
-   ```powershell
-   .\vram-orchestrator.exe --config config.toml dry-run "C:\path\to\model.gguf"
-   ```
-4. Запустите прокси-сервер (при желании — с иконкой в системном трее Windows):
-   ```powershell
-   .\vram-orchestrator.exe --config config.toml serve --tray
-   ```
+### Вариант 1: Установка одной командой из GitHub Releases (Windows, без Rust)
+
+```powershell
+irm https://raw.githubusercontent.com/fafry/vram-orchestrator/main/scripts/install-release.ps1 | iex
+```
+
+Что делает установщик:
+- Запрашивает последний релиз (`vram-orchestrator-windows-x64.exe` + `SHA256SUMS.txt`) через GitHub API и проверяет контрольную сумму **SHA-256** до замены файлов.
+- Мягко останавливает уже запущенный оркестратор (учитывая возможный `401 Unauthorized` при включённом `api_key`).
+- Устанавливает бинарник в `%LOCALAPPDATA%\vram-orchestrator\vram-orchestrator.exe`.
+- Если `config.toml` ещё нет — скачивает `config.example.toml` как шаблон (существующий конфиг не перезаписывается).
+- Регистрирует задачу Планировщика Windows в интерактивной сессии (`AtLogOn + 10s`), если не передан флаг `-NoAutoStart`.
+
+После установки заполните **2 строки** в `%LOCALAPPDATA%\vram-orchestrator\config.toml` (путь к `llama-server.exe` в `llama_cpp` и путь к `.gguf`-модели в `path`) и запустите проверку:
+
+```powershell
+& "$env:LOCALAPPDATA\vram-orchestrator\vram-orchestrator.exe" --config "$env:LOCALAPPDATA\vram-orchestrator\config.toml" doctor
+```
+
+При локальном запуске скрипта поддерживаются параметры `-Version <tag|latest>`, `-InstallDir <path>` и `-NoAutoStart`.
+
+### Вариант 2: Сборка из исходников (`cargo`)
+
+Для локальной сборки (или Linux) выполните шаги из раздела [Сборка из исходников](#сборка-из-исходников-building-from-source), затем:
+
+```powershell
+Copy-Item config.example.toml config.toml
+.\target\release\vram-orchestrator.exe --config config.toml dry-run "C:\path\to\model.gguf"
+.\target\release\vram-orchestrator.exe --config config.toml serve --tray
+```
 
 ## Конфигурация (Configuration)
 
