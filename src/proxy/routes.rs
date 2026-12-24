@@ -11,7 +11,7 @@ use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
@@ -48,10 +48,15 @@ impl ProxyState {
     }
 }
 
+const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
+
 pub fn build_router(state: ProxyState) -> Router {
     Router::new()
+        .route("/", get(dashboard_handler))
+        .route("/ui", get(ui_redirect_handler))
         .route("/health", get(health_handler))
         .route("/admin/status", get(admin_status_handler))
+        .route("/admin/load", post(admin_load_handler))
         .route("/admin/unload", post(admin_unload_handler))
         .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
         .route("/admin/lock", post(admin_lock_handler))
@@ -62,6 +67,17 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/v1/completions", post(proxy_completion_handler))
         .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
+}
+
+async fn dashboard_handler() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/html; charset=utf-8"), (CACHE_CONTROL, "no-store")],
+        Html(DASHBOARD_HTML),
+    )
+}
+
+async fn ui_redirect_handler() -> Redirect {
+    Redirect::temporary("/")
 }
 
 /// Constant-time comparison against an expected secret byte slice (prevents timing leaks).
@@ -99,8 +115,27 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
         return next.run(req).await;
     }
 
+    let is_ui = path == "/" || path == "/ui";
     let is_admin = path == "/admin" || path.starts_with("/admin/");
     let is_v1 = path == "/v1" || path.starts_with("/v1/");
+
+    if is_ui {
+        if state.auth.admin_localhost_only {
+            // Fail closed: reject dashboard HTML when ConnectInfo<SocketAddr> is missing or non-loopback.
+            let is_loopback = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .is_some_and(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback());
+            if !is_loopback {
+                return openai_error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "Web UI is restricted to loopback addresses".to_string(),
+                );
+            }
+        }
+        return next.run(req).await;
+    }
 
     if is_admin {
         if state.auth.admin_localhost_only {
@@ -149,6 +184,12 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
     }
 
     next.run(req).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct LoadQuery {
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -258,8 +299,98 @@ async fn admin_preset_handler(
 }
 
 async fn admin_status_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
-    let status = state.supervisor.admin_status();
+    let mut status = state.supervisor.admin_status();
+    status.security.auth_enabled =
+        state.auth.api_key.is_some() || state.auth.admin_api_key.is_some();
+    status.security.admin_localhost_only = state.auth.admin_localhost_only;
     Json(serde_json::to_value(status).unwrap_or_else(|e| json!({"error": e.to_string()})))
+}
+
+async fn admin_load_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<LoadQuery>,
+    body: Bytes,
+) -> Response {
+    let trimmed = body.trim_ascii();
+    let mut model_id: Option<String> = None;
+
+    if !trimmed.is_empty() {
+        let val: serde_json::Value = match serde_json::from_slice(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid JSON body for /admin/load: {e}"),
+                );
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "JSON body for /admin/load must be an object".to_string(),
+            );
+        };
+        if let Some(m) = obj.get("model") {
+            match m.as_str() {
+                Some(s) => model_id = Some(s.trim().to_string()),
+                None => {
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "field 'model' must be a string".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if model_id.as_deref().is_none_or(str::is_empty) {
+        model_id = query.model.map(|s| s.trim().to_string());
+    }
+
+    let Some(model_id) = model_id.filter(|s| !s.is_empty()) else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing 'model' parameter (pass JSON {\"model\": \"...\"} or query ?model=...)".to_string(),
+        );
+    };
+
+    match state.supervisor.check_manual_load(&model_id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "already_ready",
+                "model": model_id,
+            })),
+        )
+            .into_response(),
+        Ok(false) => {
+            let sup = Arc::clone(&state.supervisor);
+            let model_task = model_id.clone();
+            tokio::spawn(async move {
+                match sup.acquire_with_options(&model_task, false).await {
+                    Ok(lease) => {
+                        drop(lease);
+                    }
+                    Err(err) => {
+                        warn!(model = %model_task, error = %err, "background /admin/load failed");
+                    }
+                }
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "loading",
+                    "model": model_id,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => map_supervisor_error(err),
+    }
 }
 
 async fn admin_unload_handler(

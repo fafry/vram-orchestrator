@@ -2,6 +2,36 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.5.0] - 2026-12-24
+
+### Added
+- **Embedded Offline Web UI Dashboard (`src/assets/dashboard.html`, `src/proxy/routes.rs`)**:
+  - Single self-contained dark obsidian/slate HTML/CSS/JS panel embedded directly into the binary via `include_str!` (zero Node.js, bundlers, external CDNs, or `http://`/`https://` references).
+  - Served at `GET /` (`Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`) with `GET /ui` redirecting (`307`) to `/`.
+  - Enforces fail-closed `admin_localhost_only` (rejects non-loopback IPs and missing `ConnectInfo<SocketAddr>` with `403 Forbidden`) without requiring `Authorization` on the static HTML; shows an API key modal on `401` from `/admin/status` (stored only in `sessionStorage`, sent as `Authorization: Bearer <token>`, with reset button in header).
+  - Displays live GPU/VRAM SVG donut chart (driver version, temperature, GPU index, Auto-Yield badge), active model & preset switcher, host RAM/CPU & thread formula telemetry, 2-column available models grid with real `launch_plan` details, Game Lock & Auto-Yield controls (manual lock duration, live cooldown/TTL timer, NVML process chips), and WDDM Guard 2.0 calibration status & reset.
+  - Auto-refreshes every `2.5s` (paused while tab is hidden via `document.visibilityState`), includes toast notifications, and preserves `<select>` values across polls.
+- **Expanded `GET /admin/status` telemetry (`src/vram.rs`, `src/supervisor/autoyield.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`)**:
+  - Added `version`, `gpu.driver_version` (cached at startup), `gpu.temperature_c` (via NVML `TemperatureSensor::Gpu`, safe fallback to `None`), `host` (`ram_total_mb`, `ram_free_mb`, `physical_cores`, `logical_cores`, `auto_threads_t`, `auto_threads_tb`), `models` (`id`, `backend`, `desired_ctx`, `mmproj_enabled`, cached `file_size_gb` via `std::fs::metadata` / `discover_shards`), `auto_yield` (`min_vram_mb`, `release_cooldown_sec`, `force_lock_processes`), `wddm_guard` (`decay_after_clean_runs`, `decay_step_mb`), `launch_plan.strategy`, and `security` (`auth_enabled`, `admin_localhost_only`, never exposing secret values).
+- **Detached `POST /admin/load` endpoint (`src/supervisor/process.rs`, `src/proxy/routes.rs`)**:
+  - Protected by the same auth and `admin_localhost_only` middleware as other `/admin/*` endpoints.
+  - Accepts JSON `{"model": "..."}` or query `?model=...`; returns `404` for unknown models, `503` + `Retry-After` when locked, `200 OK` (`already_ready`) when already loaded, or `202 Accepted` (`loading`) after spawning a detached `tokio::spawn` load that releases its `ModelLease` right after becoming ready.
+- **System tray shortcut (`src/tray.rs`, `src/main.rs`)**: added **«Открыть Web UI»** menu item opening `http://127.0.0.1:<port>/` via WinAPI `ShellExecuteW("open")` without a console window flash.
+- **Tests (`tests/stage6_webui.rs`)**: added integration tests covering `GET /` / `GET /ui` access control & offline HTML invariants, extended `GET /admin/status` telemetry without secret leaks, and `POST /admin/load` (`404`, `503`, `202` → `ready`, `200 already_ready`).
+
+### Русский (v0.5.0)
+
+#### Добавлено
+- **Встроенный офлайн Web UI Dashboard (`src/assets/dashboard.html`, `src/proxy/routes.rs`)**:
+  - Автономная тёмная панель (obsidian/slate) в одном HTML/CSS/JS-файле, вшитом через `include_str!` (без Node.js, сборщиков, CDN и внешних ссылок `http://`/`https://`).
+  - Доступна по `GET /` (`Content-Type: text/html; charset=utf-8`, `Cache-Control: no-store`), `GET /ui` делает `307`-редирект на `/`.
+  - Fail-closed проверка `admin_localhost_only` на `/` и `/ui` (отклоняет не-loopback IP и отсутствие `ConnectInfo` с `403 Forbidden`); статический HTML отдаётся без `Authorization`, при `401` от `/admin/status` открывается модальное окно ввода API-ключа (`sessionStorage`, `Authorization: Bearer <token>`, кнопка сброса ключа).
+  - Карточки GPU/VRAM (SVG donut chart, драйвер, температура, индекс), активная модель и пресеты, телеметрия RAM/CPU/потоков, сетка моделей с реальным `launch_plan`, Game Lock & Auto-Yield (длительность ручной блокировки, живой таймер, чипы процессов NVML), WDDM Guard 2.0 со сбросом калибровки. Автообновление раз в `2.5 с` с паузой на скрытой вкладке и toast-уведомлениями.
+- **Расширенная телеметрия `GET /admin/status` (`src/vram.rs`, `src/supervisor/autoyield.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`)**: добавлены `version`, `gpu.driver_version` (кэш при старте), `gpu.temperature_c`, `host`, `models` (кэшированный `file_size_gb` через `std::fs::metadata` / `discover_shards`), расширенные `auto_yield` и `wddm_guard`, `launch_plan.strategy` и `security` (без значений ключей).
+- **Эндпоинт `POST /admin/load` (`src/supervisor/process.rs`, `src/proxy/routes.rs`)**: принимает JSON или query `?model=...`, возвращает `404` / `503` + `Retry-After` / `200 already_ready` / `202 loading` с отвязанной загрузкой через `tokio::spawn` и освобождением lease после готовности.
+- **Пункт «Открыть Web UI» в системном трее (`src/tray.rs`, `src/main.rs`)**: открывает `http://127.0.0.1:<port>/` через WinAPI `ShellExecuteW("open")` без окна консоли.
+- **Тесты (`tests/stage6_webui.rs`)**: добавлены интеграционные тесты для `/`, `/ui`, расширенного `/admin/status` и `/admin/load`.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed

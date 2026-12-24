@@ -28,7 +28,9 @@ use tracing::{debug, error, info, warn};
 use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use crate::host::{HostTelemetry, RealHostTelemetry};
-use crate::solver::{solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB};
+use crate::solver::{
+    compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
+};
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
@@ -80,6 +82,7 @@ pub struct AdminActiveModel {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminLaunchPlan {
+    pub strategy: String,
     pub context_size: u32,
     pub kv_quant_k: String,
     pub kv_quant_v: String,
@@ -123,7 +126,34 @@ pub struct AdminGpuStatus {
     pub total_mb: f64,
     pub used_mb: f64,
     pub free_mb: f64,
+    pub driver_version: Option<String>,
+    pub temperature_c: Option<u32>,
     pub processes: Vec<AdminGpuProcess>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminHostStatus {
+    pub ram_total_mb: f64,
+    pub ram_free_mb: f64,
+    pub physical_cores: u32,
+    pub logical_cores: u32,
+    pub auto_threads_t: u32,
+    pub auto_threads_tb: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminModelInfo {
+    pub id: String,
+    pub backend: String,
+    pub desired_ctx: u32,
+    pub mmproj_enabled: bool,
+    pub file_size_gb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminSecurityStatus {
+    pub auth_enabled: bool,
+    pub admin_localhost_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,6 +162,8 @@ pub struct AdminWddmStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spillover_reason: Option<String>,
     pub calibration_overrides_mb: BTreeMap<String, u64>,
+    pub decay_after_clean_runs: u32,
+    pub decay_step_mb: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -158,16 +190,20 @@ pub struct PresetSetReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminStatus {
+    pub version: String,
     pub state: RuntimePhase,
     pub active_model: Option<AdminActiveModel>,
     pub launch_plan: Option<AdminLaunchPlan>,
     pub gpu: Option<AdminGpuStatus>,
+    pub host: AdminHostStatus,
+    pub models: Vec<AdminModelInfo>,
     pub auto_yield: AutoYieldStatus,
     pub wddm_guard: AdminWddmStatus,
     pub telemetry: AdminTelemetry,
     pub game_lock: GameLockStatus,
     pub active_preset: String,
     pub available_presets: Vec<AdminPresetItem>,
+    pub security: AdminSecurityStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -892,7 +928,19 @@ impl ActiveModelEntry {
                 | OffloadStrategy::MoeExpertsCpu
                 | OffloadStrategy::MoeAndPerLayerEmbdCpu
         );
+        let strategy = match &self.plan.strategy {
+            OffloadStrategy::AllGpu => "AllGpu",
+            OffloadStrategy::PerLayerEmbdCpu => "PerLayerEmbdCpu",
+            OffloadStrategy::PartialMoeOffload { .. } => "PartialMoeOffload",
+            OffloadStrategy::MoeDynamicCache { .. } => "MoeDynamicCache",
+            OffloadStrategy::HybridMoeCache { .. } => "HybridMoeCache",
+            OffloadStrategy::MoeExpertsCpu => "MoeExpertsCpu",
+            OffloadStrategy::MoeAndPerLayerEmbdCpu => "MoeAndPerLayerEmbdCpu",
+            OffloadStrategy::PartialLayers { .. } => "PartialLayers",
+        }
+        .to_string();
         AdminLaunchPlan {
+            strategy,
             context_size: self.plan.ctx_size,
             kv_quant_k: self.plan.kv_type_k.as_cli_value().to_string(),
             kv_quant_v: self.plan.kv_type_v.as_cli_value().to_string(),
@@ -1100,6 +1148,8 @@ pub struct Supervisor {
     config: AppConfig,
     gpu_index: u32,
     gpu_count: usize,
+    cached_driver_version: Option<String>,
+    cached_models_info: Vec<AdminModelInfo>,
     models: BTreeMap<String, ModelProfile>,
     presets: Vec<PresetProfile>,
     vram: Arc<dyn VramProvider>,
@@ -1168,7 +1218,7 @@ impl Supervisor {
         opts: SupervisorOptions,
     ) -> Self {
         let calibration = CalibrationStore::load(config.wddm_guard.calibration_file.as_deref());
-        let auto_yield = AutoYieldStatus::new(config.auto_yield.enabled);
+        let auto_yield = AutoYieldStatus::from_config(&config.auto_yield);
         let (gpu_index, gpu_count) = match vram.list_gpus() {
             Ok(gpus) => (
                 select_gpu_index(config.solver.gpu_index, &gpus),
@@ -1176,12 +1226,20 @@ impl Supervisor {
             ),
             Err(_) => (config.solver.gpu_index.unwrap_or(0), 1),
         };
+        let cached_driver_version = vram.driver_version().ok().flatten();
         let presets = config.resolved_presets();
-        let map = models.into_iter().map(|m| (m.id.clone(), m)).collect();
+        let map: BTreeMap<String, ModelProfile> =
+            models.into_iter().map(|m| (m.id.clone(), m)).collect();
+        let cached_models_info = map
+            .values()
+            .map(|m| build_model_info(&config, m))
+            .collect();
         Self {
             config,
             gpu_index,
             gpu_count,
+            cached_driver_version,
+            cached_models_info,
             models: map,
             presets,
             vram,
@@ -1865,7 +1923,7 @@ impl Supervisor {
                 Err(_) => (
                     RuntimePhase::Idle,
                     None,
-                    AutoYieldStatus::new(self.config.auto_yield.enabled),
+                    AutoYieldStatus::from_config(&self.config.auto_yield),
                     false,
                     None,
                     AdminTelemetry::default(),
@@ -1889,11 +1947,13 @@ impl Supervisor {
         let launch_plan = active_entry.as_ref().map(|e| e.build_launch_plan_status());
 
         let ignore_eval = AutoYieldEvaluator::new(&self.config.auto_yield);
+        let driver_version = self.cached_driver_version.clone();
         let gpu = self
             .vram
             .query_gpu(self.gpu_index)
             .ok()
             .map(|info| {
+                let temperature_c = self.vram.temperature_c(self.gpu_index).ok().flatten();
                 let procs = self
                     .vram
                     .query_graphics_processes(self.gpu_index)
@@ -1917,26 +1977,84 @@ impl Supervisor {
                     total_mb: info.total_bytes as f64 / MIB as f64,
                     used_mb: info.used_bytes as f64 / MIB as f64,
                     free_mb: info.free_bytes as f64 / MIB as f64,
+                    driver_version,
+                    temperature_c,
                     processes: procs,
                 }
             });
 
+        let host_info = RealHostTelemetry.query_host();
+        let (auto_threads_t, auto_threads_tb) = compute_auto_threads(&host_info);
+        let host = AdminHostStatus {
+            ram_total_mb: host_info.total_ram_bytes as f64 / MIB as f64,
+            ram_free_mb: host_info.available_ram_bytes as f64 / MIB as f64,
+            physical_cores: host_info.physical_cores,
+            logical_cores: host_info.logical_cores,
+            auto_threads_t,
+            auto_threads_tb,
+        };
+
+        let auth_enabled = self
+            .config
+            .server
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .config
+                .server
+                .admin_api_key
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
         AdminStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             state: phase,
             active_model,
             launch_plan,
             gpu,
+            host,
+            models: self.cached_models_info.clone(),
             auto_yield,
             wddm_guard: AdminWddmStatus {
                 spillover_suspected_on_current: spillover,
                 spillover_reason,
                 calibration_overrides_mb: self.calibration_snapshot(),
+                decay_after_clean_runs: self.config.wddm_guard.decay_after_clean_runs,
+                decay_step_mb: self.config.wddm_guard.decay_step_mb,
             },
             telemetry,
             game_lock,
             active_preset: self.active_preset_id(),
             available_presets: self.available_presets(),
+            security: AdminSecurityStatus {
+                auth_enabled,
+                admin_localhost_only: self.config.server.admin_localhost_only,
+            },
         }
+    }
+
+    /// Validates an explicit `POST /admin/load` request before spawning background loading.
+    /// Returns `Ok(true)` if the model is already ready, `Ok(false)` if loading should be spawned.
+    pub fn check_manual_load(&self, model_id: &str) -> Result<bool, SupervisorError> {
+        if !self.has_model(model_id) {
+            return Err(SupervisorError::ModelNotFound(model_id.to_string()));
+        }
+        self.reconcile_expired_lock_if_needed();
+        self.check_lock_for_acquire(false)?;
+        if let Ok(rt) = self.runtime.read() {
+            if rt.phase == RuntimePhase::Ready {
+                if let Some(entry) = rt.active_entry.as_ref() {
+                    if entry.model_id == model_id
+                        && !entry.switching_out.load(Ordering::Acquire)
+                        && !entry.yield_pending.load(Ordering::Acquire)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Acquires an active-request lease for `model_id`, lazily loading or hot-swapping as needed.
@@ -2814,6 +2932,43 @@ async fn wait_for_drain(entry: &ActiveModelEntry) {
             return;
         }
         notified.await;
+    }
+}
+
+fn compute_model_file_size_gb(path: &Path) -> Option<f64> {
+    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+    let total_bytes = match crate::gguf::discover_shards(path) {
+        Ok(shards) if !shards.is_empty() => {
+            let mut sum = 0u64;
+            let mut any = false;
+            for shard in shards {
+                if let Ok(md) = std::fs::metadata(&shard) {
+                    sum = sum.saturating_add(md.len());
+                    any = true;
+                }
+            }
+            if any {
+                Some(sum)
+            } else {
+                None
+            }
+        }
+        _ => std::fs::metadata(path).ok().map(|md| md.len()),
+    }?;
+    Some(((total_bytes as f64 / GIB) * 100.0).round() / 100.0)
+}
+
+fn build_model_info(config: &AppConfig, m: &ModelProfile) -> AdminModelInfo {
+    let backend = config
+        .resolve_backend(m.backend.as_deref())
+        .map(|(k, _)| k)
+        .unwrap_or_else(|_| m.backend.clone().unwrap_or_else(|| "default".to_string()));
+    AdminModelInfo {
+        id: m.id.clone(),
+        backend,
+        desired_ctx: m.target_context.unwrap_or(config.solver.target_context),
+        mmproj_enabled: m.mmproj_path.is_some(),
+        file_size_gb: compute_model_file_size_gb(&m.path),
     }
 }
 

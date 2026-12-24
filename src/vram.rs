@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::enums::device::UsedGpuMemory;
 use nvml_wrapper::Nvml;
 use serde::Serialize;
@@ -40,6 +41,11 @@ pub trait VramProvider: Send + Sync {
 
     /// Returns the NVIDIA driver version string if available.
     fn driver_version(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Returns GPU core temperature in Celsius if supported by the provider/driver.
+    fn temperature_c(&self, _index: u32) -> Result<Option<u32>> {
         Ok(None)
     }
 
@@ -125,6 +131,14 @@ impl VramProvider for NvmlProvider {
     fn driver_version(&self) -> Result<Option<String>> {
         let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
         Ok(nvml.sys_driver_version().ok())
+    }
+
+    fn temperature_c(&self, index: u32) -> Result<Option<u32>> {
+        let nvml = Nvml::init().context("failed to initialize NVML (is the NVIDIA driver installed?)")?;
+        let device = nvml
+            .device_by_index(index)
+            .with_context(|| format!("failed to get NVML device #{index}"))?;
+        Ok(device.temperature(TemperatureSensor::Gpu).ok())
     }
 
     fn query_graphics_processes(&self, index: u32) -> Result<Vec<GpuProcess>> {

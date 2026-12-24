@@ -597,6 +597,7 @@ async fn main() -> Result<()> {
                     supervisor: Arc::clone(&supervisor),
                     rt_handle: tokio::runtime::Handle::current(),
                     shutdown_tx: shutdown_tx.clone(),
+                    web_ui_url: format!("http://127.0.0.1:{}/", bind_addr.port()),
                     status_url: format!("http://{bind_addr}/admin/status"),
                     log_file: effective_log_file,
                     config_dir,

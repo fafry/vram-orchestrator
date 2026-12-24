@@ -188,6 +188,9 @@ pub struct AutoYieldStatus {
     pub last_triggered_at: Option<u64>,
     pub last_reason: Option<String>,
     pub triggering_process: Option<String>,
+    pub min_vram_mb: u64,
+    pub release_cooldown_sec: u64,
+    pub force_lock_processes: Vec<String>,
 }
 
 impl AutoYieldStatus {
@@ -197,6 +200,21 @@ impl AutoYieldStatus {
             last_triggered_at: None,
             last_reason: None,
             triggering_process: None,
+            min_vram_mb: 0,
+            release_cooldown_sec: 0,
+            force_lock_processes: Vec::new(),
+        }
+    }
+
+    pub fn from_config(cfg: &AutoYieldConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            last_triggered_at: None,
+            last_reason: None,
+            triggering_process: None,
+            min_vram_mb: cfg.min_vram_mb,
+            release_cooldown_sec: cfg.release_cooldown_sec,
+            force_lock_processes: cfg.force_lock_processes.clone(),
         }
     }
 

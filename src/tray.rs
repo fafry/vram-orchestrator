@@ -299,6 +299,7 @@ pub struct TrayConfigRuntime {
     pub supervisor: Arc<Supervisor>,
     pub rt_handle: tokio::runtime::Handle,
     pub shutdown_tx: watch::Sender<bool>,
+    pub web_ui_url: String,
     pub status_url: String,
     pub log_file: Option<PathBuf>,
     pub config_dir: Option<PathBuf>,
@@ -384,6 +385,7 @@ mod win {
     const CMD_OPEN_LOGS: usize = 1004;
     const CMD_EXIT: usize = 1005;
     const CMD_TOGGLE_GAME_LOCK: usize = 1006;
+    const CMD_OPEN_WEB_UI: usize = 1007;
     const CMD_PRESET_BASE: usize = 2000;
 
     struct TrayState {
@@ -568,8 +570,10 @@ mod win {
             AppendMenuW(menu, unload_flags, CMD_FORCE_UNLOAD, m_force.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
+            let m_web_ui = to_wide_null("Открыть Web UI");
             let m_status = to_wide_null("Open Status (JSON)");
             let m_logs = to_wide_null("Open Logs");
+            AppendMenuW(menu, MF_STRING, CMD_OPEN_WEB_UI, m_web_ui.as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_OPEN_STATUS, m_status.as_ptr());
             AppendMenuW(menu, MF_STRING, CMD_OPEN_LOGS, m_logs.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -622,6 +626,9 @@ mod win {
                 state.cfg.rt_handle.spawn(async move {
                     let _ = sup.manual_unload(true).await;
                 });
+            }
+            CMD_OPEN_WEB_UI => {
+                shell_open(&state.cfg.web_ui_url);
             }
             CMD_OPEN_STATUS => {
                 shell_open(&state.cfg.status_url);
@@ -836,12 +843,15 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supervisor::process::{AdminActiveModel, AdminGpuStatus, AdminWddmStatus};
+    use crate::supervisor::process::{
+        AdminActiveModel, AdminGpuStatus, AdminHostStatus, AdminSecurityStatus, AdminWddmStatus,
+    };
     use crate::supervisor::{AdminTelemetry, AutoYieldStatus, GameLockStatus};
     use std::collections::BTreeMap;
 
     fn sample_status(phase: RuntimePhase, model_id: Option<&str>, trigger: Option<&str>) -> AdminStatus {
         AdminStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
             state: phase,
             active_model: model_id.map(|id| AdminActiveModel {
                 id: id.to_string(),
@@ -859,18 +869,34 @@ mod tests {
                 total_mb: 12288.0,
                 used_mb: 2662.4,
                 free_mb: 9625.6,
+                driver_version: Some("566.03".into()),
+                temperature_c: Some(42),
                 processes: vec![],
             }),
+            host: AdminHostStatus {
+                ram_total_mb: 16384.0,
+                ram_free_mb: 8192.0,
+                physical_cores: 6,
+                logical_cores: 12,
+                auto_threads_t: 8,
+                auto_threads_tb: 10,
+            },
+            models: Vec::new(),
             auto_yield: AutoYieldStatus {
                 enabled: true,
                 last_triggered_at: trigger.map(|_| 1_700_000_000),
                 last_reason: trigger.map(|t| format!("foreign 3D: {t}")),
                 triggering_process: trigger.map(String::from),
+                min_vram_mb: 256,
+                release_cooldown_sec: 15,
+                force_lock_processes: Vec::new(),
             },
             wddm_guard: AdminWddmStatus {
                 spillover_suspected_on_current: false,
                 spillover_reason: None,
                 calibration_overrides_mb: BTreeMap::new(),
+                decay_after_clean_runs: 5,
+                decay_step_mb: 128,
             },
             telemetry: AdminTelemetry::default(),
             game_lock: GameLockStatus {
@@ -885,6 +911,10 @@ mod tests {
                 id: "default".into(),
                 label: "По конфигу модели".into(),
             }],
+            security: AdminSecurityStatus {
+                auth_enabled: false,
+                admin_localhost_only: true,
+            },
         }
     }
 
