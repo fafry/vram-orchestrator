@@ -60,7 +60,7 @@ impl ProfileStore {
             };
         }
 
-        let (file_data, read_only) = match std::fs::read_to_string(p) {
+        let (mut file_data, read_only) = match std::fs::read_to_string(p) {
             Ok(raw_str) => match serde_json::from_str::<serde_json::Value>(&raw_str) {
                 Ok(val) => {
                     let version = val
@@ -136,6 +136,18 @@ impl ProfileStore {
             }
         };
 
+        // Re-index best_profiles by canonical normalized `key.as_id()` so profiles loaded from
+        // older v2 files remain discoverable after `ProfileKey` normalization/field additions.
+        if !file_data.best_profiles.is_empty() {
+            let old = std::mem::take(&mut file_data.best_profiles);
+            for (_old_id, mut profile) in old {
+                profile.key = profile.key.normalized();
+                let canonical_id = profile.key.as_id();
+                profile.id = canonical_id.clone();
+                file_data.best_profiles.insert(canonical_id, profile);
+            }
+        }
+
         Self {
             path,
             inner: Arc::new(StdRwLock::new(file_data)),
@@ -186,12 +198,13 @@ impl ProfileStore {
 
     /// Returns the most recent enabled profile for a given `model_id` (used for status summaries).
     pub fn find_best_for_model(&self, model_id: &str) -> Option<TunedProfile> {
+        let target = model_id.trim();
         self.inner
             .read()
             .ok()?
             .best_profiles
             .values()
-            .filter(|p| p.enabled && p.key.model_id == model_id)
+            .filter(|p| p.enabled && p.key.model_id.eq_ignore_ascii_case(target))
             .max_by_key(|p| p.updated_at_utc)
             .cloned()
     }
@@ -226,9 +239,12 @@ impl ProfileStore {
         let before = guard.best_profiles.len();
         match model_id {
             None => guard.best_profiles.clear(),
-            Some(target) => guard
-                .best_profiles
-                .retain(|_, p| p.key.model_id != target),
+            Some(target) => {
+                let target = target.trim();
+                guard
+                    .best_profiles
+                    .retain(|_, p| !p.key.model_id.eq_ignore_ascii_case(target));
+            }
         }
         before.saturating_sub(guard.best_profiles.len())
     }

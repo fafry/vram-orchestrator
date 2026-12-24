@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,6 +15,18 @@ use serde::Serialize;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_ARRAY_DEPTH: u32 = 8;
+/// Hard upper bound on transformer layers to prevent OOM DoS from untrusted GGUF headers.
+pub const MAX_BLOCK_COUNT: u32 = 2048;
+/// Hard upper bound on split GGUF shard counts (`*-00001-of-MMMMM.gguf`).
+pub const MAX_SHARDS: u32 = 512;
+/// Hard upper bound on GGUF metadata KV entries.
+pub const MAX_KV_COUNT: u64 = 1_000_000;
+/// Hard upper bound on GGUF tensor table entries.
+pub const MAX_TENSOR_COUNT: u64 = 200_000;
+/// Hard upper bound on any single allocated GGUF metadata string (16 MiB).
+pub const MAX_METADATA_STRING_LEN: u64 = 16 * 1024 * 1024;
+/// Threshold below which cross-buffer skips consume via `fill_buf()` instead of discarding the buffer.
+const SMALL_SKIP_THRESHOLD: u64 = 4096;
 
 /// Error returned when a GGUF header or tensor table ends prematurely
 /// (e.g. a partial HTTP `Range` buffer that needs a larger fetch).
@@ -213,6 +225,8 @@ impl GgufModelInfo {
         let start = Instant::now();
         let entry = resolve_model_entry(path)?;
         let shards = discover_shards(&entry)?;
+        // Always canonicalize to shard 1 when a secondary shard (`*-00002-of-*`) was passed.
+        let canonical_entry = shards.first().cloned().unwrap_or(entry);
 
         // Parse header + metadata + tensor_info of shard 0 (or entry if single-file).
         let mut meta = RawMetadata::default();
@@ -225,33 +239,39 @@ impl GgufModelInfo {
             let file = File::open(shard_path)
                 .with_context(|| format!("failed to open GGUF file: {}", shard_path.display()))?;
             let meta_fs = file.metadata()?;
-            file_size_bytes = file_size_bytes.saturating_add(meta_fs.len());
+            let shard_len = meta_fs.len();
+            file_size_bytes = file_size_bytes.saturating_add(shard_len);
 
-            let mut reader = BufReader::with_capacity(256 * 1024, file);
-            let header = read_header(&mut reader, None)
+            let mut reader = GgufReader::new(file, 0, Some(shard_len), false);
+            let header = read_header(&mut reader)
                 .with_context(|| format!("invalid GGUF header in {}", shard_path.display()))?;
             if idx == 0 {
                 version = header.version;
             }
             tensor_count = tensor_count.saturating_add(header.tensor_count);
+            if tensor_count > MAX_TENSOR_COUNT {
+                bail!(
+                    "GGUF cumulative tensor_count {tensor_count} exceeds safety limit ({MAX_TENSOR_COUNT})"
+                );
+            }
 
             if idx == 0 {
-                meta = read_metadata(&mut reader, header.metadata_kv_count, None).with_context(|| {
+                meta = read_metadata(&mut reader, header.metadata_kv_count).with_context(|| {
                     format!("failed reading metadata in {}", shard_path.display())
                 })?;
             } else {
-                skip_metadata(&mut reader, header.metadata_kv_count, None).with_context(|| {
+                skip_metadata(&mut reader, header.metadata_kv_count).with_context(|| {
                     format!("failed skipping metadata in {}", shard_path.display())
                 })?;
             }
 
-            read_tensors(&mut reader, header.tensor_count, &mut tensors, None).with_context(|| {
+            read_tensors(&mut reader, header.tensor_count, &mut tensors).with_context(|| {
                 format!("failed reading tensor_info in {}", shard_path.display())
             })?;
         }
 
         assemble_model_info(
-            entry,
+            canonical_entry,
             shards,
             version,
             meta,
@@ -326,6 +346,9 @@ pub fn parse_gguf_header_from_reader<R: Read + Seek>(
     _mmproj_bytes: u64,
 ) -> Result<GgufMetadata> {
     let start = Instant::now();
+    if shard_count > MAX_SHARDS as usize {
+        bail!("GGUF shard_count {shard_count} exceeds safety limit ({MAX_SHARDS})");
+    }
     let start_pos = reader
         .stream_position()
         .context("failed to read initial GGUF stream position")?;
@@ -335,12 +358,12 @@ pub fn parse_gguf_header_from_reader<R: Read + Seek>(
     reader
         .seek(SeekFrom::Start(start_pos))
         .context("failed to rewind GGUF reader")?;
-    let limit = Some(end_pos);
 
-    let header = read_header(reader, limit)?;
-    let meta = read_metadata(reader, header.metadata_kv_count, limit)?;
+    let mut gguf_reader = GgufReader::new(reader, start_pos, Some(end_pos), true);
+    let header = read_header(&mut gguf_reader)?;
+    let meta = read_metadata(&mut gguf_reader, header.metadata_kv_count)?;
     let mut tensors = Vec::new();
-    read_tensors(reader, header.tensor_count, &mut tensors, limit)?;
+    read_tensors(&mut gguf_reader, header.tensor_count, &mut tensors)?;
 
     let shards = (0..shard_count.max(1))
         .map(|i| PathBuf::from(format!("remote-shard-{i}")))
@@ -377,6 +400,9 @@ fn assemble_model_info(
         .architecture
         .unwrap_or_else(|| "unknown".to_string());
     let block_count = meta.block_count.unwrap_or(0);
+    if block_count > MAX_BLOCK_COUNT {
+        bail!("GGUF block_count {block_count} exceeds safety limit ({MAX_BLOCK_COUNT})");
+    }
     let embedding_length = meta.embedding_length.unwrap_or(0);
     let head_count = meta.head_count.unwrap_or(0);
     let key_length = meta
@@ -408,19 +434,34 @@ fn assemble_model_info(
         .collect();
 
     let nextn_predict_layers = meta.nextn_predict_layers.unwrap_or(0);
-    let mut mtp_idx_set: BTreeSet<u32> = BTreeSet::new();
-    if nextn_predict_layers > 0 && block_count > nextn_predict_layers {
-        let start_idx = block_count - nextn_predict_layers;
-        for i in start_idx..block_count {
-            mtp_idx_set.insert(i);
+    let mut explicit_mtp_indices: BTreeSet<u32> = BTreeSet::new();
+    let mut has_external_nextn_blocks = false;
+    let ext_end = block_count.saturating_add(nextn_predict_layers);
+    for t in &tensors {
+        if let Some(layer_idx) = parse_block_index(&t.name) {
+            if let Ok(idx_u32) = u32::try_from(layer_idx) {
+                if is_mtp_tensor_name(&t.name) {
+                    explicit_mtp_indices.insert(idx_u32);
+                }
+                if nextn_predict_layers > 0 && idx_u32 >= block_count && idx_u32 < ext_end {
+                    has_external_nextn_blocks = true;
+                }
+            }
         }
     }
-    for t in &tensors {
-        if is_mtp_tensor_name(&t.name) {
-            if let Some(layer_idx) = parse_block_index(&t.name) {
-                if let Ok(idx_u32) = u32::try_from(layer_idx) {
-                    mtp_idx_set.insert(idx_u32);
-                }
+    let mut mtp_idx_set: BTreeSet<u32> = explicit_mtp_indices.clone();
+    if nextn_predict_layers > 0 {
+        if has_external_nextn_blocks {
+            // Architectures like Qwen4 / DeepSeek-V3 store MTP blocks at `blk.<block_count>..`
+            // (e.g. `blk.40.*` for a 40-layer model): do NOT misclassify `blk.39` as MTP.
+            for i in block_count..ext_end {
+                mtp_idx_set.insert(i);
+            }
+        } else if explicit_mtp_indices.is_empty() && block_count > nextn_predict_layers {
+            // Fallback for architectures where `nextn` blocks sit inside `0..block_count`.
+            let start_idx = block_count - nextn_predict_layers;
+            for i in start_idx..block_count {
+                mtp_idx_set.insert(i);
             }
         }
     }
@@ -445,7 +486,16 @@ fn assemble_model_info(
         total_weights_bytes = total_weights_bytes.saturating_add(bytes);
 
         if let Some(layer_idx) = parse_block_index(&t.name) {
-            if layer_idx >= layers.len() && layer_idx < 512 {
+            // Classify MTP/nextn blocks BEFORE extending `layers` so external `blk.<block_count>`
+            // tensors never inflate `total_layers` / `block_count` or KV cache counts.
+            if u32::try_from(layer_idx)
+                .ok()
+                .is_some_and(|idx_u32| mtp_idx_set.contains(&idx_u32))
+            {
+                mtp_bytes = mtp_bytes.saturating_add(bytes);
+                continue;
+            }
+            if layer_idx >= layers.len() && layer_idx < MAX_BLOCK_COUNT as usize {
                 while layers.len() <= layer_idx {
                     let i = layers.len() as u32;
                     layers.push(LayerFootprint {
@@ -456,13 +506,6 @@ fn assemble_model_info(
                         is_recurrent: false,
                     });
                 }
-            }
-            if u32::try_from(layer_idx)
-                .ok()
-                .is_some_and(|idx_u32| mtp_idx_set.contains(&idx_u32))
-            {
-                mtp_bytes = mtp_bytes.saturating_add(bytes);
-                continue;
             }
             if is_routed_moe_expert(&t.name) {
                 moe_expert_bytes = moe_expert_bytes.saturating_add(bytes);
@@ -492,6 +535,13 @@ fn assemble_model_info(
         } else {
             other_bytes = other_bytes.saturating_add(bytes);
         }
+    }
+
+    // Exclude MTP / nextn speculative prediction layers from working transformer `layers`
+    // so `block_count` / `total_layers` and KV cache layer counts reflect only working layers
+    // (e.g., Qwen4-35B-A3B has `block_count=41, nextn_predict_layers=1` -> 40 working layers + 1 MTP layer).
+    if !mtp_idx_set.is_empty() {
+        layers.retain(|l| !mtp_idx_set.contains(&l.index));
     }
 
     let mtp_layer_indices: Vec<u32> = mtp_idx_set.into_iter().collect();
@@ -563,13 +613,14 @@ pub fn estimate_mmproj_bytes(path: &Path) -> Result<u64> {
 fn parse_gguf_tensor_total_bytes(path: &Path) -> Result<u64> {
     let file = File::open(path)
         .with_context(|| format!("failed to open mmproj GGUF file: {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let header = read_header(&mut reader, None)
+    let file_len = file.metadata()?.len();
+    let mut reader = GgufReader::new(file, 0, Some(file_len), false);
+    let header = read_header(&mut reader)
         .with_context(|| format!("invalid GGUF header in {}", path.display()))?;
-    skip_metadata(&mut reader, header.metadata_kv_count, None)
+    skip_metadata(&mut reader, header.metadata_kv_count)
         .with_context(|| format!("failed skipping metadata in {}", path.display()))?;
     let mut tensors = Vec::new();
-    read_tensors(&mut reader, header.tensor_count, &mut tensors, None)
+    read_tensors(&mut reader, header.tensor_count, &mut tensors)
         .with_context(|| format!("failed reading tensor_info in {}", path.display()))?;
     let mut total = 0u64;
     for t in tensors {
@@ -632,9 +683,12 @@ pub fn discover_shards(entry: &Path) -> Result<Vec<PathBuf>> {
     let Some(file_name) = entry.file_name().and_then(|s| s.to_str()) else {
         return Ok(vec![entry.to_path_buf()]);
     };
-    let Some((prefix, _idx, total)) = parse_split_filename(file_name) else {
+    let Some((prefix, _idx, total)) = parse_split_filename_unchecked(file_name) else {
         return Ok(vec![entry.to_path_buf()]);
     };
+    if total > MAX_SHARDS {
+        bail!("split GGUF shard count {total} exceeds safety limit ({MAX_SHARDS})");
+    }
     let Some(parent) = entry.parent() else {
         return Ok(vec![entry.to_path_buf()]);
     };
@@ -692,12 +746,18 @@ pub fn discover_shards(entry: &Path) -> Result<Vec<PathBuf>> {
     Ok(by_idx.into_values().collect())
 }
 
-fn shard_digit_width(file_name: &str) -> usize {
-    let stem = if file_name.len() > 5 && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf") {
-        &file_name[..file_name.len() - 5]
+/// Safely strips an ASCII case-insensitive `.gguf` suffix without risking UTF-8 boundary panics.
+fn strip_gguf_suffix(file_name: &str) -> Option<&str> {
+    let bytes = file_name.as_bytes();
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".gguf") {
+        Some(&file_name[..file_name.len() - 5])
     } else {
-        file_name
-    };
+        None
+    }
+}
+
+pub fn shard_digit_width(file_name: &str) -> usize {
+    let stem = strip_gguf_suffix(file_name).unwrap_or(file_name);
     stem.to_ascii_lowercase()
         .rfind("-of-")
         .map(|pos| stem[pos + 4..].len())
@@ -709,17 +769,10 @@ pub fn is_secondary_split_shard(file_name: &str) -> bool {
     parse_split_filename(file_name).is_some_and(|(_, idx, _)| idx > 1)
 }
 
-/// Parses `<prefix>-00001-of-00002.gguf` (case-insensitive) into `(prefix, 1-based index, total)`.
-pub fn parse_split_filename(file_name: &str) -> Option<(&str, u32, u32)> {
-    let len = file_name.len();
-    if len < 14 {
-        return None;
-    }
-    let ext = &file_name[len - 5..];
-    if !ext.eq_ignore_ascii_case(".gguf") {
-        return None;
-    }
-    let stem = &file_name[..len - 5];
+/// Parses `<prefix>-00001-of-00002.gguf` (case-insensitive) without capping `total` to `MAX_SHARDS`,
+/// allowing callers like `discover_shards` / `scan_local_dirs` to explicitly reject excessive shard counts.
+pub fn parse_split_filename_unchecked(file_name: &str) -> Option<(&str, u32, u32)> {
+    let stem = strip_gguf_suffix(file_name)?;
     let lower_stem = stem.to_ascii_lowercase();
     let of_pos = lower_stem.rfind("-of-")?;
     let total_str = &stem[of_pos + 4..];
@@ -732,12 +785,26 @@ pub fn parse_split_filename(file_name: &str) -> Option<(&str, u32, u32)> {
     if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let prefix = &before_of[..idx_dash];
+    if prefix.is_empty() {
+        return None;
+    }
     let idx: u32 = idx_str.parse().ok()?;
     let total: u32 = total_str.parse().ok()?;
     if total == 0 || idx == 0 || idx > total {
         return None;
     }
-    Some((&before_of[..idx_dash], idx, total))
+    Some((prefix, idx, total))
+}
+
+/// Parses `<prefix>-00001-of-00002.gguf` (case-insensitive) into `(prefix, 1-based index, total)`.
+/// Rejects shard totals exceeding [`MAX_SHARDS`] to prevent DoS / OOM.
+pub fn parse_split_filename(file_name: &str) -> Option<(&str, u32, u32)> {
+    let (prefix, idx, total) = parse_split_filename_unchecked(file_name)?;
+    if total > MAX_SHARDS {
+        return None;
+    }
+    Some((prefix, idx, total))
 }
 
 fn parse_block_index(name: &str) -> Option<usize> {
@@ -819,46 +886,206 @@ struct RawMetadata {
     ssm_time_step_rank: Option<u32>,
 }
 
-fn read_exact_or_truncated<R: Read>(r: &mut R, buf: &mut [u8], is_bounded: bool) -> Result<()> {
-    match r.read_exact(buf) {
-        Ok(()) => Ok(()),
-        Err(e) if is_bounded && e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            Err(anyhow!(HeaderTruncated))
+/// Buffered, position-tracked GGUF reader that skips in-buffer data via `consume()`
+/// without invalidating its 256 KiB `BufReader` buffer or issuing per-token seek syscalls.
+struct GgufReader<R: Read + Seek> {
+    inner: BufReader<R>,
+    pos: u64,
+    limit: Option<u64>,
+    is_bounded_range: bool,
+}
+
+impl<R: Read + Seek> GgufReader<R> {
+    fn new(inner: R, start_pos: u64, limit: Option<u64>, is_bounded_range: bool) -> Self {
+        Self {
+            inner: BufReader::with_capacity(256 * 1024, inner),
+            pos: start_pos,
+            limit,
+            is_bounded_range,
         }
-        Err(e) => Err(e.into()),
+    }
+
+    fn remaining_bytes(&self) -> Option<u64> {
+        self.limit.map(|end| end.saturating_sub(self.pos))
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        if let Some(rem) = self.remaining_bytes() {
+            if (buf.len() as u64) > rem {
+                return if self.is_bounded_range {
+                    Err(anyhow!(HeaderTruncated))
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading GGUF",
+                    )
+                    .into())
+                };
+            }
+        }
+        match self.inner.read_exact(buf) {
+            Ok(()) => {
+                self.pos = self.pos.saturating_add(buf.len() as u64);
+                Ok(())
+            }
+            Err(e) if self.is_bounded_range && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                Err(anyhow!(HeaderTruncated))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn skip_bytes(&mut self, mut skip: u64) -> Result<()> {
+        if skip == 0 {
+            return Ok(());
+        }
+        if let Some(end) = self.limit {
+            let next = self
+                .pos
+                .checked_add(skip)
+                .ok_or_else(|| anyhow!("GGUF skip offset overflow"))?;
+            if next > end {
+                return if self.is_bounded_range {
+                    Err(anyhow!(HeaderTruncated))
+                } else {
+                    bail!("GGUF skip offset ({next}) exceeds file size ({end})");
+                };
+            }
+        }
+
+        // Fast path 1: entirely inside already-buffered bytes -> zero syscalls, zero buffer flush.
+        let buffered = self.inner.buffer().len() as u64;
+        if skip <= buffered {
+            self.inner.consume(skip as usize);
+            self.pos += skip;
+            return Ok(());
+        }
+
+        // Fast path 2: small skip crossing a buffer boundary -> consume + fill_buf to keep
+        // the 256 KiB buffer hot without issuing a seek syscall.
+        if skip <= SMALL_SKIP_THRESHOLD {
+            if buffered > 0 {
+                self.inner.consume(buffered as usize);
+                self.pos += buffered;
+                skip -= buffered;
+            }
+            while skip > 0 {
+                let avail = self.inner.fill_buf()?;
+                if avail.is_empty() {
+                    return if self.is_bounded_range {
+                        Err(anyhow!(HeaderTruncated))
+                    } else {
+                        bail!("unexpected EOF while skipping GGUF bytes");
+                    };
+                }
+                let take = (avail.len() as u64).min(skip) as usize;
+                self.inner.consume(take);
+                self.pos += take as u64;
+                skip -= take as u64;
+            }
+            return Ok(());
+        }
+
+        // Fast path 3: large skip beyond current buffer -> `seek_relative` skips without reading.
+        let delta = i64::try_from(skip).context("GGUF seek offset exceeds i64::MAX")?;
+        self.inner.seek_relative(delta)?;
+        self.pos += skip;
+        Ok(())
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        let mut buf = [0u8; 1];
+        self.read_exact(&mut buf)?;
+        Ok(buf[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        let mut buf = [0u8; 2];
+        self.read_exact(&mut buf)?;
+        Ok(u16::from_le_bytes(buf))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let mut buf = [0u8; 8];
+        self.read_exact(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let len = self.read_u64()?;
+        if len > MAX_METADATA_STRING_LEN {
+            bail!(
+                "GGUF string exceeds {} MiB safety limit: {len}",
+                MAX_METADATA_STRING_LEN / (1024 * 1024)
+            );
+        }
+        if let Some(rem) = self.remaining_bytes() {
+            if len > rem {
+                return if self.is_bounded_range {
+                    Err(anyhow!(HeaderTruncated))
+                } else {
+                    bail!("GGUF string length {len} exceeds remaining file bytes ({rem})");
+                };
+            }
+        }
+        let mut buf = vec![0u8; len as usize];
+        self.read_exact(&mut buf)?;
+        String::from_utf8(buf).context("invalid UTF-8 in GGUF string")
+    }
+
+    #[inline]
+    fn skip_string(&mut self) -> Result<()> {
+        let buf = self.inner.buffer();
+        if buf.len() >= 8 {
+            let len = u64::from_le_bytes([
+                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+            ]);
+            if let Some(total) = len.checked_add(8) {
+                if total <= buf.len() as u64 {
+                    if let Some(end) = self.limit {
+                        if self.pos.saturating_add(total) > end {
+                            return if self.is_bounded_range {
+                                Err(anyhow!(HeaderTruncated))
+                            } else {
+                                bail!("GGUF string exceeds file size ({end})");
+                            };
+                        }
+                    }
+                    self.inner.consume(total as usize);
+                    self.pos += total;
+                    return Ok(());
+                }
+            }
+        }
+        let len = self.read_u64()?;
+        self.skip_bytes(len)
     }
 }
 
-fn seek_forward<R: Read + Seek>(r: &mut R, skip: i64, limit: Option<u64>) -> Result<()> {
-    if skip < 0 {
-        bail!("negative GGUF skip offset: {skip}");
-    }
-    if let Some(end) = limit {
-        let cur = r.stream_position()?;
-        let next = cur
-            .checked_add(skip as u64)
-            .ok_or_else(|| anyhow!("GGUF seek offset overflow"))?;
-        if next > end {
-            return Err(anyhow!(HeaderTruncated));
-        }
-    }
-    r.seek(SeekFrom::Current(skip))?;
-    Ok(())
-}
-
-fn read_header<R: Read>(r: &mut R, limit: Option<u64>) -> Result<Header> {
-    let is_bounded = limit.is_some();
+fn read_header<R: Read + Seek>(r: &mut GgufReader<R>) -> Result<Header> {
     let mut magic = [0u8; 4];
-    read_exact_or_truncated(r, &mut magic, is_bounded)?;
+    r.read_exact(&mut magic)?;
     if &magic != GGUF_MAGIC {
         bail!("invalid GGUF magic: {:?}", magic);
     }
-    let version = read_u32(r, is_bounded)?;
+    let version = r.read_u32()?;
     if version != 2 && version != 3 {
         bail!("unsupported GGUF version: {version} (expected 2 or 3)");
     }
-    let tensor_count = read_u64(r, is_bounded)?;
-    let metadata_kv_count = read_u64(r, is_bounded)?;
+    let tensor_count = r.read_u64()?;
+    if tensor_count > MAX_TENSOR_COUNT {
+        bail!("GGUF tensor_count {tensor_count} exceeds safety limit ({MAX_TENSOR_COUNT})");
+    }
+    let metadata_kv_count = r.read_u64()?;
+    if metadata_kv_count > MAX_KV_COUNT {
+        bail!("GGUF metadata_kv_count {metadata_kv_count} exceeds safety limit ({MAX_KV_COUNT})");
+    }
     Ok(Header {
         version,
         tensor_count,
@@ -877,12 +1104,7 @@ fn scalar_value_size(value_type: u32) -> Option<u64> {
     }
 }
 
-fn read_metadata<R: Read + Seek>(
-    r: &mut R,
-    kv_count: u64,
-    limit: Option<u64>,
-) -> Result<RawMetadata> {
-    let is_bounded = limit.is_some();
+fn read_metadata<R: Read + Seek>(r: &mut GgufReader<R>, kv_count: u64) -> Result<RawMetadata> {
     let mut meta = RawMetadata::default();
     // Temporarily store arch-prefixed keys only if architecture appears after them.
     let mut deferred_scalars: Vec<(String, u64)> = Vec::new();
@@ -890,74 +1112,83 @@ fn read_metadata<R: Read + Seek>(
     let mut deferred_u32_arrays: Vec<(String, Vec<u32>)> = Vec::new();
 
     for _ in 0..kv_count {
-        let key = read_string(r, is_bounded)?;
-        let value_type = read_u32(r, is_bounded)?;
+        let key = r.read_string()?;
+        let value_type = r.read_u32()?;
 
         // Read tokenizer.ggml.model (string) for draft compatibility checks.
         if key == "tokenizer.ggml.model" && value_type == 8 {
-            meta.tokenizer_model = Some(read_string(r, is_bounded)?);
+            meta.tokenizer_model = Some(r.read_string()?);
             continue;
         }
-        // Always skip tokenizer.* arrays via seek (only remember vocab array length).
+        // Always skip tokenizer.* arrays via buffered skip (only remember vocab array length).
         if key == "tokenizer.ggml.tokens" && value_type == 9 {
-            let elem_type = read_u32(r, is_bounded)?;
-            let count = read_u64(r, is_bounded)?;
+            let elem_type = r.read_u32()?;
+            let count = r.read_u64()?;
             meta.vocab_size = Some(count);
-            skip_array_elements(r, elem_type, count, limit)?;
+            skip_array_elements(r, elem_type, count)?;
             continue;
         }
         if key.starts_with("tokenizer.") {
-            skip_value(r, value_type, limit)?;
+            skip_value(r, value_type)?;
             continue;
         }
 
         match key.as_str() {
             "general.architecture" if value_type == 8 => {
-                meta.architecture = Some(read_string(r, is_bounded)?);
+                meta.architecture = Some(r.read_string()?);
             }
             "general.name" if value_type == 8 => {
-                meta.name = Some(read_string(r, is_bounded)?);
+                meta.name = Some(r.read_string()?);
             }
             "general.file_type" => {
-                meta.file_type = read_int_as_u32(r, &key, value_type, limit)?;
+                meta.file_type = read_int_as_u32(r, &key, value_type)?;
             }
             _ if is_interested_scalar_key(&key) => {
-                if let Some(v) = read_int_as_u64(r, &key, value_type, limit)? {
+                if let Some(v) = read_int_as_u64(r, &key, value_type)? {
                     deferred_scalars.push((key, v));
                 }
             }
             _ if key.ends_with(".attention.recurrent_layers") && value_type == 9 => {
-                let elem_type = read_u32(r, is_bounded)?;
-                let count = read_u64(r, is_bounded)?;
-                if elem_type == 7 && count <= 4096 {
+                let elem_type = r.read_u32()?;
+                let count = r.read_u64()?;
+                if elem_type == 7 && count <= u64::from(MAX_BLOCK_COUNT) {
+                    if let Some(rem) = r.remaining_bytes() {
+                        if count > rem {
+                            return if r.is_bounded_range {
+                                Err(anyhow!(HeaderTruncated))
+                            } else {
+                                bail!("GGUF recurrent_layers length {count} exceeds remaining bytes ({rem})");
+                            };
+                        }
+                    }
                     let mut buf = vec![0u8; count as usize];
-                    read_exact_or_truncated(r, &mut buf, is_bounded)?;
+                    r.read_exact(&mut buf)?;
                     deferred_bool_arrays.push((key, buf.into_iter().map(|b| b != 0).collect()));
                 } else {
-                    skip_array_elements(r, elem_type, count, limit)?;
+                    skip_array_elements(r, elem_type, count)?;
                 }
             }
             _ if key.ends_with(".attention.head_count_kv") => {
                 if value_type == 9 {
-                    let elem_type = read_u32(r, is_bounded)?;
-                    let count = read_u64(r, is_bounded)?;
-                    if count <= 4096 && scalar_value_size(elem_type).is_some() {
+                    let elem_type = r.read_u32()?;
+                    let count = r.read_u64()?;
+                    if count <= u64::from(MAX_BLOCK_COUNT) && scalar_value_size(elem_type).is_some() {
                         let mut vals = Vec::with_capacity(count as usize);
                         for _ in 0..count {
-                            if let Some(v) = read_int_as_u32(r, &key, elem_type, limit)? {
+                            if let Some(v) = read_int_as_u32(r, &key, elem_type)? {
                                 vals.push(v);
                             }
                         }
                         deferred_u32_arrays.push((key, vals));
                     } else {
-                        skip_array_elements(r, elem_type, count, limit)?;
+                        skip_array_elements(r, elem_type, count)?;
                     }
-                } else if let Some(v) = read_int_as_u64(r, &key, value_type, limit)? {
+                } else if let Some(v) = read_int_as_u64(r, &key, value_type)? {
                     deferred_scalars.push((key, v));
                 }
             }
             _ => {
-                skip_value(r, value_type, limit)?;
+                skip_value(r, value_type)?;
             }
         }
     }
@@ -1033,20 +1264,18 @@ fn is_interested_scalar_key(key: &str) -> bool {
     SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 
-fn skip_metadata<R: Read + Seek>(r: &mut R, kv_count: u64, limit: Option<u64>) -> Result<()> {
-    let is_bounded = limit.is_some();
+fn skip_metadata<R: Read + Seek>(r: &mut GgufReader<R>, kv_count: u64) -> Result<()> {
     for _ in 0..kv_count {
-        skip_string(r, limit)?;
-        let value_type = read_u32(r, is_bounded)?;
-        skip_value(r, value_type, limit)?;
+        r.skip_string()?;
+        let value_type = r.read_u32()?;
+        skip_value(r, value_type)?;
     }
     Ok(())
 }
 
 /// Iteratively skips any GGUF metadata value (including strings and arbitrarily nested arrays)
 /// without recursion and without multiplying lengths for non-scalar elements.
-fn skip_value<R: Read + Seek>(r: &mut R, root_type: u32, limit: Option<u64>) -> Result<()> {
-    let is_bounded = limit.is_some();
+fn skip_value<R: Read + Seek>(r: &mut GgufReader<R>, root_type: u32) -> Result<()> {
     enum Frame {
         Value(u32),
         Array { elem_type: u32, remaining: u64, depth: u32 },
@@ -1057,23 +1286,27 @@ fn skip_value<R: Read + Seek>(r: &mut R, root_type: u32, limit: Option<u64>) -> 
         match frame {
             Frame::Value(ty) => {
                 if let Some(sz) = scalar_value_size(ty) {
-                    seek_forward(r, sz as i64, limit)?;
+                    r.skip_bytes(sz)?;
                 } else if ty == 8 {
-                    skip_string(r, limit)?;
+                    r.skip_string()?;
                 } else if ty == 9 {
-                    let elem_type = read_u32(r, is_bounded)?;
-                    let count = read_u64(r, is_bounded)?;
+                    let elem_type = r.read_u32()?;
+                    let count = r.read_u64()?;
                     if count == 0 {
                         continue;
                     }
                     if let Some(sz) = scalar_value_size(elem_type) {
                         let skip = count
                             .checked_mul(sz)
-                            .and_then(|v| i64::try_from(v).ok())
                             .ok_or_else(|| {
                                 anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}")
                             })?;
-                        seek_forward(r, skip, limit)?;
+                        r.skip_bytes(skip)?;
+                    } else if elem_type == 8 {
+                        // Fast tight loop for string arrays (e.g. tokenizer.ggml.tokens / merges).
+                        for _ in 0..count {
+                            r.skip_string()?;
+                        }
                     } else {
                         let depth = 1;
                         if depth > MAX_ARRAY_DEPTH {
@@ -1105,23 +1338,24 @@ fn skip_value<R: Read + Seek>(r: &mut R, root_type: u32, limit: Option<u64>) -> 
                     });
                 }
                 if elem_type == 8 {
-                    skip_string(r, limit)?;
+                    r.skip_string()?;
                 } else if elem_type == 9 {
-                    let inner_type = read_u32(r, is_bounded)?;
-                    let inner_count = read_u64(r, is_bounded)?;
+                    let inner_type = r.read_u32()?;
+                    let inner_count = r.read_u64()?;
                     if inner_count == 0 {
                         continue;
                     }
                     if let Some(sz) = scalar_value_size(inner_type) {
-                        let skip = inner_count
-                            .checked_mul(sz)
-                            .and_then(|v| i64::try_from(v).ok())
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "GGUF nested array seek overflow: count={inner_count}, elem_size={sz}"
-                                )
-                            })?;
-                        seek_forward(r, skip, limit)?;
+                        let skip = inner_count.checked_mul(sz).ok_or_else(|| {
+                            anyhow!(
+                                "GGUF nested array seek overflow: count={inner_count}, elem_size={sz}"
+                            )
+                        })?;
+                        r.skip_bytes(skip)?;
+                    } else if inner_type == 8 {
+                        for _ in 0..inner_count {
+                            r.skip_string()?;
+                        }
                     } else {
                         let next_depth = depth + 1;
                         if next_depth > MAX_ARRAY_DEPTH {
@@ -1143,10 +1377,9 @@ fn skip_value<R: Read + Seek>(r: &mut R, root_type: u32, limit: Option<u64>) -> 
 }
 
 fn skip_array_elements<R: Read + Seek>(
-    r: &mut R,
+    r: &mut GgufReader<R>,
     elem_type: u32,
     count: u64,
-    limit: Option<u64>,
 ) -> Result<()> {
     if count == 0 {
         return Ok(());
@@ -1154,37 +1387,40 @@ fn skip_array_elements<R: Read + Seek>(
     if let Some(sz) = scalar_value_size(elem_type) {
         let skip = count
             .checked_mul(sz)
-            .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}"))?;
-        seek_forward(r, skip, limit)?;
+        r.skip_bytes(skip)?;
+        return Ok(());
+    }
+    if elem_type == 8 {
+        for _ in 0..count {
+            r.skip_string()?;
+        }
         return Ok(());
     }
     for _ in 0..count {
-        skip_value(r, elem_type, limit)?;
+        skip_value(r, elem_type)?;
     }
     Ok(())
 }
 
 fn read_tensors<R: Read + Seek>(
-    r: &mut R,
+    r: &mut GgufReader<R>,
     count: u64,
     out: &mut Vec<RawTensor>,
-    limit: Option<u64>,
 ) -> Result<()> {
-    let is_bounded = limit.is_some();
     out.reserve(count.min(100_000) as usize);
     for _ in 0..count {
-        let name = read_string(r, is_bounded)?;
-        let n_dims = read_u32(r, is_bounded)?;
+        let name = r.read_string()?;
+        let n_dims = r.read_u32()?;
         if n_dims > 16 {
             bail!("unreasonable tensor rank {n_dims} for '{name}'");
         }
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
-            dims.push(read_u64(r, is_bounded)?);
+            dims.push(r.read_u64()?);
         }
-        let ggml_type = read_u32(r, is_bounded)?;
-        let _offset = read_u64(r, is_bounded)?;
+        let ggml_type = r.read_u32()?;
+        let _offset = r.read_u64()?;
         out.push(RawTensor {
             name,
             dims,
@@ -1195,12 +1431,11 @@ fn read_tensors<R: Read + Seek>(
 }
 
 fn read_int_as_u32<R: Read + Seek>(
-    r: &mut R,
+    r: &mut GgufReader<R>,
     key: &str,
     value_type: u32,
-    limit: Option<u64>,
 ) -> Result<Option<u32>> {
-    match read_int_as_u64(r, key, value_type, limit)? {
+    match read_int_as_u64(r, key, value_type)? {
         Some(v) => Ok(Some(u32::try_from(v).with_context(|| {
             format!("metadata key '{key}' value {v} exceeds u32::MAX")
         })?)),
@@ -1209,93 +1444,49 @@ fn read_int_as_u32<R: Read + Seek>(
 }
 
 fn read_int_as_u64<R: Read + Seek>(
-    r: &mut R,
+    r: &mut GgufReader<R>,
     key: &str,
     value_type: u32,
-    limit: Option<u64>,
 ) -> Result<Option<u64>> {
-    let is_bounded = limit.is_some();
     let val = match value_type {
-        0 => Some(u64::from(read_u8(r, is_bounded)?)),
+        0 => Some(u64::from(r.read_u8()?)),
         1 => {
-            let v = read_u8(r, is_bounded)? as i8;
+            let v = r.read_u8()? as i8;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i8 value: {v}");
             }
             Some(v as u64)
         }
-        2 => Some(u64::from(read_u16(r, is_bounded)?)),
+        2 => Some(u64::from(r.read_u16()?)),
         3 => {
-            let v = read_u16(r, is_bounded)? as i16;
+            let v = r.read_u16()? as i16;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i16 value: {v}");
             }
             Some(v as u64)
         }
-        4 => Some(u64::from(read_u32(r, is_bounded)?)),
+        4 => Some(u64::from(r.read_u32()?)),
         5 => {
-            let v = read_u32(r, is_bounded)? as i32;
+            let v = r.read_u32()? as i32;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i32 value: {v}");
             }
             Some(v as u64)
         }
-        10 => Some(read_u64(r, is_bounded)?),
+        10 => Some(r.read_u64()?),
         11 => {
-            let v = read_u64(r, is_bounded)? as i64;
+            let v = r.read_u64()? as i64;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i64 value: {v}");
             }
             Some(v as u64)
         }
         _ => {
-            skip_value(r, value_type, limit)?;
+            skip_value(r, value_type)?;
             None
         }
     };
     Ok(val)
-}
-
-fn read_u8<R: Read>(r: &mut R, is_bounded: bool) -> Result<u8> {
-    let mut buf = [0u8; 1];
-    read_exact_or_truncated(r, &mut buf, is_bounded)?;
-    Ok(buf[0])
-}
-
-fn read_u16<R: Read>(r: &mut R, is_bounded: bool) -> Result<u16> {
-    let mut buf = [0u8; 2];
-    read_exact_or_truncated(r, &mut buf, is_bounded)?;
-    Ok(u16::from_le_bytes(buf))
-}
-
-fn read_u32<R: Read>(r: &mut R, is_bounded: bool) -> Result<u32> {
-    let mut buf = [0u8; 4];
-    read_exact_or_truncated(r, &mut buf, is_bounded)?;
-    Ok(u32::from_le_bytes(buf))
-}
-
-fn read_u64<R: Read>(r: &mut R, is_bounded: bool) -> Result<u64> {
-    let mut buf = [0u8; 8];
-    read_exact_or_truncated(r, &mut buf, is_bounded)?;
-    Ok(u64::from_le_bytes(buf))
-}
-
-fn read_string<R: Read>(r: &mut R, is_bounded: bool) -> Result<String> {
-    let len = read_u64(r, is_bounded)?;
-    if len > 16 * 1024 * 1024 {
-        bail!("GGUF string exceeds 16 MiB safety limit: {len}");
-    }
-    let mut buf = vec![0u8; len as usize];
-    read_exact_or_truncated(r, &mut buf, is_bounded)?;
-    String::from_utf8(buf).context("invalid UTF-8 in GGUF string")
-}
-
-fn skip_string<R: Read + Seek>(r: &mut R, limit: Option<u64>) -> Result<()> {
-    let is_bounded = limit.is_some();
-    let len = read_u64(r, is_bounded)?;
-    let skip = i64::try_from(len).context("GGUF string length overflow")?;
-    seek_forward(r, skip, limit)?;
-    Ok(())
 }
 
 #[cfg(test)]

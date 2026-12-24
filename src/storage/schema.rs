@@ -17,6 +17,19 @@ pub const PROFILE_STORE_SCHEMA_VERSION: u32 = 2;
 /// Maximum number of entries retained in `benchmark_history`.
 pub const MAX_BENCHMARK_HISTORY: usize = 500;
 
+fn default_parallel_one() -> u32 {
+    1
+}
+
+fn normalize_key_str(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+fn normalize_key_opt(opt: Option<String>) -> Option<String> {
+    opt.map(|s| normalize_key_str(&s))
+        .filter(|s| !s.is_empty())
+}
+
 /// Compatibility key preventing profiles tuned on one hardware/driver/backend/model/context
 /// environment from being mistakenly applied to another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,12 +41,16 @@ pub struct ProfileKey {
     pub model_id: String,
     pub model_fingerprint: String,
     pub context_size: u32,
+    #[serde(default = "default_parallel_one")]
+    pub parallel: u32,
+    #[serde(default)]
+    pub draft_model_fingerprint: Option<String>,
     pub mmproj_enabled: bool,
     pub mmproj_offload_cpu: bool,
 }
 
 impl ProfileKey {
-    /// Builds a canonical key from live hardware, model metadata, and context/mmproj settings.
+    /// Builds a canonical normalized key from live hardware, model metadata, and context/mmproj settings.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         hw: &HardwareProfile,
@@ -48,52 +65,82 @@ impl ProfileKey {
     ) -> Self {
         let gpu_name = hw
             .selected_gpu()
-            .map(|g| g.name.clone())
+            .map(|g| normalize_key_str(&g.name))
             .unwrap_or_else(|| "cpu-only".to_string());
-        let driver_version = hw.selected_gpu().and_then(|g| g.driver_version.clone());
-        let model_fingerprint = compute_model_fingerprint(model_info, file_size_bytes, mmproj_bytes);
+        let driver_version = normalize_key_opt(
+            hw.selected_gpu().and_then(|g| g.driver_version.clone()),
+        );
+        let model_fingerprint =
+            normalize_key_str(&compute_model_fingerprint(model_info, file_size_bytes, mmproj_bytes));
         Self {
-            hardware_fingerprint: hw.fingerprint.hash.clone(),
+            hardware_fingerprint: normalize_key_str(&hw.fingerprint.hash),
             gpu_name,
             driver_version,
-            backend_version,
-            model_id: model_id.to_string(),
+            backend_version: normalize_key_opt(backend_version),
+            model_id: normalize_key_str(model_id),
             model_fingerprint,
             context_size,
+            parallel: 1,
+            draft_model_fingerprint: None,
             mmproj_enabled,
             mmproj_offload_cpu,
         }
     }
 
+    /// Sets the parallel slots count (`-np`) on this key.
+    pub fn with_parallel(mut self, parallel: u32) -> Self {
+        self.parallel = parallel.max(1);
+        self
+    }
+
+    /// Sets the optional draft model fingerprint on this key.
+    pub fn with_draft_fingerprint(mut self, draft_fingerprint: Option<String>) -> Self {
+        self.draft_model_fingerprint = normalize_key_opt(draft_fingerprint);
+        self
+    }
+
+    /// Returns a normalized copy with trimmed, ASCII-lowercased string fields and `parallel >= 1`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            hardware_fingerprint: normalize_key_str(&self.hardware_fingerprint),
+            gpu_name: normalize_key_str(&self.gpu_name),
+            driver_version: normalize_key_opt(self.driver_version.clone()),
+            backend_version: normalize_key_opt(self.backend_version.clone()),
+            model_id: normalize_key_str(&self.model_id),
+            model_fingerprint: normalize_key_str(&self.model_fingerprint),
+            context_size: self.context_size,
+            parallel: self.parallel.max(1),
+            draft_model_fingerprint: normalize_key_opt(self.draft_model_fingerprint.clone()),
+            mmproj_enabled: self.mmproj_enabled,
+            mmproj_offload_cpu: self.mmproj_offload_cpu,
+        }
+    }
+
     /// Returns a deterministic canonical ID string suitable as a `BTreeMap` key.
     pub fn as_id(&self) -> String {
+        let n = self.normalized();
         let canonical = format!(
-            "hw={}|gpu={}|drv={}|bk={}|mid={}|mfp={}|ctx={}|mm={}|mmcpu={}",
-            self.hardware_fingerprint.trim().to_ascii_lowercase(),
-            self.gpu_name.trim().to_ascii_lowercase(),
-            self.driver_version
-                .as_deref()
-                .unwrap_or("none")
-                .trim()
-                .to_ascii_lowercase(),
-            self.backend_version
-                .as_deref()
-                .unwrap_or("none")
-                .trim()
-                .to_ascii_lowercase(),
-            self.model_id.trim(),
-            self.model_fingerprint.trim().to_ascii_lowercase(),
-            self.context_size,
-            u8::from(self.mmproj_enabled),
-            u8::from(self.mmproj_offload_cpu),
+            "hw={}|gpu={}|drv={}|bk={}|mid={}|mfp={}|ctx={}|par={}|dft={}|mm={}|mmcpu={}",
+            n.hardware_fingerprint,
+            n.gpu_name,
+            n.driver_version.as_deref().unwrap_or("none"),
+            n.backend_version.as_deref().unwrap_or("none"),
+            n.model_id,
+            n.model_fingerprint,
+            n.context_size,
+            n.parallel,
+            n.draft_model_fingerprint.as_deref().unwrap_or("none"),
+            u8::from(n.mmproj_enabled),
+            u8::from(n.mmproj_offload_cpu),
         );
         let hash = fnv1a_64(canonical.as_bytes());
         format!("{hash:016x}")
     }
 
     /// Checks whether this profile key matches the current runtime hardware/driver/backend/model.
+    /// Normalized consistently with [`Self::as_id`].
     pub fn is_compatible_with(&self, current: &ProfileKey) -> bool {
-        self == current
+        self.normalized() == current.normalized()
     }
 
     /// Checks whether this profile key matches the current host hardware & driver (regardless of model).
@@ -102,15 +149,18 @@ impl ProfileKey {
         hw: &HardwareProfile,
         backend_version: Option<&str>,
     ) -> bool {
+        let n = self.normalized();
+        let cur_hw = normalize_key_str(&hw.fingerprint.hash);
         let cur_gpu = hw
             .selected_gpu()
-            .map(|g| g.name.as_str())
-            .unwrap_or("cpu-only");
-        let cur_drv = hw.selected_gpu().and_then(|g| g.driver_version.as_deref());
-        self.hardware_fingerprint == hw.fingerprint.hash
-            && self.gpu_name.eq_ignore_ascii_case(cur_gpu)
-            && self.driver_version.as_deref() == cur_drv
-            && (backend_version.is_none() || self.backend_version.as_deref() == backend_version)
+            .map(|g| normalize_key_str(&g.name))
+            .unwrap_or_else(|| "cpu-only".to_string());
+        let cur_drv = normalize_key_opt(hw.selected_gpu().and_then(|g| g.driver_version.clone()));
+        let cur_bk = normalize_key_opt(backend_version.map(str::to_string));
+        n.hardware_fingerprint == cur_hw
+            && n.gpu_name == cur_gpu
+            && n.driver_version == cur_drv
+            && (cur_bk.is_none() || n.backend_version == cur_bk)
     }
 }
 

@@ -8,8 +8,9 @@ use crate::gguf::GgufModelInfo;
 use crate::host::HostInfo;
 use crate::performance::PerformancePrediction;
 use crate::solver::{
-    build_blk_ot_rule, kv_cache_bytes, solve_with_options, MmprojSpec, OffloadStrategy,
-    SolveResult, MIB, MOE_FULL_GPU_NGL,
+    build_blk_ot_rule, estimate_compute_buffer_bytes, kv_cache_bytes, layer_kv_cache_bytes,
+    layer_recurrent_state_bytes, recurrent_state_bytes, solve_with_options, MmprojSpec,
+    OffloadStrategy, SolveResult, MIB, MOE_FULL_GPU_NGL,
 };
 use crate::vram::VramInfo;
 
@@ -255,52 +256,122 @@ impl TuningConfig {
                 }
             }
         } else if let Some(target_ngl) = self.gpu_layers {
-            // Dense model: clamp to `total_layers + 1` (output layer offset from v0.4.1).
-            let max_ngl = model.block_count.saturating_add(1);
-            let clamped = target_ngl.min(max_ngl);
-            if clamped != plan.ngl {
-                let per_layer_bytes = if model.block_count > 0 {
-                    model.dense_layer_bytes / u64::from(model.block_count)
+            // Dense model: `gpu_layers` is the number of offloaded transformer blocks (`0..=block_count`).
+            // CLI `-ngl` follows `solver.rs`: 0 when CPU-only, `fit + 1` for partial offload (output head),
+            // and `block_count` when `AllGpu`.
+            let new_fit = target_ngl.min(model.block_count);
+            let old_w_gpu = plan.memory.weights_gpu_bytes;
+            let old_w_cpu = plan.memory.weights_cpu_bytes;
+            let old_kv = plan.memory.kv_cache_bytes;
+            let old_rec = plan.memory.recurrent_state_bytes;
+            let old_compute = plan.memory.compute_buffer_bytes;
+
+            let (new_w_gpu, new_kv_gpu, new_rec_gpu, new_compute, cli_ngl, new_strategy) =
+                if new_fit == 0 {
+                    (
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u64,
+                        0u32,
+                        OffloadStrategy::PartialLayers {
+                            gpu_layers: 0,
+                            total_layers: model.block_count,
+                        },
+                    )
+                } else if new_fit >= model.block_count {
+                    let k_bytes =
+                        kv_cache_bytes(model, self.kv_cache_k, plan.ctx_size, plan.parallel) / 2;
+                    let v_bytes =
+                        kv_cache_bytes(model, self.kv_cache_v, plan.ctx_size, plan.parallel) / 2;
+                    let compute_b = estimate_compute_buffer_bytes(
+                        model,
+                        plan.ctx_size,
+                        plan.ubatch_size,
+                        plan.parallel,
+                        plan.flash_attn,
+                    );
+                    (
+                        model.total_weights_bytes,
+                        k_bytes.saturating_add(v_bytes),
+                        recurrent_state_bytes(model, plan.parallel),
+                        compute_b,
+                        model.block_count,
+                        OffloadStrategy::AllGpu,
+                    )
                 } else {
-                    0
-                };
-                let old_fit = plan.ngl.min(model.block_count);
-                let new_fit = clamped.min(model.block_count);
-                let old_w_gpu = plan.memory.weights_gpu_bytes;
-                let delta_layers = i64::from(new_fit) - i64::from(old_fit);
-                let new_w_gpu = if delta_layers >= 0 {
-                    old_w_gpu.saturating_add((delta_layers as u64).saturating_mul(per_layer_bytes))
-                } else {
-                    old_w_gpu.saturating_sub(((-delta_layers) as u64).saturating_mul(per_layer_bytes))
-                };
-                let old_w_cpu = plan.memory.weights_cpu_bytes;
-                let new_w_cpu = if delta_layers >= 0 {
-                    old_w_cpu.saturating_sub((delta_layers as u64).saturating_mul(per_layer_bytes))
-                } else {
-                    old_w_cpu.saturating_add(((-delta_layers) as u64).saturating_mul(per_layer_bytes))
-                };
-                plan.ngl = clamped;
-                plan.strategy = if new_fit >= model.block_count {
-                    OffloadStrategy::AllGpu
-                } else {
-                    OffloadStrategy::PartialLayers {
-                        gpu_layers: new_fit,
-                        total_layers: model.block_count,
+                    let fixed_non_layer = model
+                        .token_embd_bytes
+                        .saturating_add(model.output_bytes)
+                        .saturating_add(model.other_bytes)
+                        .saturating_add(model.per_layer_embd_bytes);
+                    let mut gpu_layer_bytes = 0u64;
+                    let mut gpu_kv_bytes = 0u64;
+                    let mut gpu_rec_bytes = 0u64;
+                    for layer in model.layers.iter().rev().take(new_fit as usize) {
+                        gpu_layer_bytes = gpu_layer_bytes.saturating_add(layer.dense_bytes);
+                        let l_k = layer_kv_cache_bytes(
+                            model,
+                            layer,
+                            self.kv_cache_k,
+                            plan.ctx_size,
+                            plan.parallel,
+                        ) / 2;
+                        let l_v = layer_kv_cache_bytes(
+                            model,
+                            layer,
+                            self.kv_cache_v,
+                            plan.ctx_size,
+                            plan.parallel,
+                        ) / 2;
+                        gpu_kv_bytes = gpu_kv_bytes.saturating_add(l_k).saturating_add(l_v);
+                        gpu_rec_bytes = gpu_rec_bytes
+                            .saturating_add(layer_recurrent_state_bytes(model, layer, plan.parallel));
                     }
+                    let compute_b = estimate_compute_buffer_bytes(
+                        model,
+                        plan.ctx_size,
+                        plan.ubatch_size,
+                        plan.parallel,
+                        plan.flash_attn,
+                    );
+                    (
+                        fixed_non_layer.saturating_add(gpu_layer_bytes),
+                        gpu_kv_bytes,
+                        gpu_rec_bytes,
+                        compute_b,
+                        new_fit.saturating_add(1),
+                        OffloadStrategy::PartialLayers {
+                            gpu_layers: new_fit,
+                            total_layers: model.block_count,
+                        },
+                    )
                 };
-                plan.memory.weights_gpu_bytes = new_w_gpu;
-                plan.memory.weights_cpu_bytes = new_w_cpu;
-                plan.memory.total_projected_bytes = plan
-                    .memory
-                    .total_projected_bytes
-                    .saturating_sub(old_w_gpu)
-                    .saturating_add(new_w_gpu);
-                plan.host_offload_bytes = plan
-                    .host_offload_bytes
-                    .saturating_sub(old_w_cpu)
-                    .saturating_add(new_w_cpu);
-                replace_flag_value(&mut plan.args, "-ngl", &clamped.to_string());
-            }
+
+            let new_w_cpu = model.total_weights_bytes.saturating_sub(new_w_gpu);
+            plan.ngl = new_fit;
+            plan.strategy = new_strategy;
+            plan.memory.weights_gpu_bytes = new_w_gpu;
+            plan.memory.weights_cpu_bytes = new_w_cpu;
+            plan.memory.kv_cache_bytes = new_kv_gpu;
+            plan.memory.recurrent_state_bytes = new_rec_gpu;
+            plan.memory.compute_buffer_bytes = new_compute;
+            plan.memory.total_projected_bytes = plan
+                .memory
+                .total_projected_bytes
+                .saturating_sub(old_w_gpu)
+                .saturating_sub(old_kv)
+                .saturating_sub(old_rec)
+                .saturating_sub(old_compute)
+                .saturating_add(new_w_gpu)
+                .saturating_add(new_kv_gpu)
+                .saturating_add(new_rec_gpu)
+                .saturating_add(new_compute);
+            plan.host_offload_bytes = plan
+                .host_offload_bytes
+                .saturating_sub(old_w_cpu)
+                .saturating_add(new_w_cpu);
+            replace_flag_value(&mut plan.args, "-ngl", &cli_ngl.to_string());
         }
 
         // Recompute headroom against live effective free VRAM minus safety margin.
@@ -317,14 +388,22 @@ impl TuningConfig {
         plan
     }
 
-    /// Appends host/port and model `extra_args` identically to `Supervisor::acquire`.
+    /// Appends host/port and sanitized model `extra_args` identically across `Supervisor`,
+    /// `AutoTuner`, and `BenchmarkEngine`, stripping any solver/tuner-managed flags.
     pub fn apply_to_launch_args(plan: &SolveResult, port: u16, extra_args: &[String]) -> Vec<String> {
         let mut args = plan.args.clone();
         args.push("--host".to_string());
         args.push("127.0.0.1".to_string());
         args.push("--port".to_string());
         args.push(port.to_string());
-        args.extend(extra_args.iter().cloned());
+        let (filtered, stripped) = strip_conflicting_extra_args(extra_args);
+        if !stripped.is_empty() {
+            tracing::warn!(
+                flags = ?stripped,
+                "stripped solver/tuner-managed flag(s) from extra_args to prevent overriding LaunchPlan"
+            );
+        }
+        args.extend(filtered);
         args
     }
 
@@ -646,37 +725,104 @@ pub struct OptimizationResult {
     pub planned_candidates: Vec<CandidatePlan>,
 }
 
-/// CLI flags managed by `solver.rs` and `AutoTuner` that conflict if passed in `extra_args`.
-const SOLVER_MANAGED_FLAGS: &[&str] = &[
-    "-t",
-    "--threads",
-    "-tb",
-    "--threads-batch",
-    "-b",
-    "--batch-size",
-    "-ub",
-    "--ubatch-size",
-    "-ngl",
-    "--n-gpu-layers",
-    "-ctk",
-    "--cache-type-k",
-    "-ctv",
-    "--cache-type-v",
-    "-fa",
-    "--flash-attn",
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManagedFlagArity {
+    /// Boolean flag taking no separate value token (e.g. `--no-mmproj-offload`).
+    Zero,
+    /// Value-taking flag expecting 1 following argument unless written as `--flag=value`.
+    One,
+    /// Flag that takes an optional argument (e.g. `-fa on|off|auto` or bare `-fa`).
+    Optional,
+}
+
+/// CLI flags managed by `solver.rs`, `Supervisor`, and `AutoTuner` that conflict if passed in `extra_args`.
+const SOLVER_MANAGED_FLAGS: &[(&str, ManagedFlagArity)] = &[
+    ("-t", ManagedFlagArity::One),
+    ("--threads", ManagedFlagArity::One),
+    ("-tb", ManagedFlagArity::One),
+    ("--threads-batch", ManagedFlagArity::One),
+    ("-b", ManagedFlagArity::One),
+    ("--batch-size", ManagedFlagArity::One),
+    ("-ub", ManagedFlagArity::One),
+    ("--ubatch-size", ManagedFlagArity::One),
+    ("-ngl", ManagedFlagArity::One),
+    ("--n-gpu-layers", ManagedFlagArity::One),
+    ("-ctk", ManagedFlagArity::One),
+    ("--cache-type-k", ManagedFlagArity::One),
+    ("-ctv", ManagedFlagArity::One),
+    ("--cache-type-v", ManagedFlagArity::One),
+    ("-fa", ManagedFlagArity::Optional),
+    ("--flash-attn", ManagedFlagArity::Optional),
+    ("--spec-type", ManagedFlagArity::One),
+    ("--spec-draft-n-max", ManagedFlagArity::One),
+    ("-ot", ManagedFlagArity::One),
+    ("--override-tensor", ManagedFlagArity::One),
+    ("--moe-cache-mib", ManagedFlagArity::One),
+    ("--moe-cache-cpu-share", ManagedFlagArity::One),
+    ("-c", ManagedFlagArity::One),
+    ("--ctx-size", ManagedFlagArity::One),
+    ("-np", ManagedFlagArity::One),
+    ("--parallel", ManagedFlagArity::One),
+    ("--mmproj", ManagedFlagArity::One),
+    ("--no-mmproj-offload", ManagedFlagArity::Zero),
+    ("--host", ManagedFlagArity::One),
+    ("--port", ManagedFlagArity::One),
 ];
+
+fn managed_flag_arity(flag: &str) -> Option<ManagedFlagArity> {
+    SOLVER_MANAGED_FLAGS
+        .iter()
+        .find_map(|&(name, arity)| (name == flag).then_some(arity))
+}
 
 /// Detects `extra_args` flags that override parameters managed by `solver.rs` / `AutoTuner`.
 pub fn detect_extra_args_conflicts(extra_args: &[String]) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    for raw in extra_args {
-        let token = raw.trim();
-        let flag = token.split('=').next().unwrap_or(token);
-        if SOLVER_MANAGED_FLAGS.contains(&flag) && !conflicts.iter().any(|c| c == flag) {
-            conflicts.push(flag.to_string());
+    let (_filtered, conflicts) = strip_conflicting_extra_args(extra_args);
+    conflicts
+}
+
+/// Removes solver/tuner-managed flags (and their associated value tokens, supporting both
+/// `--flag value` and `--flag=value`) from `extra_args`.
+/// Returns `(filtered_args, stripped_flag_names)`.
+pub fn strip_conflicting_extra_args(extra_args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut filtered = Vec::with_capacity(extra_args.len());
+    let mut stripped = Vec::new();
+    let mut i = 0;
+
+    while i < extra_args.len() {
+        let token = extra_args[i].trim();
+        let (flag, has_inline_val) = match token.split_once('=') {
+            Some((f, _)) => (f, true),
+            None => (token, false),
+        };
+
+        if let Some(arity) = managed_flag_arity(flag) {
+            if !stripped.iter().any(|c| c == flag) {
+                stripped.push(flag.to_string());
+            }
+            i += 1;
+            if !has_inline_val {
+                match arity {
+                    ManagedFlagArity::Zero => {}
+                    ManagedFlagArity::One => {
+                        if i < extra_args.len() {
+                            i += 1;
+                        }
+                    }
+                    ManagedFlagArity::Optional => {
+                        if i < extra_args.len() && !extra_args[i].trim().starts_with('-') {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            filtered.push(extra_args[i].clone());
+            i += 1;
         }
     }
-    conflicts
+
+    (filtered, stripped)
 }
 
 pub fn bytes_to_mb(bytes: u64) -> f64 {

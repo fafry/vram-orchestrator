@@ -211,6 +211,8 @@ fn make_history_entry(
             model_id: model_id.to_string(),
             model_fingerprint: model_fp.to_string(),
             context_size: tuning.context_size,
+            parallel: 1,
+            draft_model_fingerprint: None,
             mmproj_enabled: false,
             mmproj_offload_cpu: false,
         },
@@ -964,11 +966,11 @@ fn extra_args_conflict_detector_catches_all_managed_flags() {
         "-ctk",
         "--cache-type-v",
         "-fa",
+        "--spec-type",
     ] {
         assert!(conflicts.contains(&flag.to_string()), "missing {flag} in {conflicts:?}");
     }
     assert!(!conflicts.contains(&"--jinja".to_string()));
-    assert!(!conflicts.contains(&"--spec-type".to_string()));
 }
 
 #[tokio::test]

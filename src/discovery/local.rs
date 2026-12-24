@@ -14,7 +14,8 @@ use crate::discovery::types::{
     ModelSource, ScanSummary,
 };
 use crate::gguf::{
-    is_imatrix_filename, is_mmproj_filename, parse_split_filename, GgufModelInfo,
+    is_imatrix_filename, is_mmproj_filename, parse_split_filename_unchecked, GgufModelInfo,
+    MAX_SHARDS,
 };
 use crate::hardware::HardwareProfile;
 use crate::host::HostInfo;
@@ -268,7 +269,16 @@ pub fn scan_local_dirs(
         if is_imatrix_filename(&f.file_name) {
             continue;
         }
-        if let Some((prefix, idx, total)) = parse_split_filename(&f.file_name) {
+        if let Some((prefix, idx, total)) = parse_split_filename_unchecked(&f.file_name) {
+            if total > MAX_SHARDS {
+                let msg = format!(
+                    "ignoring suspicious split GGUF '{}' with shard count {} > MAX_SHARDS ({})",
+                    f.file_name, total, MAX_SHARDS
+                );
+                warn!("{msg}");
+                errors.push(msg);
+                continue;
+            }
             let key = (f.parent.clone(), prefix.to_ascii_lowercase(), total);
             let group = split_groups.entry(key).or_insert_with(|| ShardGroup {
                 prefix: prefix.to_string(),
@@ -545,11 +555,12 @@ fn is_ignored_temp_name(name: &str) -> bool {
 }
 
 fn is_gguf_extension(name: &str) -> bool {
-    name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf")
+    let b = name.as_bytes();
+    b.len() >= 5 && b[b.len() - 5..].eq_ignore_ascii_case(b".gguf")
 }
 
 fn strip_gguf_ext(name: &str) -> &str {
-    if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+    if is_gguf_extension(name) {
         &name[..name.len() - 5]
     } else {
         name

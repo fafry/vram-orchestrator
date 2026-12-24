@@ -305,7 +305,7 @@ pub fn generate_phase1_candidates(
                 if delta > 0 {
                     if has_extra_vram_headroom && gpu_layers < total_layers {
                         let next_ngl =
-                            (i64::from(gpu_layers) + i64::from(delta)).clamp(0, i64::from(total_layers + 1))
+                            (i64::from(gpu_layers) + i64::from(delta)).clamp(0, i64::from(total_layers))
                                 as u32;
                         if next_ngl != gpu_layers {
                             targets.push((next_ngl, format!("ngl={next_ngl}")));

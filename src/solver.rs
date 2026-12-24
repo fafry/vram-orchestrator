@@ -183,7 +183,7 @@ pub fn kv_cache_bytes(
 }
 
 /// Conservative upper-bound VRAM estimate for a single recurrent / SSM layer state (FP32).
-fn layer_recurrent_state_bytes(
+pub fn layer_recurrent_state_bytes(
     model: &GgufModelInfo,
     layer: &crate::gguf::LayerFootprint,
     parallel: u32,
@@ -1215,7 +1215,19 @@ pub fn solve_with_options(
             }
         }
 
-        let weights_gpu = fixed_non_layer.saturating_add(gpu_layer_bytes);
+        // When `fit_ngl == 0` (`-ngl 0`, pure CPU execution), no model weights, KV cache,
+        // recurrent state, or GPU compute graph live in VRAM.
+        let (weights_gpu, effective_kv_bytes, effective_rec_bytes, effective_compute_bytes) =
+            if fit_ngl == 0 {
+                (0u64, 0u64, 0u64, 0u64)
+            } else {
+                (
+                    fixed_non_layer.saturating_add(gpu_layer_bytes),
+                    gpu_kv_bytes,
+                    gpu_rec_bytes,
+                    compute_bytes,
+                )
+            };
         let weights_cpu = model.total_weights_bytes.saturating_sub(weights_gpu);
         let cpu_moe_bytes = model.moe_expert_bytes.saturating_sub(fit_moe_bytes);
 
@@ -1238,7 +1250,7 @@ pub fn solve_with_options(
             ngl: fit_ngl,
             weights_gpu_bytes: weights_gpu,
             weights_cpu_bytes: weights_cpu,
-            compute_buffer_bytes: compute_bytes,
+            compute_buffer_bytes: effective_compute_bytes,
             draft_model_bytes: draft_bytes,
             override_tensors: base_strat.override_tensors.clone(),
             gpu_moe_layers: fit_moe_layers,
@@ -1248,8 +1260,8 @@ pub fn solve_with_options(
             mtp_enabled: false,
             moe_cache_mib: None,
             moe_cache_cpu_share: None,
-            gpu_kv_bytes_override: Some(gpu_kv_bytes),
-            gpu_rec_bytes_override: Some(gpu_rec_bytes),
+            gpu_kv_bytes_override: Some(effective_kv_bytes),
+            gpu_rec_bytes_override: Some(effective_rec_bytes),
             strict_gpu_satisfied: !cfg.strict_gpu,
         }
     });

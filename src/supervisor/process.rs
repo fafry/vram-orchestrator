@@ -45,7 +45,8 @@ use crate::solver::{
     compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
 };
 use crate::storage::{
-    total_shard_file_bytes, ProfileKey, ProfileStore, StoredBenchmarkEntry, TunedProfile,
+    compute_model_fingerprint, total_shard_file_bytes, ProfileKey, ProfileStore,
+    StoredBenchmarkEntry, TunedProfile,
 };
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
@@ -825,6 +826,11 @@ pub trait RunningBackend: Send + Sync {
     fn pid(&self) -> Option<u32> {
         None
     }
+    /// Non-blocking check whether the underlying backend process has exited unexpectedly.
+    /// Returns `Some(reason)` when confirmed dead, or `None` while still alive.
+    fn check_exited(&mut self) -> Option<String> {
+        None
+    }
     async fn stop(&mut self) -> Result<()>;
 }
 
@@ -1077,6 +1083,8 @@ pub struct LlamaServerProcess {
     port: u16,
     pid: Option<u32>,
     child: Option<Child>,
+    /// Cached exit reason once `try_wait()` observes child termination.
+    exit_reason: Option<String>,
     /// Held alive for the entire lifetime of `child` (Windows Job Object KILL_ON_JOB_CLOSE).
     guard: Option<platform::ProcessGuard>,
     _log_tasks: Vec<JoinHandle<()>>,
@@ -1094,6 +1102,26 @@ impl RunningBackend for LlamaServerProcess {
 
     fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    fn check_exited(&mut self) -> Option<String> {
+        if let Some(reason) = &self.exit_reason {
+            return Some(reason.clone());
+        }
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let msg = format!("process exited unexpectedly with {status}");
+                self.exit_reason = Some(msg.clone());
+                Some(msg)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                let msg = format!("failed polling child process status: {e}");
+                self.exit_reason = Some(msg.clone());
+                Some(msg)
+            }
+        }
     }
 
     async fn stop(&mut self) -> Result<()> {
@@ -1338,6 +1366,7 @@ impl BackendRunner for LlamaServerRunner {
                             port: current_port,
                             pid,
                             child: Some(child),
+                            exit_reason: None,
                             guard: Some(guard),
                             _log_tasks: log_tasks,
                         }));
@@ -1407,6 +1436,7 @@ struct ActiveModelEntry {
     active_requests: Arc<AtomicUsize>,
     last_finished_ms: Arc<AtomicU64>,
     drain_notify: Arc<Notify>,
+    drain_cancel: Arc<AtomicBool>,
     yield_pending: Arc<AtomicBool>,
     yield_notify: Arc<Notify>,
     wddm_recheck_notify: Arc<Notify>,
@@ -2493,17 +2523,22 @@ impl Supervisor {
                     );
                     let mmproj_enabled = mmproj_spec.is_some();
                     let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
+                    let draft_fp = draft_info.as_ref().map(|d| {
+                        compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
+                    });
                     let key = ProfileKey::build(
                         &hardware,
                         backend_version.clone(),
                         &model_id,
                         &model_info,
                         file_size_bytes,
-                        solver_cfg.target_context,
+                        plan.ctx_size,
                         mmproj_enabled,
                         mmproj_bytes,
                         profile.mmproj_offload_cpu,
-                    );
+                    )
+                    .with_parallel(plan.parallel)
+                    .with_draft_fingerprint(draft_fp);
                     if sup.config.tuner.auto_apply_profiles {
                         if let Some(saved) = sup.profile_store.find_compatible_best(&key) {
                             let cand_plan = saved.tuning.build_plan(
@@ -3120,10 +3155,73 @@ impl Supervisor {
         false
     }
 
-    /// Marks the supervisor as shutting down and cancels any in-flight model load immediately.
+    /// Aborts any active `wait_for_drain` immediately without blocking on `switch_lock`.
+    /// Called by `manual_unload(true)`, `manual_lock`, emergency Auto-Yield, and `shutdown`.
+    pub fn cancel_active_drain(&self) -> bool {
+        let entry = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.active_entry.clone());
+        if let Some(e) = entry {
+            e.drain_cancel.store(true, Ordering::Release);
+            e.drain_notify.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    /// Marks the supervisor as shutting down and cancels any in-flight model load or drain immediately.
     pub fn request_shutdown(&self) -> bool {
         self.shutting_down.store(true, Ordering::Release);
-        self.cancel_active_load()
+        let cancelled_drain = self.cancel_active_drain();
+        let cancelled_load = self.cancel_active_load();
+        cancelled_load || cancelled_drain
+    }
+
+    /// Checks whether the currently active backend process exited unexpectedly in the background.
+    /// If dead, transitions the supervisor from `Ready` back to `Idle` and clears active metadata.
+    pub async fn reap_dead_backend(&self) -> bool {
+        let dead_candidate = {
+            let guard = self.active.read().await;
+            guard.clone()
+        };
+        let Some(entry) = dead_candidate else {
+            return false;
+        };
+        if check_entry_exited(&entry).await.is_none() {
+            return false;
+        }
+        let Ok(_switch_guard) = self.switch_lock.try_lock() else {
+            return false;
+        };
+        let to_clean = {
+            let mut w = self.active.write().await;
+            let Some(current) = w.as_ref() else {
+                return false;
+            };
+            if !Arc::ptr_eq(current, &entry) {
+                return false;
+            }
+            if let Some(reason) = check_entry_exited(current).await {
+                warn!(
+                    model = %current.model_id,
+                    pid = ?current.pid,
+                    reason = %reason,
+                    "active backend process exited unexpectedly; resetting supervisor to Idle"
+                );
+                current.switching_out.store(true, Ordering::Release);
+                w.take()
+            } else {
+                None
+            }
+        };
+        if let Some(dead) = to_clean {
+            stop_entry(&dead).await;
+            self.set_phase(RuntimePhase::Idle, None);
+            return true;
+        }
+        false
     }
 
     /// Resets WDDM calibration overrides, clean-run counters, and baseline speeds.
@@ -3603,7 +3701,7 @@ impl Supervisor {
     /// NEVER acquires `switch_lock` so it responds instantaneously even during a model load.
     pub fn admin_status(&self) -> AdminStatus {
         let now = Instant::now();
-        let (phase, active_entry, auto_yield, spillover, spillover_reason, telemetry, game_lock) =
+        let (mut phase, mut active_entry, auto_yield, mut spillover, mut spillover_reason, telemetry, game_lock) =
             match self.runtime.read() {
                 Ok(rt) => (
                     rt.phase,
@@ -3624,6 +3722,29 @@ impl Supervisor {
                     GameLockState::Unlocked.status_at(now),
                 ),
             };
+
+        if phase == RuntimePhase::Ready {
+            if let Some(ref entry) = active_entry {
+                if let Some(reason) = try_check_entry_exited(entry) {
+                    warn!(
+                        model = %entry.model_id,
+                        pid = ?entry.pid,
+                        reason = %reason,
+                        "detected crashed backend process during admin_status check; resetting to Idle"
+                    );
+                    if let Ok(mut w) = self.active.try_write() {
+                        if w.as_ref().is_some_and(|e| Arc::ptr_eq(e, entry)) {
+                            w.take();
+                        }
+                    }
+                    self.set_phase(RuntimePhase::Idle, None);
+                    phase = RuntimePhase::Idle;
+                    active_entry = None;
+                    spillover = false;
+                    spillover_reason = None;
+                }
+            }
+        }
 
         let now_ms = self.now_ms();
         let active_model = active_entry.as_ref().map(|e| {
@@ -3860,7 +3981,7 @@ impl Supervisor {
             return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
         }
 
-        // Fast path: requested model is already active and not draining for a switch/yield.
+        // Fast path: requested model is already active, alive, and not draining for a switch/yield.
         {
             let guard = self.active.read().await;
             if let Some(entry) = guard.as_ref() {
@@ -3868,7 +3989,16 @@ impl Supervisor {
                     && !entry.switching_out.load(Ordering::Acquire)
                     && !entry.yield_pending.load(Ordering::Acquire)
                 {
-                    return Ok(self.create_lease(entry));
+                    if let Some(reason) = try_check_entry_exited(entry) {
+                        warn!(
+                            model = %entry.model_id,
+                            pid = ?entry.pid,
+                            reason = %reason,
+                            "active backend exited unexpectedly on fast path; falling through to respawn"
+                        );
+                    } else {
+                        return Ok(self.create_lease(entry));
+                    }
                 }
             }
         }
@@ -3896,21 +4026,42 @@ impl Supervisor {
             return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
         }
 
-        // Double-checked locking after acquiring switch_lock.
+        // Double-checked locking after acquiring switch_lock, including dead-child reaping.
+        let mut dead_entry: Option<Arc<ActiveModelEntry>> = None;
         let old_entry = {
             let guard = self.active.read().await;
             if let Some(entry) = guard.as_ref() {
-                if entry.model_id == model_id
+                if let Some(reason) = check_entry_exited(entry).await {
+                    warn!(
+                        model = %entry.model_id,
+                        pid = ?entry.pid,
+                        reason = %reason,
+                        "reaping dead backend process before reload"
+                    );
+                    dead_entry = Some(Arc::clone(entry));
+                    None
+                } else if entry.model_id == model_id
                     && !entry.switching_out.load(Ordering::Acquire)
                     && !entry.yield_pending.load(Ordering::Acquire)
                 {
                     return Ok(self.create_lease(entry));
+                } else {
+                    Some(Arc::clone(entry))
                 }
-                Some(Arc::clone(entry))
             } else {
                 None
             }
         };
+        if let Some(dead) = dead_entry {
+            {
+                let mut w = self.active.write().await;
+                if w.as_ref().is_some_and(|e| Arc::ptr_eq(e, &dead)) {
+                    w.take();
+                }
+            }
+            stop_entry(&dead).await;
+            self.set_phase(RuntimePhase::Idle, None);
+        }
 
         // Load metadata once before making any switch decision.
         let model_info = self.metadata_loader.load(&profile.path).map_err(|e| {
@@ -4010,7 +4161,7 @@ impl Supervisor {
         // 2. Drain active requests on old model, stop it, and wait for VRAM to settle.
         if let Some(old) = old_entry {
             let mut switching_guard = SwitchingOutGuard::arm(self, Arc::clone(&old));
-            wait_for_drain(&old).await;
+            let drain_outcome = wait_for_drain(&old, &self.shutting_down).await;
 
             {
                 let mut w = self.active.write().await;
@@ -4021,9 +4172,22 @@ impl Supervisor {
             switching_guard.disarm();
             {
                 let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&old));
-                info!(model = %old.model_id, "unloading previous model before switch");
+                info!(
+                    model = %old.model_id,
+                    drain_cancelled = (drain_outcome == DrainOutcome::Cancelled),
+                    "unloading previous model before switch"
+                );
                 stop_entry(&old).await;
                 self.record_clean_run_for_entry(&old).await;
+            }
+
+            if drain_outcome == DrainOutcome::Cancelled {
+                self.check_lock_for_acquire(force_load)?;
+                return Err(SupervisorError::Cancelled {
+                    model_id: model_id.to_string(),
+                    reason: "model switch drain interrupted by force unload, Game Lock, or shutdown"
+                        .to_string(),
+                });
             }
 
             if let Some(expected_free) = expected_free_after_stop {
@@ -4071,17 +4235,22 @@ impl Supervisor {
             let backend_ver = self.backend_version_for(&backend_name);
             let file_size_bytes = total_shard_file_bytes(&model_info);
             let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
+            let draft_fp = draft_info.as_ref().map(|d| {
+                compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
+            });
             let key = ProfileKey::build(
                 &hw,
                 backend_ver,
                 model_id,
                 &model_info,
                 file_size_bytes,
-                solver_cfg.target_context,
+                final_plan.ctx_size,
                 mmproj_spec.is_some(),
                 mmproj_bytes,
                 profile.mmproj_offload_cpu,
-            );
+            )
+            .with_parallel(final_plan.parallel)
+            .with_draft_fingerprint(draft_fp);
             if let Some(saved) = self.profile_store.find_compatible_best(&key) {
                 let candidate_plan = saved.tuning.build_plan(
                     &model_info,
@@ -4230,6 +4399,7 @@ impl Supervisor {
             active_requests: Arc::new(AtomicUsize::new(0)),
             last_finished_ms: Arc::new(AtomicU64::new(self.now_ms())),
             drain_notify: Arc::new(Notify::new()),
+            drain_cancel: Arc::new(AtomicBool::new(false)),
             yield_pending: Arc::new(AtomicBool::new(false)),
             yield_notify: Arc::clone(&self.yield_notify),
             wddm_recheck_notify: Arc::clone(&self.wddm_recheck_notify),
@@ -4488,6 +4658,7 @@ impl Supervisor {
                 }
                 evaluator.reset();
                 self.cancel_active_load();
+                self.cancel_active_drain();
                 if let Some((_job_id, done_rx)) =
                     self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
                 {
@@ -4501,13 +4672,16 @@ impl Supervisor {
                     if let Ok(mut rt) = self.runtime.write() {
                         rt.game_lock.enter_auto_lock(decision.triggers);
                     }
-                    // Immediately abort any mid-flight backend load or active optimization.
+                    // Immediately abort any mid-flight backend load, active drain, or optimization.
                     self.cancel_active_load();
+                    self.cancel_active_drain();
                     if let Some((_job_id, done_rx)) =
                         self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
                     {
                         self.wait_for_optimization_stop(done_rx).await;
                     }
+                } else {
+                    self.cancel_active_drain();
                 }
                 return self
                     .trigger_auto_yield(decision.reason, decision.triggering_process)
@@ -4535,6 +4709,7 @@ impl Supervisor {
             rt.game_lock.enter_manual_lock(minutes, reason, now);
         }
         let cancelled_load = self.cancel_active_load();
+        self.cancel_active_drain();
         let cancelled_opt = if let Some((job_id, done_rx)) =
             self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
         {
@@ -4602,8 +4777,12 @@ impl Supervisor {
 
     /// Manual unload used by `POST /admin/unload[?force=true]`.
     pub async fn manual_unload(&self, force: bool) -> UnloadReport {
-        // Immediately abort any mid-flight backend load before waiting on switch_lock.
+        // Immediately abort any mid-flight backend load (and any stuck drain if force=true)
+        // before waiting on switch_lock.
         self.cancel_active_load();
+        if force {
+            self.cancel_active_drain();
+        }
         let _switch_guard = self.switch_lock.lock().await;
         let entry = {
             let guard = self.active.read().await;
@@ -4618,7 +4797,7 @@ impl Supervisor {
 
         let mut switching_guard = SwitchingOutGuard::arm(self, Arc::clone(&entry));
         if !force {
-            wait_for_drain(&entry).await;
+            let _ = wait_for_drain(&entry, &self.shutting_down).await;
         }
         {
             let mut w = self.active.write().await;
@@ -4692,6 +4871,7 @@ impl Supervisor {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        let _ = sup.reap_dead_backend().await;
                         let _ = sup.unload_if_idle().await;
                     }
                     res = shutdown_rx.changed() => {
@@ -4721,6 +4901,7 @@ impl Supervisor {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        let _ = sup.reap_dead_backend().await;
                         let _ = sup.run_auto_yield_tick(&mut evaluator).await;
                     }
                     _ = yield_notify.notified() => {
@@ -4742,7 +4923,7 @@ impl Supervisor {
         })
     }
 
-    /// Stops any active backend process and cancels any in-flight load/optimization during graceful shutdown.
+    /// Stops any active backend process and cancels any in-flight load/drain/optimization during graceful shutdown.
     pub async fn shutdown(&self) {
         self.request_shutdown();
         if let Some((_job_id, done_rx)) =
@@ -4750,7 +4931,14 @@ impl Supervisor {
         {
             self.wait_for_optimization_stop(done_rx).await;
         }
-        let _switch_guard = self.switch_lock.lock().await;
+        // Guard against any lingering holder of `switch_lock` with a bounded safety timeout
+        // after cancelling active load & drain.
+        let switch_guard = tokio::time::timeout(Duration::from_secs(5), self.switch_lock.lock())
+            .await
+            .ok();
+        if switch_guard.is_none() {
+            warn!("Supervisor::shutdown timed out waiting for switch_lock after 5s; forcing active backend stop");
+        }
         let entry = {
             let mut w = self.active.write().await;
             w.take()
@@ -4761,6 +4949,7 @@ impl Supervisor {
             stop_entry(&e).await;
             self.record_clean_run_for_entry(&e).await;
         }
+        drop(switch_guard);
     }
 
     fn create_lease(&self, entry: &Arc<ActiveModelEntry>) -> ModelLease {
@@ -4814,16 +5003,35 @@ impl Supervisor {
     }
 }
 
-async fn wait_for_drain(entry: &ActiveModelEntry) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOutcome {
+    Drained,
+    Cancelled,
+}
+
+async fn wait_for_drain(entry: &ActiveModelEntry, shutting_down: &AtomicBool) -> DrainOutcome {
     loop {
         let notified = entry.drain_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if entry.active_requests.load(Ordering::Acquire) == 0 {
-            return;
+            return DrainOutcome::Drained;
+        }
+        if entry.drain_cancel.load(Ordering::Acquire) || shutting_down.load(Ordering::Acquire) {
+            return DrainOutcome::Cancelled;
         }
         notified.await;
     }
+}
+
+async fn check_entry_exited(entry: &ActiveModelEntry) -> Option<String> {
+    let mut guard = entry.process.lock().await;
+    guard.as_mut().and_then(|proc| proc.check_exited())
+}
+
+fn try_check_entry_exited(entry: &ActiveModelEntry) -> Option<String> {
+    let mut guard = entry.process.try_lock().ok()?;
+    guard.as_mut().and_then(|proc| proc.check_exited())
 }
 
 fn compute_model_file_size_gb(path: &Path) -> Option<f64> {

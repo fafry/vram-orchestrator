@@ -3,7 +3,9 @@
 //! 32x32 RGBA status icons, zero external DLLs, and zero `.ico`/`.png` assets.
 //! On non-Windows platforms this module exposes a clean no-op stub.
 
+use std::cell::{BorrowMutError, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -321,9 +323,40 @@ pub struct TrayConfigRuntime {
     pub config_dir: Option<PathBuf>,
 }
 
+/// Atomic one-shot slot for a Win32 `HWND` ensuring `PostMessageW` is never sent twice
+/// across explicit `shutdown()` and `Drop`.
+#[derive(Debug)]
+pub struct HwndSlot(AtomicUsize);
+
+impl HwndSlot {
+    pub const fn new(hwnd: usize) -> Self {
+        Self(AtomicUsize::new(hwnd))
+    }
+
+    /// Atomically takes the stored `HWND` once; subsequent calls return `None`.
+    pub fn take(&self) -> Option<usize> {
+        let prev = self.0.swap(0, Ordering::AcqRel);
+        (prev != 0).then_some(prev)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 0
+    }
+}
+
+/// Safely attempts a mutable borrow on tray window state, returning `Err` instead of panicking
+/// when `wnd_proc` is entered re-entrantly (e.g., `WM_TIMER` while a popup menu is open).
+pub fn try_borrow_tray_mut<T, F, R>(cell: &RefCell<T>, f: F) -> Result<R, BorrowMutError>
+where
+    F: FnOnce(&mut T) -> R,
+{
+    let mut guard = cell.try_borrow_mut()?;
+    Ok(f(&mut *guard))
+}
+
 #[cfg(windows)]
 pub struct TrayHandle {
-    hwnd: usize,
+    hwnd: HwndSlot,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -333,8 +366,11 @@ impl TrayHandle {
         win::spawn_tray(cfg)
     }
 
+    /// Atomically takes the `HWND` and posts `WM_TRAY_QUIT` at most once (idempotent with `Drop`).
     pub fn shutdown(&mut self) {
-        win::stop_tray(self.hwnd);
+        if let Some(hwnd) = self.hwnd.take() {
+            win::stop_tray(hwnd);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -362,13 +398,16 @@ impl TrayHandle {
 
 #[cfg(windows)]
 mod win {
+    use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::ptr;
+    use std::rc::Rc;
     use std::sync::mpsc;
 
     use anyhow::{bail, Context, Result};
-    use tracing::{info, warn};
+    use tracing::{error, info, warn};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
@@ -387,7 +426,7 @@ mod win {
 
     use super::{
         format_menu_headers, format_tooltip, render_tray_icon_rgba, resolve_logs_target,
-        TrayConfigRuntime, TrayHandle, TrayVisualState, ICON_SIZE,
+        try_borrow_tray_mut, HwndSlot, TrayConfigRuntime, TrayHandle, TrayVisualState, ICON_SIZE,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -411,6 +450,44 @@ mod win {
         current_hicon: HICON,
         last_tooltip: String,
         menu_preset_ids: Vec<String>,
+        icon_removed: bool,
+    }
+
+    impl TrayState {
+        fn cleanup_win32_resources(&mut self) {
+            if !self.icon_removed {
+                self.icon_removed = true;
+                // SAFETY: `self.nid` was registered via `NIM_ADD` and is removed at most once.
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &self.nid);
+                }
+            }
+            if !self.current_hicon.is_null() {
+                let h = self.current_hicon;
+                self.current_hicon = ptr::null_mut();
+                // SAFETY: `h` is an owned icon handle created by `CreateIcon`.
+                unsafe {
+                    DestroyIcon(h);
+                }
+            }
+        }
+    }
+
+    impl Drop for TrayState {
+        fn drop(&mut self) {
+            self.cleanup_win32_resources();
+        }
+    }
+
+    /// Clones the `Rc<RefCell<TrayState>>` stored in `GWLP_USERDATA` without taking ownership,
+    /// keeping the allocation alive for the entire duration of a `wnd_proc` call even if
+    /// `WM_DESTROY` runs re-entrantly.
+    unsafe fn clone_state_rc(ptr: *const RefCell<TrayState>) -> Option<Rc<RefCell<TrayState>>> {
+        if ptr.is_null() {
+            return None;
+        }
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -507,7 +584,7 @@ mod win {
             state.last_tooltip = next_tip;
             flags |= NIF_TIP;
         }
-        if flags != 0 {
+        if flags != 0 && !state.icon_removed {
             state.nid.uFlags = flags;
             // SAFETY: `state.nid` is initialized and registered via NIM_ADD.
             unsafe {
@@ -516,32 +593,57 @@ mod win {
         }
     }
 
-    fn show_context_menu(hwnd: HWND, state: &mut TrayState) {
-        let status = state.cfg.supervisor.admin_status();
-        let (line1, line2) = format_menu_headers(&status);
-        let model_loaded = status.active_model.is_some();
-        state.menu_preset_ids = status
-            .available_presets
-            .iter()
-            .map(|p| p.id.clone())
-            .collect();
+    struct PreparedMenuData {
+        line1: String,
+        line2: String,
+        model_loaded: bool,
+        is_manual_locked: bool,
+        active_preset: String,
+        available_presets: Vec<crate::supervisor::AdminPresetItem>,
+    }
 
-        // SAFETY: menu handle is created and destroyed within this function.
+    fn show_context_menu(hwnd: HWND, state_rc: &Rc<RefCell<TrayState>>) {
+        // Prepare menu data under a short mutable borrow, then completely release the borrow
+        // BEFORE invoking `TrackPopupMenu()` (which runs a nested modal message loop that
+        // re-entrantly dispatches `WM_TIMER` and `WM_COMMAND` to `wnd_proc`).
+        let menu_data = {
+            let Ok(mut state) = state_rc.try_borrow_mut() else {
+                return;
+            };
+            let status = state.cfg.supervisor.admin_status();
+            let (line1, line2) = format_menu_headers(&status);
+            let model_loaded = status.active_model.is_some();
+            let is_manual_locked =
+                status.game_lock.mode == crate::supervisor::GameLockMode::Manual
+                    && status.game_lock.locked;
+            state.menu_preset_ids = status
+                .available_presets
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+            PreparedMenuData {
+                line1,
+                line2,
+                model_loaded,
+                is_manual_locked,
+                active_preset: status.active_preset,
+                available_presets: status.available_presets,
+            }
+        };
+
+        // SAFETY: no `RefCell` borrow is active while Win32 runs the modal popup menu loop.
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            let l1 = to_wide_null(&line1);
-            let l2 = to_wide_null(&line2);
+            let l1 = to_wide_null(&menu_data.line1);
+            let l2 = to_wide_null(&menu_data.line2);
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, l1.as_ptr());
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, l2.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-            let is_manual_locked =
-                status.game_lock.mode == crate::supervisor::GameLockMode::Manual
-                    && status.game_lock.locked;
-            let lock_label = if is_manual_locked {
+            let lock_label = if menu_data.is_manual_locked {
                 "Снять Game Lock"
             } else {
                 "Game Lock (Пауза GPU)"
@@ -551,8 +653,8 @@ mod win {
 
             let preset_menu = CreatePopupMenu();
             if !preset_menu.is_null() {
-                for (idx, preset) in status.available_presets.iter().enumerate() {
-                    let check = if preset.id == status.active_preset {
+                for (idx, preset) in menu_data.available_presets.iter().enumerate() {
+                    let check = if preset.id == menu_data.active_preset {
                         MF_CHECKED
                     } else {
                         MF_UNCHECKED
@@ -566,16 +668,11 @@ mod win {
                     );
                 }
                 let sub_title = to_wide_null("Пресет режима");
-                AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    preset_menu as usize,
-                    sub_title.as_ptr(),
-                );
+                AppendMenuW(menu, MF_POPUP, preset_menu as usize, sub_title.as_ptr());
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
-            let unload_flags = if model_loaded {
+            let unload_flags = if menu_data.model_loaded {
                 MF_STRING
             } else {
                 MF_STRING | MF_GRAYED
@@ -613,15 +710,85 @@ mod win {
         }
     }
 
-    fn handle_command(hwnd: HWND, cmd_id: usize, state: &TrayState) {
-        match cmd_id {
-            CMD_TOGGLE_GAME_LOCK => {
+    fn handle_command(hwnd: HWND, cmd_id: usize, state_rc: &Rc<RefCell<TrayState>>) {
+        // Extract everything needed under a short shared borrow and release BEFORE calling
+        // Win32 APIs (`ShellExecuteW`, `PostMessageW`) or spawning async tasks.
+        enum CommandAction {
+            ToggleGameLock {
+                sup: std::sync::Arc<crate::supervisor::Supervisor>,
+                rt: tokio::runtime::Handle,
+            },
+            Unload {
+                sup: std::sync::Arc<crate::supervisor::Supervisor>,
+                rt: tokio::runtime::Handle,
+                force: bool,
+            },
+            OpenUrl(String),
+            OpenLogs {
+                log_file: Option<std::path::PathBuf>,
+                config_dir: Option<std::path::PathBuf>,
+            },
+            Exit {
+                shutdown_tx: tokio::sync::watch::Sender<bool>,
+            },
+            SetPreset {
+                sup: std::sync::Arc<crate::supervisor::Supervisor>,
+                rt: tokio::runtime::Handle,
+                preset_id: String,
+            },
+            None,
+        }
+
+        let action = {
+            let Ok(state) = state_rc.try_borrow() else {
+                return;
+            };
+            match cmd_id {
+                CMD_TOGGLE_GAME_LOCK => CommandAction::ToggleGameLock {
+                    sup: state.cfg.supervisor.clone(),
+                    rt: state.cfg.rt_handle.clone(),
+                },
+                CMD_UNLOAD => CommandAction::Unload {
+                    sup: state.cfg.supervisor.clone(),
+                    rt: state.cfg.rt_handle.clone(),
+                    force: false,
+                },
+                CMD_FORCE_UNLOAD => CommandAction::Unload {
+                    sup: state.cfg.supervisor.clone(),
+                    rt: state.cfg.rt_handle.clone(),
+                    force: true,
+                },
+                CMD_OPEN_WEB_UI => CommandAction::OpenUrl(state.cfg.web_ui_url.clone()),
+                CMD_OPEN_STATUS => CommandAction::OpenUrl(state.cfg.status_url.clone()),
+                CMD_OPEN_LOGS => CommandAction::OpenLogs {
+                    log_file: state.cfg.log_file.clone(),
+                    config_dir: state.cfg.config_dir.clone(),
+                },
+                CMD_EXIT => CommandAction::Exit {
+                    shutdown_tx: state.cfg.shutdown_tx.clone(),
+                },
+                id if id >= CMD_PRESET_BASE => {
+                    let idx = id - CMD_PRESET_BASE;
+                    match state.menu_preset_ids.get(idx).cloned() {
+                        Some(preset_id) => CommandAction::SetPreset {
+                            sup: state.cfg.supervisor.clone(),
+                            rt: state.cfg.rt_handle.clone(),
+                            preset_id,
+                        },
+                        None => CommandAction::None,
+                    }
+                }
+                _ => CommandAction::None,
+            }
+        };
+
+        match action {
+            CommandAction::ToggleGameLock { sup, rt } => {
                 let is_manual_locked = {
-                    let st = state.cfg.supervisor.game_lock_status();
+                    let st = sup.game_lock_status();
                     st.locked && st.mode == crate::supervisor::GameLockMode::Manual
                 };
-                let sup = state.cfg.supervisor.clone();
-                state.cfg.rt_handle.spawn(async move {
+                rt.spawn(async move {
                     if is_manual_locked {
                         let _ = sup.manual_unlock().await;
                     } else {
@@ -631,92 +798,96 @@ mod win {
                     }
                 });
             }
-            CMD_UNLOAD => {
-                let sup = state.cfg.supervisor.clone();
-                state.cfg.rt_handle.spawn(async move {
-                    let _ = sup.manual_unload(false).await;
+            CommandAction::Unload { sup, rt, force } => {
+                rt.spawn(async move {
+                    let _ = sup.manual_unload(force).await;
                 });
             }
-            CMD_FORCE_UNLOAD => {
-                let sup = state.cfg.supervisor.clone();
-                state.cfg.rt_handle.spawn(async move {
-                    let _ = sup.manual_unload(true).await;
-                });
+            CommandAction::OpenUrl(url) => {
+                shell_open(&url);
             }
-            CMD_OPEN_WEB_UI => {
-                shell_open(&state.cfg.web_ui_url);
-            }
-            CMD_OPEN_STATUS => {
-                shell_open(&state.cfg.status_url);
-            }
-            CMD_OPEN_LOGS => {
+            CommandAction::OpenLogs {
+                log_file,
+                config_dir,
+            } => {
                 let exe_dir = std::env::current_exe()
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
                 if let Some(target) = resolve_logs_target(
-                    state.cfg.log_file.as_deref(),
+                    log_file.as_deref(),
                     exe_dir.as_deref(),
-                    state.cfg.config_dir.as_deref(),
+                    config_dir.as_deref(),
                 ) {
                     shell_open(&target.to_string_lossy());
                 } else {
                     warn!("no log file or directory found to open");
                 }
             }
-            CMD_EXIT => {
+            CommandAction::Exit { shutdown_tx } => {
                 info!("Exit selected from system tray — initiating graceful shutdown");
-                let _ = state.cfg.shutdown_tx.send(true);
+                let _ = shutdown_tx.send(true);
+                // Post asynchronously so `DestroyWindow` and `WM_DESTROY` run at the top level
+                // of the message loop after all menu/command frames have unwound.
                 unsafe {
-                    DestroyWindow(hwnd);
+                    PostMessageW(hwnd, WM_TRAY_QUIT, 0, 0);
                 }
             }
-            id if id >= CMD_PRESET_BASE => {
-                let idx = id - CMD_PRESET_BASE;
-                if let Some(preset_id) = state.menu_preset_ids.get(idx).cloned() {
-                    let sup = state.cfg.supervisor.clone();
-                    let target = if preset_id == "default" {
-                        None
-                    } else {
-                        Some(preset_id)
-                    };
-                    state.cfg.rt_handle.spawn(async move {
-                        if let Err(e) = sup.set_preset(target, true).await {
-                            warn!(error = %e, "failed to switch preset from tray");
-                        }
-                    });
-                }
+            CommandAction::SetPreset { sup, rt, preset_id } => {
+                let target = if preset_id == "default" {
+                    None
+                } else {
+                    Some(preset_id)
+                };
+                rt.spawn(async move {
+                    if let Err(e) = sup.set_preset(target, true).await {
+                        warn!(error = %e, "failed to switch preset from tray");
+                    }
+                });
             }
-            _ => {}
+            CommandAction::None => {}
         }
     }
 
-    unsafe extern "system" fn wnd_proc(
+    unsafe fn dispatch_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayState>;
         match msg {
-            WM_TRAY_CALLBACK if !ptr.is_null() => {
-                let event = lparam as u32;
-                if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                    show_context_menu(hwnd, &mut *ptr);
-                    return 0;
+            WM_TRAY_CALLBACK => {
+                if let Some(state_rc) = clone_state_rc(ptr) {
+                    let event = lparam as u32;
+                    if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                        show_context_menu(hwnd, &state_rc);
+                        return 0;
+                    }
+                    if event == WM_LBUTTONDBLCLK {
+                        let status_url = state_rc
+                            .try_borrow()
+                            .ok()
+                            .map(|s| s.cfg.status_url.clone());
+                        if let Some(url) = status_url {
+                            shell_open(&url);
+                        }
+                        return 0;
+                    }
                 }
-                if event == WM_LBUTTONDBLCLK {
-                    shell_open(&(*ptr).cfg.status_url);
+            }
+            WM_COMMAND => {
+                if let Some(state_rc) = clone_state_rc(ptr) {
+                    let cmd_id = wparam & 0xFFFF;
+                    handle_command(hwnd, cmd_id, &state_rc);
                     return 0;
                 }
             }
-            WM_COMMAND if !ptr.is_null() => {
-                let cmd_id = wparam & 0xFFFF;
-                handle_command(hwnd, cmd_id, &*ptr);
-                return 0;
-            }
-            WM_TIMER if !ptr.is_null() && wparam == TIMER_REFRESH_ID => {
-                refresh_tray(&mut *ptr);
-                return 0;
+            WM_TIMER if wparam == TIMER_REFRESH_ID => {
+                if let Some(state_rc) = clone_state_rc(ptr) {
+                    // Skip timer tick cleanly if state is currently borrowed (re-entrancy guard).
+                    let _ = try_borrow_tray_mut(&state_rc, refresh_tray);
+                    return 0;
+                }
             }
             WM_TRAY_QUIT => {
                 DestroyWindow(hwnd);
@@ -725,12 +896,12 @@ mod win {
             WM_DESTROY => {
                 KillTimer(hwnd, TIMER_REFRESH_ID);
                 if !ptr.is_null() {
-                    let boxed = Box::from_raw(ptr);
+                    // Clear GWLP_USERDATA BEFORE reclaiming and dropping the Rc.
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    Shell_NotifyIconW(NIM_DELETE, &boxed.nid);
-                    if !boxed.current_hicon.is_null() {
-                        DestroyIcon(boxed.current_hicon);
-                    }
+                    let state_rc = Rc::from_raw(ptr);
+                    if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        st.cleanup_win32_resources();
+                    };
                 }
                 PostQuitMessage(0);
                 return 0;
@@ -738,6 +909,30 @@ mod win {
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match catch_unwind(AssertUnwindSafe(|| dispatch_wnd_proc(hwnd, msg, wparam, lparam))) {
+            Ok(res) => res,
+            Err(_) => {
+                error!(
+                    msg = format_args!("{msg:#x}"),
+                    "panic caught inside Win32 tray wnd_proc; removing tray icon safely without unwinding across FFI"
+                );
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<TrayState>;
+                if let Some(state_rc) = clone_state_rc(ptr) {
+                    if let Ok(mut st) = state_rc.try_borrow_mut() {
+                        st.cleanup_win32_resources();
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
     }
 
     pub fn spawn_tray(cfg: TrayConfigRuntime) -> Result<TrayHandle> {
@@ -814,15 +1009,16 @@ mod win {
                     return;
                 }
 
-                let state = Box::new(TrayState {
+                let state = Rc::new(RefCell::new(TrayState {
                     cfg,
                     nid,
                     current_icon_state: visual,
                     current_hicon: hicon,
                     last_tooltip: tip,
                     menu_preset_ids: Vec::new(),
-                });
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+                    icon_removed: false,
+                }));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state) as isize);
                 SetTimer(hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
 
                 let _ = tx.send(Ok(hwnd as usize));
@@ -841,7 +1037,7 @@ mod win {
             .context("tray thread exited before initializing")??;
 
         Ok(TrayHandle {
-            hwnd,
+            hwnd: HwndSlot::new(hwnd),
             thread: Some(thread),
         })
     }

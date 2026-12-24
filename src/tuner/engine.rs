@@ -20,7 +20,8 @@ use crate::host::{HostTelemetry, MIB};
 use crate::performance::{PerfFeatures, PerformanceModel, PerformancePrediction};
 use crate::solver::{MmprojSpec, SolveResult};
 use crate::storage::{
-    ProfileKey, ProfileStore, StoredBenchmarkEntry, TunedMetricsSummary, TunedProfile,
+    compute_model_fingerprint, total_shard_file_bytes, ProfileKey, ProfileStore,
+    StoredBenchmarkEntry, TunedMetricsSummary, TunedProfile,
 };
 use crate::supervisor::{pick_free_local_port, BackendLaunchSpec, BackendRunner, ProcessInspector};
 use crate::tuner::search_space::{
@@ -635,6 +636,9 @@ impl AutoTuner {
             }
 
             if req.apply && !cancelled {
+                let draft_fp = req.draft_info.as_ref().map(|d| {
+                    compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
+                });
                 let key = ProfileKey::build(
                     &req.hardware,
                     req.backend_version.clone(),
@@ -645,7 +649,9 @@ impl AutoTuner {
                     mmproj_enabled,
                     mmproj_bytes,
                     mmproj_offload_cpu,
-                );
+                )
+                .with_parallel(req.base_solver_cfg.parallel.max(1))
+                .with_draft_fingerprint(draft_fp);
                 let id = key.as_id();
                 let now = Utc::now();
                 let profile = TunedProfile {
@@ -956,6 +962,9 @@ impl AutoTuner {
             )
             .await;
 
+        let draft_fp = req.draft_info.as_ref().map(|d| {
+            compute_model_fingerprint(d, total_shard_file_bytes(d), 0)
+        });
         let key = ProfileKey::build(
             &req.hardware,
             req.backend_version.clone(),
@@ -966,7 +975,9 @@ impl AutoTuner {
             mmproj_enabled,
             mmproj_bytes,
             mmproj_offload_cpu,
-        );
+        )
+        .with_parallel(plan.parallel)
+        .with_draft_fingerprint(draft_fp);
 
         let total_vram_mb = bytes_to_mb(live_vram.total_bytes);
         let total_ram_mb = bytes_to_mb(live_host.total_ram_bytes);

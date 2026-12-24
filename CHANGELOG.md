@@ -2,6 +2,40 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.9.2] - 2026-12-24
+
+### Fixed
+- **Win32 System Tray Safety (`src/tray.rs`)**:
+  - Migrated tray window state from raw `&mut *ptr` to `Rc<RefCell<TrayState>>` (clearing `GWLP_USERDATA` before releasing in `WM_DESTROY` and holding a temporary `Rc` clone across each `wnd_proc` dispatch).
+  - Eliminated re-entrant UB/UAF around `TrackPopupMenu()` (borrows released before opening the modal menu), `WM_TIMER` (`try_borrow_tray_mut()` skips occupied ticks safely), and `CMD_EXIT` (asynchronous `PostMessageW(WM_TRAY_QUIT)` instead of synchronous `DestroyWindow`).
+  - Wrapped `extern "system" fn wnd_proc` in `std::panic::catch_unwind` with safe `NIM_DELETE` cleanup so Rust panics never unwind across FFI.
+  - Added atomic `HwndSlot` (`swap(0)`) to prevent double `PostMessageW` between explicit `shutdown()` and `Drop`.
+- **Supervisor Drain, Bounded Shutdown & Dead Child Detection (`src/supervisor/process.rs`, `src/main.rs`)**:
+  - Made `wait_for_drain` interruptible via `drain_cancel` / `cancel_active_drain()` on `manual_unload(true)`, `manual_lock()`, emergency `Auto-Yield`, and `Supervisor::shutdown()`, preventing hung SSE streams from deadlocking `switch_lock`.
+  - Bounded `axum::serve(...).with_graceful_shutdown(...)` to a 5-second drain timeout after shutdown signal so `tray_handle.shutdown()` and `supervisor.shutdown().await` always execute and free VRAM.
+  - Added non-blocking `RunningBackend::check_exited()` (`Child::try_wait()` on `LlamaServerProcess`) checked across `acquire`, `admin_status`, and background watchers so a crashed `llama-server` resets `Ready` → `Idle` and respawns transparently on the next request.
+- **Solver / Tuner `extra_args` & `ProfileKey` Consistency (`src/tuner/`, `src/storage/`, `src/supervisor/process.rs`, `src/main.rs`)**:
+  - Expanded `SOLVER_MANAGED_FLAGS` (`--spec-type`, `--spec-draft-n-max`, `-ot`, `--override-tensor`, `--moe-cache-mib`, `--moe-cache-cpu-share`, `-c`, `--ctx-size`, `-np`, `--parallel`, `--mmproj`, `--no-mmproj-offload`, `--host`, `--port`) with arity-aware `--flag value` and `--flag=value` parsing, stripping conflicting flags in `TuningConfig::apply_to_launch_args` (with `tracing::warn!`) so user `extra_args` cannot silently override solver/tuner decisions.
+  - Aligned `ProfileKey` lookup in `Supervisor::acquire` and `bench` to use `final_plan.ctx_size` (matching Auto-Tuner when context is trimmed), added backward-compatible `parallel: u32` (default `1`) and `draft_model_fingerprint: Option<String>`, and unified trimmed case-insensitive normalization across `ProfileKey::build`, `as_id()`, and `is_compatible_with()`.
+- **Fast Buffered GGUF Parser, OOM DoS Guards, MTP `nextn` & Dense `-ngl` Math (`src/gguf.rs`, `src/discovery/local.rs`, `src/solver.rs`, `src/tuner/types.rs`)**:
+  - Replaced unbuffered `BufReader::seek(SeekFrom::Current)` loops with `GgufReader` (in-buffer `consume()` + fast inline `skip_string`, `fill_buf()` for small skips, and `seek_relative()` for large skips), reducing 30 GiB GGUF header parse time from `~4258 ms` to `~4–6 ms`.
+  - Added strict upper bounds against OOM DoS: `MAX_BLOCK_COUNT = 2048`, `MAX_SHARDS = 512`, `MAX_KV_COUNT = 1_000_000`, `MAX_TENSOR_COUNT = 200_000`, and remaining-byte checks prior to metadata string allocations.
+  - Eliminated UTF-8 boundary panics in `parse_split_filename` / `shard_digit_width` / local scanner helpers, and canonicalized secondary shard paths (`*-00002-of-*`) to shard 1 in `GgufModelInfo::parse`.
+  - Fixed MTP `nextn` layer classification so MTP blocks (`blk.<N>` such as `blk.40`) go to `mtp_bytes` without misclassifying the last regular layer (`blk.39`) or inflating `total_layers` / KV layer counts.
+  - Fixed Dense `-ngl` off-by-one in `TuningConfig::build_plan` (including accurate GPU KV/recurrent recalculation) and zeroed GPU VRAM weight/KV/compute charges for `PartialLayers` when `fit_ngl == 0` so pure CPU candidates are not falsely pruned.
+- **CLI & Regression Suite (`src/main.rs`, `tests/stage12_audit_p0.rs`)**:
+  - Added `--model <id>` support to `dry-run` (applying per-model profile overrides and reporting `extra_args` conflict status).
+  - Added 10 targeted P0 regression tests in `tests/stage12_audit_p0.rs`.
+
+### Русский (v0.9.2)
+
+#### Исправлено
+- **Безопасность системного трея Windows (`src/tray.rs`)**: состояние окна переведено на `Rc<RefCell<TrayState>>` (с обнулением `GWLP_USERDATA` до освобождения в `WM_DESTROY`), устранены реэнтерабельные UB/UAF вокруг `TrackPopupMenu()` и `DestroyWindow` (переход на асинхронный `PostMessageW(WM_TRAY_QUIT)` и `try_borrow_tray_mut()` в `WM_TIMER`), тело `wnd_proc` защищено `catch_unwind` с безопасным `NIM_DELETE`, а `TrayHandle` получил атомарный `HwndSlot`.
+- **Надёжность `Supervisor` и завершения работы (`src/supervisor/process.rs`, `src/main.rs`)**: `wait_for_drain` стал прерываемым при `force_unload`, `Game Lock`, экстренном `Auto-Yield` и `shutdown`; graceful shutdown HTTP-сервера ограничен 5-секундным таймаутом с гарантированным вызовом `supervisor.shutdown()`; добавлена автоматическая детекция упавшего в фоне `llama-server` (`Child::try_wait()`) с переводом `Ready` → `Idle` и перезапуском при следующем запросе.
+- **Конфликты `extra_args` и согласование `ProfileKey` (`src/tuner/`, `src/storage/`, `src/supervisor/process.rs`, `src/main.rs`)**: расширен `SOLVER_MANAGED_FLAGS` и добавлена санитизация конфликтующих флагов с учётом арности и `--flag=value` (с `tracing::warn!`); поиск профиля переведён на фактический `final_plan.ctx_size`, добавлены обратно совместимые поля `parallel` и `draft_model_fingerprint`, а нормализация регистра унифицирована между `ProfileKey::build`, `as_id()` и `is_compatible_with()`.
+- **Быстрый GGUF-парсер, защита от OOM DoS, MTP `nextn` и Dense `-ngl` (`src/gguf.rs`, `src/discovery/local.rs`, `src/solver.rs`, `src/tuner/types.rs`)**: буферизованный `GgufReader` ускорил парсинг 30 GiB GGUF с `~4258 мс` до `~4–6 мс`; добавлены лимиты `MAX_BLOCK_COUNT`, `MAX_SHARDS`, `MAX_KV_COUNT`, `MAX_TENSOR_COUNT` и проверки длины строк до аллокации; убраны UTF-8 паники на именах файлов и добавлен резолв 1-го шарда; исправлена классификация MTP `nextn` (`40` рабочих слоёв + `blk.40` без завышения KV); устранён off-by-one для Dense `-ngl` и обнулён GPU VRAM при `PartialLayers` с `fit_ngl == 0`.
+- **CLI и тесты (`src/main.rs`, `tests/stage12_audit_p0.rs`)**: добавлен флаг `--model <id>` в `dry-run` (с отображением предупреждений `extra_args`) и 10 регрессионных тестов по P0-фиксам.
+
 ## [0.9.1] - 2026-12-24
 
 ### Fixed

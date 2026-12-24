@@ -51,10 +51,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Parse a .gguf model (or directory), inspect VRAM, and print the optimal llama-server command.
+    /// Parse a .gguf model (or directory, or configured `--model` ID), inspect VRAM, and print the optimal llama-server command.
     DryRun {
         /// Path to a .gguf file (single or any shard of a split set) or a directory containing .gguf files.
-        path: PathBuf,
+        #[arg(required_unless_present = "model")]
+        path: Option<PathBuf>,
+
+        /// Model ID from config.toml (or scan_dirs) to dry-run with its per-model profile overrides.
+        #[arg(long, conflicts_with = "path")]
+        model: Option<String>,
 
         /// Override NVML GPU index.
         #[arg(long)]
@@ -756,6 +761,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::DryRun {
             path,
+            model: model_id_arg,
             gpu,
             mock_vram_mb,
             total_vram_mb,
@@ -769,6 +775,26 @@ async fn main() -> Result<()> {
             llama_server,
             kv,
         } => {
+            let mut matched_profile: Option<vram_orchestrator::config::ModelProfile> = None;
+            let resolved_path = if let Some(ref mid) = model_id_arg {
+                let models = resolve_cli_models(&cfg, &NvmlProvider).await?;
+                let prof = models
+                    .into_iter()
+                    .find(|m| m.id == *mid)
+                    .with_context(|| {
+                        format!("model '{mid}' not found in configuration or scan_dirs")
+                    })?;
+                prof.apply_to_solver(&mut cfg.solver);
+                if let Ok((_, bin_path)) = cfg.resolve_backend(prof.backend.as_deref()) {
+                    cfg.server.llama_server_path = bin_path;
+                }
+                let p = prof.path.clone();
+                matched_profile = Some(prof);
+                p
+            } else {
+                path.expect("clap requires path or --model")
+            };
+
             if let Some(g) = gpu {
                 cfg.solver.gpu_index = Some(g);
             }
@@ -795,16 +821,31 @@ async fn main() -> Result<()> {
                 cfg.solver.kv_cache_preferences.insert(0, preferred);
             }
 
-            let model = GgufModelInfo::parse(&path)?;
-            let draft_info = draft
+            let effective_draft = draft.or_else(|| {
+                matched_profile
+                    .as_ref()
+                    .and_then(|p| p.draft_path.clone())
+            });
+            let effective_mmproj = mmproj.or_else(|| {
+                matched_profile
+                    .as_ref()
+                    .and_then(|p| p.mmproj_path.clone())
+            });
+            let effective_mmproj_cpu = mmproj_offload_cpu
+                || matched_profile
+                    .as_ref()
+                    .is_some_and(|p| p.mmproj_offload_cpu);
+
+            let model = GgufModelInfo::parse(&resolved_path)?;
+            let draft_info = effective_draft
                 .as_deref()
                 .map(GgufModelInfo::parse)
                 .transpose()?;
-            let mmproj_spec = match mmproj {
+            let mmproj_spec = match effective_mmproj {
                 Some(mp) => Some(MmprojSpec {
                     bytes: estimate_mmproj_bytes(&mp)?,
                     path: mp,
-                    offload_cpu: mmproj_offload_cpu,
+                    offload_cpu: effective_mmproj_cpu,
                 }),
                 None => None,
             };
@@ -1053,6 +1094,19 @@ async fn main() -> Result<()> {
                 fmt_mib_signed(m.headroom_after_load_bytes)
             );
 
+            let extra_args_warnings = matched_profile
+                .as_ref()
+                .map(|p| detect_extra_args_conflicts(&p.extra_args))
+                .unwrap_or_default();
+            if !extra_args_warnings.is_empty() {
+                println!(
+                    "  extra_args warn:  conflicts stripped ({})",
+                    extra_args_warnings.join(", ")
+                );
+            } else if matched_profile.is_some() {
+                println!("  extra_args warn:  none");
+            }
+
             if !res.warnings.is_empty() {
                 println!("\n=== WARNINGS ===");
                 for w in &res.warnings {
@@ -1060,8 +1114,17 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let cmd_args = if let Some(ref prof) = matched_profile {
+                let (filtered, _) =
+                    vram_orchestrator::tuner::strip_conflicting_extra_args(&prof.extra_args);
+                let mut combined = res.args.clone();
+                combined.extend(filtered);
+                combined
+            } else {
+                res.args.clone()
+            };
             println!("\n=== COMMAND ===");
-            println!("  {}", format_command(&cfg.server.llama_server_path, &res.args));
+            println!("  {}", format_command(&cfg.server.llama_server_path, &cmd_args));
         }
 
         Commands::Serve {
@@ -1186,37 +1249,58 @@ async fn main() -> Result<()> {
 
             info!("OpenAI-compatible proxy listening on http://{bind_addr}");
 
-            let mut shutdown_wait_rx = shutdown_rx;
+            let mut shutdown_wait_rx = shutdown_rx.clone();
+            let mut shutdown_deadline_rx = shutdown_rx;
             let supervisor_shutdown = Arc::clone(&supervisor);
-            axum::serve(
+            let serve_fut = axum::serve(
                 listener,
                 app.into_make_service_with_connect_info::<SocketAddr>(),
             )
-                .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = wait_for_shutdown_signal() => {
-                            info!("shutdown signal received, stopping proxy, idle watcher, and Auto-Yield");
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = wait_for_shutdown_signal() => {
+                        info!("shutdown signal received, stopping proxy, idle watcher, and Auto-Yield");
+                        supervisor_shutdown.request_shutdown();
+                        let _ = shutdown_tx.send(true);
+                    }
+                    res = shutdown_wait_rx.changed() => {
+                        if res.is_ok() && *shutdown_wait_rx.borrow() {
+                            info!("shutdown requested by system tray");
                             supervisor_shutdown.request_shutdown();
-                            let _ = shutdown_tx.send(true);
                         }
-                        res = shutdown_wait_rx.changed() => {
-                            if res.is_ok() && *shutdown_wait_rx.borrow() {
-                                info!("shutdown requested by system tray");
-                                supervisor_shutdown.request_shutdown();
+                    }
+                }
+            });
+
+            // Bound graceful HTTP drain to 5s after shutdown is triggered so hung SSE clients
+            // can never prevent `supervisor.shutdown()` from terminating `llama-server` and freeing VRAM.
+            let serve_res = tokio::select! {
+                res = serve_fut => Some(res),
+                _ = async move {
+                    if !*shutdown_deadline_rx.borrow() {
+                        while shutdown_deadline_rx.changed().await.is_ok() {
+                            if *shutdown_deadline_rx.borrow() {
+                                break;
                             }
                         }
                     }
-                })
-                .await
-                .context("HTTP server failed")?;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                } => {
+                    warn!("HTTP server graceful shutdown timed out after 5s (hanging SSE clients?); forcing shutdown");
+                    None
+                }
+            };
+            if let Some(res) = serve_res {
+                res.context("HTTP server failed")?;
+            }
 
             if let Some(h) = tray_handle.as_mut() {
                 h.shutdown();
             }
-            let _ = idle_task.await;
-            let _ = yield_task.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), idle_task).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), yield_task).await;
             if let Some(t) = preload_task {
-                let _ = t.await;
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
             }
             supervisor.shutdown().await;
             info!("orchestrator exited cleanly");
@@ -1352,12 +1436,7 @@ async fn main() -> Result<()> {
                 &solver_cfg,
             );
             let port = pick_free_local_port()?;
-            let mut args = plan.args.clone();
-            args.push("--host".to_string());
-            args.push("127.0.0.1".to_string());
-            args.push("--port".to_string());
-            args.push(port.to_string());
-            args.extend(profile.extra_args.iter().cloned());
+            let args = TuningConfig::apply_to_launch_args(&plan, port, &profile.extra_args);
 
             let predicted_vram_mb = plan.memory.total_projected_bytes as f64 / MIB as f64;
             let environment = BenchmarkEnvironment {

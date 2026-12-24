@@ -198,10 +198,11 @@ See [`config.example.toml`](config.example.toml) for a fully commented template.
 
 Global option: `--config <path>`
 
-### `dry-run <path>`
-Parses a `.gguf` file (or folder), queries NVML and host RAM/CPU telemetry, prints the memory breakdown (including `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, and `host_offload_bytes` vs `available_ram_bytes`), and outputs the exact `llama-server` command.
+### `dry-run <path>` / `dry-run --model <id>`
+Parses a `.gguf` file (or folder, or a configured model ID via `--model <id>`), queries NVML and host RAM/CPU telemetry, prints the memory breakdown (including `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, `extra_args` conflict status, and `host_offload_bytes` vs `available_ram_bytes`), and outputs the exact `llama-server` command.
 
 Useful flags:
+- `--model <id>` — resolve a model profile from `config.toml` (or `scan_dirs`), apply its overrides, and check `extra_args` for solver-managed flag conflicts
 - `--gpu <index>` — override GPU index
 - `--mock-vram-mb <mb>` (alias `--vram-mb`) / `--total-vram-mb <mb>` — simulate VRAM without NVML
 - `--reclaimable-vram-mb <mb>` — simulate VRAM freed by unloading a current model
@@ -518,10 +519,11 @@ Copy-Item config.example.toml config.toml
 
 Глобальный флаг: `--config <path>`
 
-### `dry-run <path>`
-Парсит `.gguf` файл (или папку), опрашивает NVML и телеметрию RAM/CPU хоста, выводит раскладку памяти (включая `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, `host_offload_bytes` vs `available_ram_bytes`) и готовую команду `llama-server`.
+### `dry-run <path>` / `dry-run --model <id>`
+Парсит `.gguf` файл (или папку, либо модель из конфига через `--model <id>`), опрашивает NVML и телеметрию RAM/CPU хоста, выводит раскладку памяти (включая `MTP / nextn`, `gpu_moe_layers` / `total_moe_layers`, `gpu_moe_bytes` / `cpu_moe_bytes`, `moe_cache_mib`, `mtp_enabled`, `threads` / `threads_batch`, статус конфликтов `extra_args`, `host_offload_bytes` vs `available_ram_bytes`) и готовую команду `llama-server`.
 
 Основные флаги:
+- `--model <id>` — выбрать модель по ID из `config.toml` (или `scan_dirs`), применить её настройки и проверить `extra_args` на конфликты с солвером
 - `--gpu <index>` — индекс видеокарты
 - `--mock-vram-mb <mb>` (алиас `--vram-mb`) / `--total-vram-mb <mb>` — симуляция VRAM без NVML
 - `--reclaimable-vram-mb <mb>` — учёт VRAM, освобождаемой при выгрузке текущей модели
