@@ -1,11 +1,13 @@
-//! 2-phase coordinate search-space generator over `solver.rs` for Dense and MoE models.
+//! 2-phase tier-aware coordinate search-space generator over `solver.rs` for Dense and MoE models.
 
 use std::collections::HashSet;
 
 use crate::config::{KvCacheType, MoeStrategy, SolverConfig};
 use crate::gguf::GgufModelInfo;
+use crate::hardware::VramTier;
 use crate::host::HostInfo;
 use crate::solver::{compute_auto_threads, kv_cache_bytes, MmprojSpec, OffloadStrategy, MIB};
+use crate::tuner::tier_policy::{detect_windows_wddm, TierTuningPolicy};
 use crate::tuner::types::{bytes_to_mb, CandidatePhase, CandidatePlan, TuningBudget, TuningConfig};
 use crate::vram::VramInfo;
 
@@ -28,7 +30,7 @@ impl Default for BackendCapabilities {
 }
 
 /// Evaluates a candidate [`TuningConfig`] via `solver.rs` and returns a [`CandidatePlan`]
-/// annotated with predicted VRAM/RAM and safety status.
+/// annotated with predicted VRAM/RAM, host-RAM swap risk, and safety status.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_candidate(
     index: usize,
@@ -45,6 +47,15 @@ pub fn evaluate_candidate(
     let plan = tuning.build_plan(model, draft, mmproj, vram, host, base_cfg);
     let predicted_vram_mb = bytes_to_mb(plan.memory.total_projected_bytes);
     let predicted_ram_offload_mb = bytes_to_mb(plan.host_offload_bytes);
+
+    let tier = VramTier::from_vram_bytes(vram.total_bytes);
+    let policy = TierTuningPolicy::for_tier(
+        tier,
+        detect_windows_wddm(),
+        host.total_ram_bytes / MIB,
+    );
+    let free_ram_mb = bytes_to_mb(host.available_ram_bytes);
+    let high_ram_pressure = policy.is_high_ram_pressure(predicted_ram_offload_mb, free_ram_mb);
 
     let mut safe_memory = true;
     let mut prune_reason = None;
@@ -68,10 +79,12 @@ pub fn evaluate_candidate(
         predicted_ram_offload_mb,
         safe_memory,
         prune_reason,
+        high_ram_pressure,
+        prediction: None,
     }
 }
 
-/// Generates Candidate #0 (Baseline) + Phase 1 coarse memory/offload candidates.
+/// Generates Candidate #0 (Baseline) + Phase 1 coarse memory/offload candidates using [`TierTuningPolicy`].
 #[allow(clippy::too_many_arguments)]
 pub fn generate_phase1_candidates(
     model: &GgufModelInfo,
@@ -84,6 +97,13 @@ pub fn generate_phase1_candidates(
     budget: TuningBudget,
     seen: &mut HashSet<TuningConfig>,
 ) -> Vec<CandidatePlan> {
+    let tier = VramTier::from_vram_bytes(vram.total_bytes);
+    let policy = TierTuningPolicy::for_tier(
+        tier,
+        detect_windows_wddm(),
+        host.total_ram_bytes / MIB,
+    );
+
     let base_plan =
         crate::solver::solve_with_options(model, draft, mmproj, vram, host, base_cfg);
     let baseline = TuningConfig::from_solve_result(&base_plan, base_cfg, host);
@@ -134,8 +154,34 @@ pub fn generate_phase1_candidates(
         let base_moe = base_plan.gpu_moe_layers;
         let cpu_moe = total_moe.saturating_sub(base_moe);
 
-        // 1. gpu_moe_layers around baseline (±1..2; upward only when headroom > safety_margin_mb).
-        let mut offsets: Vec<i32> = vec![-1, -2];
+        // Optional early q4_0 KV prioritization on Entry 4 GB.
+        let try_moe_q4_kv = |out: &mut Vec<CandidatePlan>, seen: &mut HashSet<TuningConfig>| {
+            if baseline.kv_cache_k != KvCacheType::Q4_0 && caps.supports_fa {
+                let mut q4_cfg = base_cfg.clone();
+                q4_cfg.kv_cache_preferences = vec![KvCacheType::Q4_0];
+                let q4_plan =
+                    crate::solver::solve_with_options(model, draft, mmproj, vram, host, &q4_cfg);
+                let frees_layer = q4_plan.gpu_moe_layers > base_moe;
+                let compare_kv_anyway =
+                    policy.compare_moekv_q8_vs_q4 && q4_plan.gpu_moe_layers >= base_moe;
+                if frees_layer || compare_kv_anyway {
+                    let c = TuningConfig::from_solve_result(&q4_plan, &q4_cfg, host);
+                    push_if_new(
+                        out,
+                        seen,
+                        format!("kv=q4_0/q4_0 (gpu_moe={})", q4_plan.gpu_moe_layers),
+                        c,
+                    );
+                }
+            }
+        };
+
+        if policy.prioritize_q4_kv {
+            try_moe_q4_kv(&mut out, seen);
+        }
+
+        // 1. gpu_moe_layers around baseline using tier policy (e.g. -1/-2 on 10–12 GB).
+        let mut offsets: Vec<i32> = policy.moe_layer_offsets.clone();
         if has_extra_vram_headroom {
             offsets.insert(0, 1);
             if matches!(budget, TuningBudget::Deep) {
@@ -190,27 +236,29 @@ pub fn generate_phase1_candidates(
             }
         }
 
-        // 3. KV quantization q8_0 vs q4_0 (only if q4_0 frees >= 1 extra MoE layer on GPU).
-        if baseline.kv_cache_k != KvCacheType::Q4_0 && caps.supports_fa {
-            let mut q4_cfg = base_cfg.clone();
-            q4_cfg.kv_cache_preferences = vec![KvCacheType::Q4_0];
-            let q4_plan =
-                crate::solver::solve_with_options(model, draft, mmproj, vram, host, &q4_cfg);
-            if q4_plan.gpu_moe_layers > base_moe {
-                let c = TuningConfig::from_solve_result(&q4_plan, &q4_cfg, host);
-                push_if_new(
-                    &mut out,
-                    seen,
-                    format!("kv=q4_0/q4_0 (gpu_moe={})", q4_plan.gpu_moe_layers),
-                    c,
-                );
+        // 3. KV quantization q8_0 vs q4_0 (if not already prioritized above).
+        if !policy.prioritize_q4_kv {
+            try_moe_q4_kv(&mut out, seen);
+        }
+
+        // 4. High-end focus: f16 KV check when headroom permits.
+        if policy.focus_mtp_and_all_gpu && baseline.kv_cache_k != KvCacheType::F16 {
+            let f16_kv =
+                kv_cache_bytes(model, KvCacheType::F16, base_plan.ctx_size, base_plan.parallel);
+            let extra = f16_kv.saturating_sub(base_plan.memory.kv_cache_bytes);
+            if (extra as i64) <= base_plan.memory.headroom_after_load_bytes {
+                let mut c = baseline.clone();
+                c.kv_cache_k = KvCacheType::F16;
+                c.kv_cache_v = KvCacheType::F16;
+                push_if_new(&mut out, seen, "kv=f16/f16".to_string(), c);
             }
         }
 
-        // 4. MTP speculative decoding (only if all experts on GPU, or Deep with generous headroom).
+        // 5. MTP speculative decoding.
         if caps.supports_mtp {
-            let allow_mtp_trial =
-                cpu_moe == 0 || (matches!(budget, TuningBudget::Deep) && has_extra_vram_headroom);
+            let allow_mtp_trial = cpu_moe == 0
+                || policy.focus_mtp_and_all_gpu
+                || (matches!(budget, TuningBudget::Deep) && has_extra_vram_headroom);
             if allow_mtp_trial {
                 let mut c = baseline.clone();
                 c.enable_mtp = !baseline.enable_mtp;
@@ -224,30 +272,71 @@ pub fn generate_phase1_candidates(
         }
     } else {
         // Dense model Phase 1 search space.
+        let try_dense_q4_kv = |out: &mut Vec<CandidatePlan>, seen: &mut HashSet<TuningConfig>| {
+            if baseline.kv_cache_k != KvCacheType::Q4_0 && caps.supports_fa {
+                let mut q4_cfg = base_cfg.clone();
+                q4_cfg.kv_cache_preferences = vec![KvCacheType::Q4_0];
+                let q4_plan =
+                    crate::solver::solve_with_options(model, draft, mmproj, vram, host, &q4_cfg);
+                if q4_plan.ngl > base_plan.ngl || policy.prioritize_q4_kv {
+                    let c = TuningConfig::from_solve_result(&q4_plan, &q4_cfg, host);
+                    push_if_new(
+                        out,
+                        seen,
+                        format!("kv=q4_0/q4_0 (ngl={})", q4_plan.ngl),
+                        c,
+                    );
+                }
+            }
+        };
+
+        // On Entry 4 GB, prioritize q4_0/q4_0 KV before layer-offset probes.
+        if policy.prioritize_q4_kv {
+            try_dense_q4_kv(&mut out, seen);
+        }
+
         if let OffloadStrategy::PartialLayers {
             gpu_layers,
             total_layers,
         } = base_plan.strategy
         {
             let mut targets = Vec::new();
-            if gpu_layers >= 2 {
-                targets.push(gpu_layers - 2);
+            for &delta in &policy.dense_ngl_offsets {
+                if delta > 0 {
+                    if has_extra_vram_headroom && gpu_layers < total_layers {
+                        let next_ngl =
+                            (i64::from(gpu_layers) + i64::from(delta)).clamp(0, i64::from(total_layers + 1))
+                                as u32;
+                        if next_ngl != gpu_layers {
+                            targets.push((next_ngl, format!("ngl={next_ngl}")));
+                        }
+                    }
+                } else {
+                    let next_ngl = i64::from(gpu_layers) + i64::from(delta);
+                    if next_ngl >= 0 && (next_ngl as u32) != gpu_layers {
+                        let n = next_ngl as u32;
+                        targets.push((n, format!("ngl={n}")));
+                    }
+                }
             }
-            if has_extra_vram_headroom && gpu_layers < total_layers {
-                // Respect fit_ngl + 1 output-layer offset convention from v0.4.1.
-                targets.push((gpu_layers + 1).min(total_layers + 1));
+
+            // Test pure CPU-only (`ngl = 0`) when GPU layer ratio is below the tier's PCIe break-even floor.
+            if policy.should_probe_cpu_only(gpu_layers, total_layers) {
+                targets.push((0, "ngl=0 (cpu-only)".to_string()));
             }
-            for ngl in targets {
+
+            for (ngl, label) in targets {
                 let mut c = baseline.clone();
                 c.gpu_layers = Some(ngl);
-                push_if_new(&mut out, seen, format!("ngl={ngl}"), c);
+                push_if_new(&mut out, seen, label, c);
             }
         }
 
         // KV cache alternatives.
         let kv_cur = baseline.kv_cache_k;
         if kv_cur != KvCacheType::F16 {
-            let f16_kv = kv_cache_bytes(model, KvCacheType::F16, base_plan.ctx_size, base_plan.parallel);
+            let f16_kv =
+                kv_cache_bytes(model, KvCacheType::F16, base_plan.ctx_size, base_plan.parallel);
             let cur_kv = base_plan.memory.kv_cache_bytes;
             let extra = f16_kv.saturating_sub(cur_kv);
             if (extra as i64) <= base_plan.memory.headroom_after_load_bytes {
@@ -257,15 +346,8 @@ pub fn generate_phase1_candidates(
                 push_if_new(&mut out, seen, "kv=f16/f16".to_string(), c);
             }
         }
-        if kv_cur != KvCacheType::Q4_0 && caps.supports_fa {
-            let mut q4_cfg = base_cfg.clone();
-            q4_cfg.kv_cache_preferences = vec![KvCacheType::Q4_0];
-            let q4_plan =
-                crate::solver::solve_with_options(model, draft, mmproj, vram, host, &q4_cfg);
-            if q4_plan.ngl > base_plan.ngl {
-                let c = TuningConfig::from_solve_result(&q4_plan, &q4_cfg, host);
-                push_if_new(&mut out, seen, format!("kv=q4_0/q4_0 (ngl={})", q4_plan.ngl), c);
-            }
+        if !policy.prioritize_q4_kv {
+            try_dense_q4_kv(&mut out, seen);
         }
 
         // Flash Attention toggle (Deep always, Quick only for AllGpu or older GPUs CC < 8.0).
@@ -290,7 +372,7 @@ pub fn generate_phase1_candidates(
     out
 }
 
-/// Generates Phase 2 fine-tuning candidates (threads & batch size) around the Phase 1 winner.
+/// Generates Phase 2 fine-tuning candidates (threads & tier-aware batch sizes) around the Phase 1 winner.
 #[allow(clippy::too_many_arguments)]
 pub fn generate_phase2_candidates(
     phase1_winner: &TuningConfig,
@@ -304,6 +386,13 @@ pub fn generate_phase2_candidates(
     budget: TuningBudget,
     seen: &mut HashSet<TuningConfig>,
 ) -> Vec<CandidatePlan> {
+    let tier = VramTier::from_vram_bytes(vram.total_bytes);
+    let policy = TierTuningPolicy::for_tier(
+        tier,
+        detect_windows_wddm(),
+        host.total_ram_bytes / MIB,
+    );
+
     let mut out = Vec::new();
     let phys = host.physical_cores.max(1);
     let (auto_t, auto_tb) = compute_auto_threads(host);
@@ -316,8 +405,17 @@ pub fn generate_phase2_candidates(
     ];
 
     let batch_points: Vec<u32> = match budget {
-        TuningBudget::Quick => vec![256, 1024],
-        TuningBudget::Deep => vec![256, 512, 1024],
+        TuningBudget::Quick => {
+            if policy.batch_candidates.len() >= 3 {
+                vec![
+                    policy.batch_candidates[0],
+                    policy.batch_candidates[policy.batch_candidates.len() - 1],
+                ]
+            } else {
+                policy.batch_candidates.clone()
+            }
+        }
+        TuningBudget::Deep => policy.batch_candidates.clone(),
     };
 
     let mut next_idx = start_index;

@@ -6,6 +6,7 @@ use crate::benchmark::BenchmarkResult;
 use crate::config::{EnableMtpMode, FlashAttnMode, KvCacheType, MoeStrategy, SolverConfig};
 use crate::gguf::GgufModelInfo;
 use crate::host::HostInfo;
+use crate::performance::PerformancePrediction;
 use crate::solver::{
     build_blk_ot_rule, kv_cache_bytes, solve_with_options, MmprojSpec, OffloadStrategy,
     SolveResult, MIB, MOE_FULL_GPU_NGL,
@@ -518,6 +519,7 @@ pub enum TrialStatus {
     Ok,
     PrunedUnsafeMemory,
     PrunedWatermark,
+    PrunedByModel,
     PrunedUnpromisingBranch,
     Failed,
     Cancelled,
@@ -529,6 +531,7 @@ impl std::fmt::Display for TrialStatus {
             Self::Ok => "OK",
             Self::PrunedUnsafeMemory => "PRUNED(mem)",
             Self::PrunedWatermark => "PRUNED(oom)",
+            Self::PrunedByModel => "PRUNED(model)",
             Self::PrunedUnpromisingBranch => "PRUNED(slow)",
             Self::Failed => "FAILED",
             Self::Cancelled => "CANCELLED",
@@ -546,7 +549,16 @@ pub enum CandidatePhase {
     Phase2Fine,
 }
 
-/// Planned candidate with predicted VRAM/RAM footprint.
+/// Summary of `PerformanceModel` accuracy across evaluated benchmark trials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PredictionAccuracySummary {
+    pub evaluated_trials: usize,
+    pub decode_mape_pct: f64,
+    pub prefill_mape_pct: f64,
+    pub vram_mae_mb: Option<f64>,
+}
+
+/// Planned candidate with predicted VRAM/RAM footprint and optional model forecast.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidatePlan {
     pub index: usize,
@@ -557,6 +569,10 @@ pub struct CandidatePlan {
     pub predicted_ram_offload_mb: f64,
     pub safe_memory: bool,
     pub prune_reason: Option<String>,
+    #[serde(default)]
+    pub high_ram_pressure: bool,
+    #[serde(default)]
+    pub prediction: Option<PerformancePrediction>,
 }
 
 /// Recorded result for one optimization candidate.
@@ -572,6 +588,12 @@ pub struct TrialRecord {
     pub predicted_vram_mb: f64,
     pub score: Option<f64>,
     pub benchmark: Option<BenchmarkResult>,
+    #[serde(default)]
+    pub prediction: Option<PerformancePrediction>,
+    #[serde(default)]
+    pub decode_error_pct: Option<f64>,
+    #[serde(default)]
+    pub prefill_error_pct: Option<f64>,
 }
 
 /// Full report returned by [`crate::tuner::AutoTuner::optimize`].
@@ -590,8 +612,43 @@ pub struct OptimizationResult {
     pub baseline_prefill_tps: Option<f64>,
     pub decode_speedup_pct: Option<f64>,
     pub prefill_speedup_pct: Option<f64>,
+    #[serde(default)]
+    pub prediction_accuracy: Option<PredictionAccuracySummary>,
     pub trials: Vec<TrialRecord>,
     pub planned_candidates: Vec<CandidatePlan>,
+}
+
+/// CLI flags managed by `solver.rs` and `AutoTuner` that conflict if passed in `extra_args`.
+const SOLVER_MANAGED_FLAGS: &[&str] = &[
+    "-t",
+    "--threads",
+    "-tb",
+    "--threads-batch",
+    "-b",
+    "--batch-size",
+    "-ub",
+    "--ubatch-size",
+    "-ngl",
+    "--n-gpu-layers",
+    "-ctk",
+    "--cache-type-k",
+    "-ctv",
+    "--cache-type-v",
+    "-fa",
+    "--flash-attn",
+];
+
+/// Detects `extra_args` flags that override parameters managed by `solver.rs` / `AutoTuner`.
+pub fn detect_extra_args_conflicts(extra_args: &[String]) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    for raw in extra_args {
+        let token = raw.trim();
+        let flag = token.split('=').next().unwrap_or(token);
+        if SOLVER_MANAGED_FLAGS.contains(&flag) && !conflicts.iter().any(|c| c == flag) {
+            conflicts.push(flag.to_string());
+        }
+    }
+    conflicts
 }
 
 pub fn bytes_to_mb(bytes: u64) -> f64 {

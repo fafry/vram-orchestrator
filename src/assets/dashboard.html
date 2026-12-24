@@ -1515,6 +1515,16 @@
           el("vram-used").textContent = fmtMiB(used);
 
           const gpuBadges = [`<span class="badge mono">GPU #${escapeHtml(gpu.index)}</span>`];
+          const tierMap = {
+            cpu_only: "CPU-only",
+            entry_4gb: "4 GB",
+            budget_6_to_8gb: "6–8 GB",
+            mid_range_10_to_12gb: "10–12 GB",
+            high_end_16_plus_gb: "16+ GB",
+          };
+          if (gpu.vram_tier && tierMap[gpu.vram_tier]) {
+            gpuBadges.push(`<span class="badge accent mono">Tier: ${escapeHtml(tierMap[gpu.vram_tier])}</span>`);
+          }
           if (gpu.driver_version) {
             gpuBadges.push(`<span class="badge mono">Driver ${escapeHtml(gpu.driver_version)}</span>`);
           }
@@ -1630,6 +1640,20 @@
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.25);font-size:12px;">
                   <span class="mono" style="color:#6ee7b7;">Tuned: ${Number(ts.decode_tps).toFixed(1)} tok/s decode · ${escapeHtml(spd)}</span>
                   <button class="btn btn-danger-outline btn-sm" type="button" data-action="reset-profile" data-model="${escapeHtml(m.id)}" style="padding:2px 8px;font-size:11px;" ${busyAction ? "disabled" : ""}>Reset</button>
+                </div>
+              `;
+            } else if (m.prediction) {
+              const pr = m.prediction;
+              const confLabel = pr.confidence_level
+                ? String(pr.confidence_level).charAt(0).toUpperCase() + String(pr.confidence_level).slice(1)
+                : "Low";
+              const runs = Number(pr.supporting_samples || 0);
+              const oomWarn = Number(pr.oom_risk || 0) >= 0.5
+                ? ` <span class="badge amber" style="margin-left:4px;">OOM risk ${Math.round(pr.oom_risk * 100)}%</span>`
+                : "";
+              tunedMetaHtml = `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(124,58,237,0.08);border:1px solid rgba(124,58,237,0.25);font-size:12px;">
+                  <span class="mono" style="color:#c4b5fd;">Est: ~${Number(pr.decode_tps).toFixed(1)} tok/s decode · conf: ${escapeHtml(confLabel)} (${runs} runs)</span>${oomWarn}
                 </div>
               `;
             }

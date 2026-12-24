@@ -28,8 +28,11 @@ use tracing::{debug, error, info, warn};
 use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
 use crate::doctor::probe_backend_binary;
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{HardwareProfile, VramTier};
 use crate::host::{HostTelemetry, RealHostTelemetry};
+use crate::performance::{
+    ConfidenceLevel, PerformanceModel, PerformancePrediction, PredictionMethod,
+};
 use crate::solver::{
     compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
 };
@@ -133,6 +136,7 @@ pub struct AdminGpuStatus {
     pub total_mb: f64,
     pub used_mb: f64,
     pub free_mb: f64,
+    pub vram_tier: VramTier,
     pub driver_version: Option<String>,
     pub temperature_c: Option<u32>,
     pub processes: Vec<AdminGpuProcess>,
@@ -159,6 +163,43 @@ pub struct AdminTunedSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AdminModelPrediction {
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub vram_mb: f64,
+    pub oom_risk: f64,
+    pub confidence: f64,
+    pub confidence_level: ConfidenceLevel,
+    pub method: PredictionMethod,
+    pub supporting_samples: usize,
+}
+
+impl From<&PerformancePrediction> for AdminModelPrediction {
+    fn from(p: &PerformancePrediction) -> Self {
+        Self {
+            decode_tps: p.predicted_decode_tps,
+            prefill_tps: p.predicted_prefill_tps,
+            vram_mb: p.predicted_vram_mb,
+            oom_risk: p.oom_risk,
+            confidence: p.confidence,
+            confidence_level: p.confidence_level,
+            method: p.method,
+            supporting_samples: p.supporting_samples,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminPredictResponse {
+    pub model_id: String,
+    pub gpu_name: Option<String>,
+    pub vram_tier: VramTier,
+    pub strategy: String,
+    pub context_size: u32,
+    pub prediction: PerformancePrediction,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminModelInfo {
     pub id: String,
     pub backend: String,
@@ -167,6 +208,7 @@ pub struct AdminModelInfo {
     pub file_size_gb: Option<f64>,
     pub tuned: bool,
     pub tuned_summary: Option<AdminTunedSummary>,
+    pub prediction: Option<AdminModelPrediction>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1189,6 +1231,8 @@ pub struct Supervisor {
     cached_driver_version: Option<String>,
     cached_backend_versions: BTreeMap<String, Option<String>>,
     cached_models_info: Vec<AdminModelInfo>,
+    cached_model_meta: StdRwLock<BTreeMap<String, (GgufModelInfo, u64)>>,
+    cached_predictions: StdRwLock<BTreeMap<String, (usize, AdminModelPrediction)>>,
     models: BTreeMap<String, ModelProfile>,
     presets: Vec<PresetProfile>,
     vram: Arc<dyn VramProvider>,
@@ -1300,6 +1344,8 @@ impl Supervisor {
             cached_driver_version,
             cached_backend_versions,
             cached_models_info,
+            cached_model_meta: StdRwLock::new(BTreeMap::new()),
+            cached_predictions: StdRwLock::new(BTreeMap::new()),
             models: map,
             presets,
             vram,
@@ -1345,6 +1391,144 @@ impl Supervisor {
     /// Returns a handle to the supervisor's [`ProfileStore`].
     pub fn profile_store(&self) -> &ProfileStore {
         &self.profile_store
+    }
+
+    /// Computes a full [`PerformancePrediction`] for `model_id` without blocking Tokio workers,
+    /// caching GGUF metadata and the lightweight prediction summary for `GET /admin/status`.
+    pub async fn predict_model_async(
+        &self,
+        model_id: &str,
+    ) -> Result<AdminPredictResponse, SupervisorError> {
+        let Some(profile) = self.models.get(model_id).cloned() else {
+            return Err(SupervisorError::ModelNotFound(model_id.to_string()));
+        };
+
+        let cached_meta = self
+            .cached_model_meta
+            .read()
+            .ok()
+            .and_then(|g| g.get(model_id).cloned());
+
+        let (model_info, file_size_bytes) = match cached_meta {
+            Some(pair) => pair,
+            None => {
+                let loader = Arc::clone(&self.metadata_loader);
+                let path = profile.path.clone();
+                let mid = model_id.to_string();
+                let loaded = tokio::task::spawn_blocking(move || {
+                    let info = loader.load(&path)?;
+                    let sz = total_shard_file_bytes(&info);
+                    Ok::<_, anyhow::Error>((info, sz))
+                })
+                .await
+                .map_err(|e| SupervisorError::MetadataError {
+                    model_id: model_id.to_string(),
+                    reason: format!("metadata task panicked: {e}"),
+                })?
+                .map_err(|e| SupervisorError::MetadataError {
+                    model_id: mid,
+                    reason: format!("{e:#}"),
+                })?;
+
+                if let Ok(mut guard) = self.cached_model_meta.write() {
+                    guard.insert(model_id.to_string(), loaded.clone());
+                }
+                loaded
+            }
+        };
+
+        let mut solver_cfg = self.config.solver.clone();
+        profile.apply_to_solver(&mut solver_cfg);
+        let active_preset_id = self.active_preset_id();
+        if active_preset_id != "default" {
+            if let Some(preset) = self.presets.iter().find(|p| p.id == active_preset_id) {
+                preset.apply_to_solver(&mut solver_cfg);
+            }
+        }
+
+        let vram = Arc::clone(&self.vram);
+        let gpu_idx = solver_cfg.gpu_index;
+        let history = self.profile_store.history_snapshot();
+        let history_len = history.len();
+        let model_id_owned = model_id.to_string();
+
+        let resp = tokio::task::spawn_blocking(move || {
+            let hw = HardwareProfile::collect(vram.as_ref(), &RealHostTelemetry, gpu_idx);
+            let host_info = RealHostTelemetry.query_host();
+            let vram_info = hw
+                .selected_gpu()
+                .map(|g| VramInfo {
+                    index: g.index,
+                    vendor: g.vendor.clone(),
+                    name: g.name.clone(),
+                    total_bytes: g.total_bytes,
+                    free_bytes: g.free_bytes,
+                    used_bytes: g.used_bytes,
+                    compute_capability: g.compute_capability,
+                    source: g.source.clone(),
+                })
+                .unwrap_or_else(|| VramInfo {
+                    index: 0,
+                    vendor: "CPU".to_string(),
+                    name: "No NVIDIA GPU (CPU fallback)".to_string(),
+                    total_bytes: 0,
+                    free_bytes: 0,
+                    used_bytes: 0,
+                    compute_capability: None,
+                    source: "cpu_fallback".to_string(),
+                });
+            let plan =
+                solve_with_options(&model_info, None, None, &vram_info, &host_info, &solver_cfg);
+            let tuning = TuningConfig::from_solve_result(&plan, &solver_cfg, &host_info);
+            let pred = PerformanceModel::new().predict(
+                &hw,
+                &model_info,
+                &model_id_owned,
+                file_size_bytes,
+                &tuning,
+                &plan,
+                &history,
+            );
+            AdminPredictResponse {
+                model_id: model_id_owned,
+                gpu_name: hw.selected_gpu().map(|g| g.name.clone()),
+                vram_tier: hw.primary_vram_tier(),
+                strategy: format!("{:?}", plan.strategy),
+                context_size: plan.ctx_size,
+                prediction: pred,
+            }
+        })
+        .await
+        .map_err(|e| SupervisorError::MetadataError {
+            model_id: model_id.to_string(),
+            reason: format!("predict task panicked: {e}"),
+        })?;
+
+        if let Ok(mut guard) = self.cached_predictions.write() {
+            guard.insert(
+                model_id.to_string(),
+                (history_len, AdminModelPrediction::from(&resp.prediction)),
+            );
+        }
+
+        Ok(resp)
+    }
+
+    /// Spawns a non-blocking background warmup that populates cached predictions for `GET /admin/status`
+    /// without re-reading GGUF files on subsequent 2.5-second polls.
+    pub fn spawn_prediction_warmup(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let sup = Arc::clone(self);
+        let model_ids: Vec<String> = self.models.keys().cloned().collect();
+        tokio::spawn(async move {
+            for id in model_ids {
+                if sup.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(err) = sup.predict_model_async(&id).await {
+                    debug!(model = %id, error = %err, "background prediction warmup skipped");
+                }
+            }
+        })
     }
 
     /// Lists all saved profiles annotated with compatibility against the current hardware/backend.
@@ -2121,12 +2305,14 @@ impl Supervisor {
                         }
                     })
                     .collect();
+                let vram_tier = VramTier::from_vram_bytes(info.total_bytes);
                 AdminGpuStatus {
                     index: info.index,
                     name: info.name,
                     total_mb: info.total_bytes as f64 / MIB as f64,
                     used_mb: info.used_bytes as f64 / MIB as f64,
                     free_mb: info.free_bytes as f64 / MIB as f64,
+                    vram_tier,
                     driver_version,
                     temperature_c,
                     processes: procs,
@@ -2157,6 +2343,7 @@ impl Supervisor {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
 
+        let cached_preds = self.cached_predictions.read().ok();
         let models: Vec<AdminModelInfo> = self
             .cached_models_info
             .iter()
@@ -2173,9 +2360,17 @@ impl Supervisor {
                         updated_at: best.updated_at_utc.to_rfc3339(),
                     });
                 }
+                if let Some(pred) = cached_preds
+                    .as_ref()
+                    .and_then(|g| g.get(&m.id))
+                    .map(|(_, p)| p.clone())
+                {
+                    item.prediction = Some(pred);
+                }
                 item
             })
             .collect();
+        drop(cached_preds);
 
         AdminStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -3206,6 +3401,7 @@ fn build_model_info(config: &AppConfig, m: &ModelProfile) -> AdminModelInfo {
         file_size_gb: compute_model_file_size_gb(&m.path),
         tuned: false,
         tuned_summary: None,
+        prediction: None,
     }
 }
 

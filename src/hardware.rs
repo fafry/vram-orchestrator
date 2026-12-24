@@ -75,6 +75,80 @@ pub struct BackendProfile {
     pub detail: Option<String>,
 }
 
+/// GPU VRAM capacity tier used for tier-aware tuning policies and performance priors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VramTier {
+    #[default]
+    #[serde(rename = "cpu_only")]
+    CpuOnly,
+    #[serde(rename = "entry_4gb")]
+    Entry4Gb,
+    #[serde(rename = "budget_6_to_8gb")]
+    Budget6To8Gb,
+    #[serde(rename = "mid_range_10_to_12gb")]
+    MidRange10To12Gb,
+    #[serde(rename = "high_end_16_plus_gb")]
+    HighEnd16PlusGb,
+}
+
+impl VramTier {
+    /// Classifies a GPU by its total VRAM in MiB.
+    pub fn from_vram_mb(total_vram_mb: u64) -> Self {
+        match total_vram_mb {
+            0 => Self::CpuOnly,
+            1..=4608 => Self::Entry4Gb,
+            4609..=8704 => Self::Budget6To8Gb,
+            8705..=12800 => Self::MidRange10To12Gb,
+            _ => Self::HighEnd16PlusGb,
+        }
+    }
+
+    /// Classifies a GPU by its total VRAM in bytes.
+    pub fn from_vram_bytes(total_vram_bytes: u64) -> Self {
+        Self::from_vram_mb(total_vram_bytes / MIB)
+    }
+
+    /// Human-readable short label for UI and CLI output.
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::CpuOnly => "CPU-only",
+            Self::Entry4Gb => "4 GB",
+            Self::Budget6To8Gb => "6–8 GB",
+            Self::MidRange10To12Gb => "10–12 GB",
+            Self::HighEnd16PlusGb => "16+ GB",
+        }
+    }
+
+    /// Canonical `snake_case` identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuOnly => "cpu_only",
+            Self::Entry4Gb => "entry_4gb",
+            Self::Budget6To8Gb => "budget_6_to_8gb",
+            Self::MidRange10To12Gb => "mid_range_10_to_12gb",
+            Self::HighEnd16PlusGb => "high_end_16_plus_gb",
+        }
+    }
+
+    /// Ordinal rank used for hardware tier distance in similarity matching.
+    pub fn ordinal(self) -> i32 {
+        match self {
+            Self::CpuOnly => 0,
+            Self::Entry4Gb => 1,
+            Self::Budget6To8Gb => 2,
+            Self::MidRange10To12Gb => 3,
+            Self::HighEnd16PlusGb => 4,
+        }
+    }
+}
+
+impl std::fmt::Display for VramTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Detected GPU capabilities and live memory state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpuProfile {
@@ -84,6 +158,8 @@ pub struct GpuProfile {
     pub total_bytes: u64,
     pub used_bytes: u64,
     pub free_bytes: u64,
+    #[serde(default)]
+    pub vram_tier: VramTier,
     /// Detected CUDA Compute Capability `(major, minor)`, or `None` if unavailable.
     pub compute_capability: Option<(i32, i32)>,
     /// Detected driver version string, or `None` if unavailable.
@@ -177,6 +253,7 @@ impl HardwareProfile {
                     total_bytes: g.total_bytes,
                     used_bytes: g.used_bytes,
                     free_bytes: g.free_bytes,
+                    vram_tier: VramTier::from_vram_bytes(g.total_bytes),
                     compute_capability: g.compute_capability,
                     driver_version: driver_version.clone(),
                     temperature_c,
@@ -261,6 +338,13 @@ impl HardwareProfile {
             .iter()
             .find(|g| g.selected)
             .or_else(|| self.gpus.first())
+    }
+
+    /// Returns the [`VramTier`] of the selected primary GPU, or [`VramTier::CpuOnly`].
+    pub fn primary_vram_tier(&self) -> VramTier {
+        self.selected_gpu()
+            .map(|g| g.vram_tier)
+            .unwrap_or(VramTier::CpuOnly)
     }
 
     pub fn has_backend(&self, kind: BackendKind) -> bool {

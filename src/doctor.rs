@@ -12,10 +12,11 @@ use serde::Serialize;
 
 use crate::config::{is_loopback_host, AppConfig};
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
-use crate::hardware::HardwareProfile;
+use crate::hardware::{HardwareProfile, VramTier};
 use crate::host::HostTelemetry;
 use crate::solver::{compute_auto_threads, solve_with_options, MmprojSpec, MIB};
 use crate::supervisor::{AutoYieldEvaluator, ProcessInspector};
+use crate::tuner::detect_extra_args_conflicts;
 use crate::vram::{VramInfo, VramProvider};
 
 const CHECKED_FLAGS: &[&str] = &[
@@ -46,6 +47,7 @@ pub struct DoctorGpuItem {
     pub total_mb: f64,
     pub used_mb: f64,
     pub free_mb: f64,
+    pub vram_tier: VramTier,
     pub compute_capability: Option<(i32, i32)>,
     pub selected: bool,
 }
@@ -65,6 +67,7 @@ pub struct DoctorGpuSection {
     pub driver_version: Option<String>,
     pub selected_gpu_index: Option<u32>,
     pub selection_mode: String,
+    pub vram_tier: VramTier,
     pub gpus: Vec<DoctorGpuItem>,
     pub active_processes: Vec<DoctorGpuProcess>,
 }
@@ -119,6 +122,8 @@ pub struct DoctorModelReport {
     pub mmproj_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmproj_exists: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args_conflicts: Vec<String>,
     pub dry_run: Option<DoctorDryRunSummary>,
     pub error: Option<String>,
 }
@@ -268,6 +273,7 @@ pub fn collect_doctor_report(
                 total_mb: g.total_bytes as f64 / MIB as f64,
                 used_mb: g.used_bytes as f64 / MIB as f64,
                 free_mb: g.free_bytes as f64 / MIB as f64,
+                vram_tier: g.vram_tier,
                 compute_capability: g.compute_capability,
                 selected: g.selected,
             })
@@ -295,6 +301,7 @@ pub fn collect_doctor_report(
                 driver_version,
                 selected_gpu_index: Some(selected),
                 selection_mode,
+                vram_tier: hardware.primary_vram_tier(),
                 gpus: items,
                 active_processes: procs,
             },
@@ -308,6 +315,7 @@ pub fn collect_doctor_report(
                 driver_version: None,
                 selected_gpu_index: None,
                 selection_mode,
+                vram_tier: VramTier::CpuOnly,
                 gpus: Vec::new(),
                 active_processes: Vec::new(),
             },
@@ -394,6 +402,14 @@ pub fn collect_doctor_report(
                 mmproj_path_str.as_deref().unwrap_or("")
             ));
         }
+        let extra_args_conflicts = detect_extra_args_conflicts(&m.extra_args);
+        if !extra_args_conflicts.is_empty() {
+            config_warnings.push(format!(
+                "model '{}' extra_args contains solver-managed flag(s): {} (may override solver/Auto-Tuner choices)",
+                m.id,
+                extra_args_conflicts.join(", ")
+            ));
+        }
         let exists = m.path.exists();
         if !exists {
             model_reports.push(DoctorModelReport {
@@ -403,6 +419,7 @@ pub fn collect_doctor_report(
                 exists: false,
                 mmproj_path: mmproj_path_str,
                 mmproj_exists,
+                extra_args_conflicts,
                 dry_run: None,
                 error: Some("model file not found on disk".to_string()),
             });
@@ -451,6 +468,7 @@ pub fn collect_doctor_report(
                     exists: true,
                     mmproj_path: mmproj_path_str,
                     mmproj_exists,
+                    extra_args_conflicts,
                     dry_run,
                     error: None,
                 });
@@ -463,6 +481,7 @@ pub fn collect_doctor_report(
                     exists: true,
                     mmproj_path: mmproj_path_str,
                     mmproj_exists,
+                    extra_args_conflicts,
                     dry_run: None,
                     error: Some(format!("failed to parse GGUF: {e:#}")),
                 });
@@ -546,6 +565,11 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
                 .map(|i| i.to_string())
                 .unwrap_or_else(|| "none".into()),
             report.gpu.selection_mode
+        ));
+        lines.push(format!(
+            "  VRAM Tier:        {} ({})",
+            report.gpu.vram_tier.as_str(),
+            report.gpu.vram_tier.display_label()
         ));
         for g in &report.gpu.gpus {
             let mark = if g.selected { " [selected]" } else { "" };
@@ -664,6 +688,12 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
         ));
         if let (Some(mp), Some(mp_ok)) = (&m.mmproj_path, m.mmproj_exists) {
             lines.push(format!("      mmproj (exists: {mp_ok}) -> {mp}"));
+        }
+        if !m.extra_args_conflicts.is_empty() {
+            lines.push(format!(
+                "      WARNING: extra_args conflicts with solver/tuner flags: {}",
+                m.extra_args_conflicts.join(", ")
+            ));
         }
         if let Some(d) = &m.dry_run {
             let mm_info = if d.mmproj_enabled {

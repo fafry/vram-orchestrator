@@ -378,6 +378,15 @@ async fn profile_store_atomic_overwrite_future_schema_compat_and_history_cap() {
             startup_time_ms: Some(1000.0),
             background_load_warning: false,
             score: Some(1.0),
+            vram_tier: None,
+            total_vram_mb: None,
+            total_ram_mb: None,
+            logical_cores: None,
+            is_windows_wddm: None,
+            features: None,
+            predicted_decode_tps: None,
+            predicted_prefill_tps: None,
+            prediction_confidence: None,
         });
     }
     assert_eq!(store.benchmark_history().len(), MAX_BENCHMARK_HISTORY);
@@ -590,6 +599,7 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
             max_trials: 10,
             apply: true,
             dry_plan: false,
+            model_prune: true,
             check_auto_yield: false,
             cancel_rx: rx1,
         })
@@ -616,6 +626,7 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
             max_trials: 10,
             apply: true,
             dry_plan: false,
+            model_prune: true,
             check_auto_yield: false,
             cancel_rx: rx2,
         })
@@ -678,6 +689,7 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
             max_trials: 6,
             apply: false,
             dry_plan: false,
+            model_prune: true,
             check_auto_yield: false,
             cancel_rx: rx3,
         })
@@ -744,6 +756,7 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
             max_trials: 6,
             apply: false,
             dry_plan: false,
+            model_prune: true,
             check_auto_yield: false,
             cancel_rx: rxq,
         })
@@ -815,6 +828,7 @@ async fn autotuner_goal_selection_oom_watermark_and_cancel_history_preservation(
             max_trials: 6,
             apply: true,
             dry_plan: false,
+            model_prune: true,
             check_auto_yield: false,
             cancel_rx,
         })

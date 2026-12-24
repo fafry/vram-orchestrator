@@ -61,6 +61,7 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
         .route("/admin/profiles", get(admin_profiles_handler))
         .route("/admin/profiles/reset", post(admin_profiles_reset_handler))
+        .route("/admin/predict", get(admin_predict_handler))
         .route("/admin/lock", post(admin_lock_handler))
         .route("/admin/unlock", post(admin_unlock_handler))
         .route("/admin/preset", post(admin_preset_handler))
@@ -208,6 +209,12 @@ struct CalibrationResetQuery {
 
 #[derive(Debug, Default, Deserialize)]
 struct ProfileResetQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PredictQuery {
     #[serde(default)]
     model: Option<String>,
 }
@@ -427,6 +434,32 @@ async fn admin_profiles_handler(State(state): State<ProxyState>) -> Json<serde_j
     Json(json!({
         "profiles": profiles,
     }))
+}
+
+async fn admin_predict_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<PredictQuery>,
+) -> Response {
+    let Some(model_id) = query
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing required query parameter 'model'".to_string(),
+        );
+    };
+
+    match state.supervisor.predict_model_async(model_id).await {
+        Ok(report) => Json(
+            serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})),
+        )
+        .into_response(),
+        Err(err) => map_supervisor_error(err),
+    }
 }
 
 async fn admin_profiles_reset_handler(

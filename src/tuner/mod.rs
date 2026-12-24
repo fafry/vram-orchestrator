@@ -2,6 +2,7 @@
 
 pub mod engine;
 pub mod search_space;
+pub mod tier_policy;
 pub mod types;
 
 pub use engine::{AutoTuner, OptimizeRequest};
@@ -9,7 +10,8 @@ pub use search_space::{
     generate_phase1_candidates, generate_phase2_candidates, phase1_trial_cap,
     plan_dry_candidates, BackendCapabilities,
 };
+pub use tier_policy::{detect_windows_wddm, TierTuningPolicy};
 pub use types::{
-    CandidatePhase, CandidatePlan, KvQuant, OptimizationResult, TrialRecord, TrialStatus,
-    TuningBudget, TuningConfig, TuningGoal,
+    detect_extra_args_conflicts, CandidatePhase, CandidatePlan, KvQuant, OptimizationResult,
+    PredictionAccuracySummary, TrialRecord, TrialStatus, TuningBudget, TuningConfig, TuningGoal,
 };

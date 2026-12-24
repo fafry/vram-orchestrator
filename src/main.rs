@@ -17,6 +17,7 @@ use vram_orchestrator::doctor::{collect_doctor_report, format_doctor_text, probe
 use vram_orchestrator::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use vram_orchestrator::hardware::HardwareProfile;
 use vram_orchestrator::host::{HostTelemetry, RealHostTelemetry};
+use vram_orchestrator::performance::{PerformanceModel, PerformancePrediction};
 use vram_orchestrator::proxy::{build_router, ProxyState};
 use vram_orchestrator::solver::{format_command, solve_with_options, MmprojSpec, OffloadStrategy, MIB};
 use vram_orchestrator::storage::{resolve_profile_store_path, total_shard_file_bytes, ProfileStore};
@@ -25,8 +26,8 @@ use vram_orchestrator::supervisor::{
 };
 use vram_orchestrator::tray::{TrayConfigRuntime, TrayHandle};
 use vram_orchestrator::tuner::{
-    AutoTuner, BackendCapabilities, OptimizationResult, OptimizeRequest, TrialStatus,
-    TuningBudget, TuningGoal,
+    detect_extra_args_conflicts, AutoTuner, BackendCapabilities, OptimizationResult,
+    OptimizeRequest, TrialStatus, TuningBudget, TuningConfig, TuningGoal,
 };
 use vram_orchestrator::vram::{select_gpu_index, MockVramProvider, NvmlProvider, VramInfo, VramProvider};
 
@@ -196,11 +197,34 @@ enum Commands {
         #[arg(long)]
         dry_plan: bool,
 
+        /// Disable high-confidence Model-Guided Pruning during optimization.
+        #[arg(long)]
+        no_model_prune: bool,
+
         /// Override Profile Store JSON path (defaults to `[tuner] profile_store_path`).
         #[arg(long)]
         store: Option<PathBuf>,
 
         /// Output serialized OptimizationResult as pure JSON to stdout (logs go to stderr).
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Predict TPS, corrected peak VRAM, OOM risk, and confidence for a model using Performance Model.
+    Predict {
+        /// Model ID from config.toml (or models_dir discovery).
+        #[arg(long)]
+        model: String,
+
+        /// Optional preset ID to overlay onto solver configuration.
+        #[arg(long)]
+        preset: Option<String>,
+
+        /// Override Profile Store JSON path (defaults to `[tuner] profile_store_path`).
+        #[arg(long)]
+        store: Option<PathBuf>,
+
+        /// Output prediction report as pure JSON to stdout (logs go to stderr).
         #[arg(long)]
         json: bool,
     },
@@ -407,33 +431,73 @@ fn parse_tuning_goal(s: &str) -> Result<TuningGoal> {
     }
 }
 
-fn format_optimize_table(res: &OptimizationResult) -> String {
+fn format_optimize_table(
+    res: &OptimizationResult,
+    vram_tier: Option<vram_orchestrator::hardware::VramTier>,
+    extra_args_conflicts: &[String],
+) -> String {
     let mut lines = Vec::new();
+    let tier_suffix = vram_tier
+        .map(|t| format!(", tier={} ({})", t.as_str(), t.display_label()))
+        .unwrap_or_default();
     lines.push(format!(
-        "=== vram-orchestrator optimize (model={}, budget={:?}, goal={:?}) ===",
+        "=== vram-orchestrator optimize (model={}, budget={:?}, goal={:?}{tier_suffix}) ===",
         res.model_id, res.budget, res.goal
     ));
+    if !extra_args_conflicts.is_empty() {
+        lines.push(format!(
+            "  WARNING: extra_args conflicts with solver/tuner flags: {}",
+            extra_args_conflicts.join(", ")
+        ));
+    }
 
     if res.dry_plan {
         lines.push("\n[Dry Plan Candidates]".to_string());
         lines.push(format!(
-            "  {:<4} {:<14} {:<34} {:>10} {:>12}  {}",
-            "#", "Phase", "Label", "Pred VRAM", "RAM Offload", "Safety"
+            "  {:<4} {:<13} {:<28} {:>9} {:>10} {:>10} {:>9} {:>9}  {}",
+            "#", "Phase", "Label", "Pred VRAM", "Pred Dec", "Pred Pre", "Conf", "OOM Risk", "Safety / Hints"
         ));
         for c in &res.planned_candidates {
             let phase = format!("{:?}", c.phase);
+            let (pred_d, pred_p, conf_s, oom_s, model_hint) = match &c.prediction {
+                Some(p) => {
+                    let hint = if c.phase != vram_orchestrator::tuner::CandidatePhase::Baseline
+                        && p.confidence >= 0.70
+                        && p.oom_risk >= 0.75
+                    {
+                        " [LIKELY MODEL PRUNE: OOM]"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!("{:.1}", p.predicted_decode_tps),
+                        format!("{:.1}", p.predicted_prefill_tps),
+                        format!("{:.0}% {}", p.confidence * 100.0, p.confidence_level),
+                        format!("{:.0}%", p.oom_risk * 100.0),
+                        hint,
+                    )
+                }
+                None => ("—".into(), "—".into(), "—".into(), "—".into(), ""),
+            };
+            let ram_flag = if c.high_ram_pressure { " [HIGH RAM]" } else { "" };
             let safety = if c.safe_memory {
-                "SAFE".to_string()
+                format!("SAFE{ram_flag}{model_hint}")
             } else {
-                format!("PRUNE: {}", c.prune_reason.as_deref().unwrap_or("unsafe"))
+                format!(
+                    "PRUNE: {}{ram_flag}{model_hint}",
+                    c.prune_reason.as_deref().unwrap_or("unsafe")
+                )
             };
             lines.push(format!(
-                "  {:<4} {:<14} {:<34} {:>8.0} M {:>10.0} M  {}",
+                "  {:<4} {:<13} {:<28} {:>7.0} M {:>10} {:>10} {:>9} {:>9}  {}",
                 format!("#{}", c.index),
                 phase,
                 c.label,
                 c.predicted_vram_mb,
-                c.predicted_ram_offload_mb,
+                pred_d,
+                pred_p,
+                conf_s,
+                oom_s,
                 safety
             ));
         }
@@ -503,6 +567,7 @@ fn format_optimize_table(res: &OptimizationResult) -> String {
             t.status,
             TrialStatus::PrunedUnsafeMemory
                 | TrialStatus::PrunedWatermark
+                | TrialStatus::PrunedByModel
                 | TrialStatus::Failed
                 | TrialStatus::Cancelled
         ) {
@@ -510,6 +575,18 @@ fn format_optimize_table(res: &OptimizationResult) -> String {
                 lines.push(format!("       └─ {d}"));
             }
         }
+    }
+
+    if let Some(acc) = &res.prediction_accuracy {
+        lines.push("\n[Prediction vs Actual]".to_string());
+        let vram_mae = acc
+            .vram_mae_mb
+            .map(|v| format!("{v:.1} MiB"))
+            .unwrap_or_else(|| "N/A".to_string());
+        lines.push(format!(
+            "  Evaluated trials: {} | Decode MAPE: {:.1}% | Prefill MAPE: {:.1}% | VRAM MAE: {}",
+            acc.evaluated_trials, acc.decode_mape_pct, acc.prefill_mape_pct, vram_mae
+        ));
     }
 
     lines.push(String::new());
@@ -564,6 +641,7 @@ async fn main() -> Result<()> {
         | Commands::Doctor { .. }
         | Commands::Bench { .. }
         | Commands::Optimize { .. }
+        | Commands::Predict { .. }
         | Commands::Profiles { .. } => "warn",
         Commands::Serve { .. } => "info",
     };
@@ -572,6 +650,7 @@ async fn main() -> Result<()> {
         Commands::Bench { .. }
             | Commands::Doctor { .. }
             | Commands::Optimize { .. }
+            | Commands::Predict { .. }
             | Commands::Profiles { .. }
     );
     let env_filter =
@@ -1003,6 +1082,7 @@ async fn main() -> Result<()> {
             let idle_task = supervisor.spawn_idle_watcher(shutdown_rx.clone());
             let yield_task = supervisor.spawn_auto_yield_watcher(shutdown_rx.clone());
             let preload_task = supervisor.spawn_preload_task(shutdown_rx.clone());
+            supervisor.spawn_prediction_warmup();
 
             let mut tray_handle = if tray_enabled {
                 let effective_log_file = log_file
@@ -1299,6 +1379,7 @@ async fn main() -> Result<()> {
             apply: _,
             no_apply,
             dry_plan,
+            no_model_prune,
             store,
             json,
         } => {
@@ -1415,6 +1496,8 @@ async fn main() -> Result<()> {
                 profile_store,
             )?;
 
+            let extra_args_conflicts = detect_extra_args_conflicts(&profile.extra_args);
+            let hw_tier = hw.primary_vram_tier();
             let result = tuner
                 .optimize(OptimizeRequest {
                     model_id: profile.id,
@@ -1437,6 +1520,7 @@ async fn main() -> Result<()> {
                     max_trials: max_trials_val,
                     apply: apply_winner,
                     dry_plan,
+                    model_prune: !no_model_prune,
                     check_auto_yield: cfg.auto_yield.enabled,
                     cancel_rx,
                 })
@@ -1446,7 +1530,179 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
-                println!("{}", format_optimize_table(&result));
+                println!(
+                    "{}",
+                    format_optimize_table(&result, Some(hw_tier), &extra_args_conflicts)
+                );
+            }
+        }
+
+        Commands::Predict {
+            model,
+            preset,
+            store,
+            json,
+        } => {
+            let models = cfg.resolved_models()?;
+            let profile = models
+                .into_iter()
+                .find(|m| m.id == model)
+                .with_context(|| format!("model '{model}' not found in configuration"))?;
+
+            let mut solver_cfg = cfg.solver.clone();
+            profile.apply_to_solver(&mut solver_cfg);
+            if let Some(preset_id) = &preset {
+                let norm = preset_id.trim().to_ascii_lowercase();
+                if norm != "default" {
+                    let presets = cfg.resolved_presets();
+                    let found = presets
+                        .iter()
+                        .find(|p| p.id == norm)
+                        .with_context(|| format!("preset '{preset_id}' not found in configuration"))?;
+                    found.apply_to_solver(&mut solver_cfg);
+                }
+            }
+
+            let config_dir = cli.config.as_deref().and_then(|p| p.parent());
+            let store_path = store.unwrap_or_else(|| {
+                resolve_profile_store_path(&cfg.tuner.profile_store_path, config_dir)
+            });
+
+            let model_path = profile.path.clone();
+            let draft_path = profile.draft_path.clone();
+            let mmproj_path = profile.mmproj_path.clone();
+            let mmproj_offload_cpu = profile.mmproj_offload_cpu;
+            let gpu_index_cfg = solver_cfg.gpu_index;
+            let model_id = profile.id.clone();
+
+            let (hw, strategy_label, ctx_size, pred, extra_conflicts): (
+                HardwareProfile,
+                String,
+                u32,
+                PerformancePrediction,
+                Vec<String>,
+            ) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let hw = HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_index_cfg);
+                let host_info = RealHostTelemetry.query_host();
+                let gguf_info = GgufModelInfo::parse(&model_path)?;
+                let draft_info = draft_path
+                    .as_deref()
+                    .map(GgufModelInfo::parse)
+                    .transpose()?;
+                let mmproj_spec = match mmproj_path {
+                    Some(mp) => Some(MmprojSpec {
+                        bytes: estimate_mmproj_bytes(&mp)?,
+                        path: mp,
+                        offload_cpu: mmproj_offload_cpu,
+                    }),
+                    None => None,
+                };
+                let file_size_bytes = total_shard_file_bytes(&gguf_info);
+                let vram_for_solver = hw
+                    .selected_gpu()
+                    .map(|g| VramInfo {
+                        index: g.index,
+                        vendor: g.vendor.clone(),
+                        name: g.name.clone(),
+                        total_bytes: g.total_bytes,
+                        free_bytes: g.free_bytes,
+                        used_bytes: g.used_bytes,
+                        compute_capability: g.compute_capability,
+                        source: g.source.clone(),
+                    })
+                    .unwrap_or_else(|| VramInfo {
+                        index: 0,
+                        vendor: "CPU".to_string(),
+                        name: "No NVIDIA GPU (CPU fallback)".to_string(),
+                        total_bytes: 0,
+                        free_bytes: 0,
+                        used_bytes: 0,
+                        compute_capability: None,
+                        source: "cpu_fallback".to_string(),
+                    });
+                let plan = solve_with_options(
+                    &gguf_info,
+                    draft_info.as_ref(),
+                    mmproj_spec.as_ref(),
+                    &vram_for_solver,
+                    &host_info,
+                    &solver_cfg,
+                );
+                let tuning = TuningConfig::from_solve_result(&plan, &solver_cfg, &host_info);
+                let ps = ProfileStore::load_or_default(Some(store_path));
+                let history = ps.history_snapshot();
+                let pred = PerformanceModel::new().predict(
+                    &hw,
+                    &gguf_info,
+                    &model_id,
+                    file_size_bytes,
+                    &tuning,
+                    &plan,
+                    &history,
+                );
+                let conflicts = detect_extra_args_conflicts(&profile.extra_args);
+                Ok((
+                    hw,
+                    strategy_short_label(&plan.strategy),
+                    plan.ctx_size,
+                    pred,
+                    conflicts,
+                ))
+            })
+            .await
+            .context("predict task panicked")??;
+
+            if json {
+                let payload = serde_json::json!({
+                    "model_id": profile.id,
+                    "gpu_name": hw.selected_gpu().map(|g| g.name.clone()),
+                    "vram_tier": hw.primary_vram_tier(),
+                    "strategy": strategy_label,
+                    "context_size": ctx_size,
+                    "extra_args_conflicts": extra_conflicts,
+                    "prediction": pred,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                let gpu_name = hw
+                    .selected_gpu()
+                    .map(|g| g.name.as_str())
+                    .unwrap_or("CPU-only");
+                let tier = hw.primary_vram_tier();
+                println!("=== vram-orchestrator predict ===");
+                println!("  Model:            {}", profile.id);
+                println!("  GPU / Tier:       {} | {} ({})", gpu_name, tier.as_str(), tier.display_label());
+                println!("  Strategy:         {strategy_label} (ctx={ctx_size})");
+                if !extra_conflicts.is_empty() {
+                    println!(
+                        "  WARNING:          extra_args conflicts with solver/tuner flags: {}",
+                        extra_conflicts.join(", ")
+                    );
+                }
+                println!("\n[Prediction]");
+                println!("  Decode:           {:.2} tok/s", pred.predicted_decode_tps);
+                println!("  Prefill:          {:.2} tok/s", pred.predicted_prefill_tps);
+                println!(
+                    "  Peak VRAM:        {:.0} MiB (correction {:+.0} MiB)",
+                    pred.predicted_vram_mb, pred.vram_correction_mb
+                );
+                println!("  OOM Risk:         {:.0}%", pred.oom_risk * 100.0);
+                println!(
+                    "  Confidence:       {:.0}% ({})",
+                    pred.confidence * 100.0,
+                    pred.confidence_level
+                );
+                println!("  Method:           {}", pred.method);
+                println!(
+                    "  Support:          {} runs ({} similar hardware)",
+                    pred.supporting_samples, pred.similar_hardware_matches
+                );
+                if !pred.rationale.is_empty() {
+                    println!("\n[Rationale]");
+                    for r in &pred.rationale {
+                        println!("  - {r}");
+                    }
+                }
             }
         }
 

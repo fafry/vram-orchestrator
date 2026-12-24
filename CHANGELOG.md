@@ -2,6 +2,36 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.7.0] - 2026-12-24
+
+### Added
+- **VRAM Tier Classification & 4–12+ GB Policies (`src/hardware.rs`, `src/tuner/tier_policy.rs`, `src/solver.rs`, `src/tuner/search_space.rs`)**:
+  - Added `VramTier` (`cpu_only`, `entry_4gb`, `budget_6_to_8gb`, `mid_range_10_to_12gb`, `high_end_16_plus_gb`) with explicit `snake_case` serde names, `GpuProfile.vram_tier`, and `HardwareProfile::primary_vram_tier()`.
+  - Added `TierTuningPolicy::for_tier(tier, is_windows_wddm, total_ram_mb)` controlling `batch_candidates`, `wddm_headroom_mb`, `max_safe_vram_ratio`, Dense PCIe offload windows (`ngl = 0` CPU-only check when GPU layer ratio `< 0.20` on 4 GB / `< 0.15` on 6–8 GB), MoE `-1/-2` layer offsets, `q4_0` KV prioritization on 4 GB, and `high_ram_pressure` (`[HIGH RAM]`) swap warnings on hosts with `<= 17000 MiB` RAM.
+  - Enforced tier `wddm_headroom_mb` physical VRAM ceiling in `solver.rs` when sizing `moe_cache_mib` for `hybrid` and `dynamic_cache` strategies.
+- **Pure-Rust `Performance Model` (`src/performance/{mod.rs, features.rs, similarity.rs, regression.rs, model.rs}`)**:
+  - Zero C/BLAS/ONNX dependencies: pure `f64` math with `PerfFeatures` (`to_regression_vec() -> [f64; 10]`), weighted hardware/model/config kNN similarity, historical `OOM`/`WddmSpillover` risk estimation, and `11 × 11` weighted Ridge regression (Gaussian elimination with partial pivoting, unregularized bias).
+  - Hybrid predictor selecting `ColdStartPrior`, `HistoricalSimilarity`, or `RidgeHybrid` with VRAM residual correction clipped to `[-1500, +1500] MiB`, calibrated `confidence` (`Low` / `Medium` / `High`), and human-readable `rationale`.
+- **`ProfileStore` Schema `v1 → v2` Migration (`src/storage/schema.rs`, `src/storage/store.rs`)**:
+  - Bumped `PROFILE_STORE_SCHEMA_VERSION` to `2` with seamless `migrate_v1_to_v2` (and `v0 → v1 → v2` chain), preserving all `best_profiles` and `benchmark_history` while backfilling `vram_tier` hints.
+  - Added optional performance context fields on `StoredBenchmarkEntry` (`vram_tier`, `total_vram_mb`, `total_ram_mb`, `logical_cores`, `is_windows_wddm`, `features`, `predicted_*`, `prediction_confidence`) and `ProfileStore::history_snapshot()`.
+- **`extra_args` Conflict Detector, Auto-Tuner Integration, CLI, Admin API & Web UI**:
+  - Added `detect_extra_args_conflicts(extra_args)` warning in `doctor` and `optimize` when user flags override solver-managed options (`-t`, `--threads`, `-tb`, `--threads-batch`, `-b`, `--batch-size`, `-ub`, `--ubatch-size`, `-ngl`, `--n-gpu-layers`, `-ctk`, `--cache-type-k`, `-ctv`, `--cache-type-v`, `-fa`, `--flash-attn`).
+  - Integrated `PerformanceModel` ranking, high-confidence Model-Guided Pruning (`TrialStatus::PrunedByModel`, `--no-model-prune`, Baseline `#0` never pruned), and `PredictionAccuracySummary` (`MAPE`/`MAE`) into `AutoTuner`.
+  - Added `vram-orchestrator predict --model <id> [--preset <id>] [--store <path>] [--json]` and enriched `optimize --dry-plan` and `doctor` output.
+  - Added `gpu.vram_tier` and cached `models[].prediction` in `GET /admin/status` (zero GGUF re-reads on 2.5s polls), `GET /admin/predict?model=<id>` under `auth_middleware` + fail-closed `admin_localhost_only`, and background `spawn_prediction_warmup()` in `serve`.
+  - Added compact `Tier` badge in `GPU STATUS` and `Est: ~XX.X tok/s decode · conf: ... (N runs)` (+ OOM warning badge when `oom_risk >= 0.5`) on untuned model cards in `src/assets/dashboard.html`.
+- **Tests (`tests/stage9_performance.rs`)**: added 6 integration tests covering tier policies, `v1 → v2` migration, cold-start/similarity/Ridge/OOM risk, Model-Guided Pruning & accuracy summary, `extra_args` conflicts, and `GET /admin/predict` auth/404/status cache.
+
+### Русский (v0.7.0)
+
+#### Добавлено
+- **Классификация `VramTier` и тир-политика `4–12+ ГБ` (`src/hardware.rs`, `src/tuner/tier_policy.rs`, `src/solver.rs`, `src/tuner/search_space.rs`)**: добавлен `VramTier` (`cpu_only`, `entry_4gb`, `budget_6_to_8gb`, `mid_range_10_to_12gb`, `high_end_16_plus_gb`), `TierTuningPolicy::for_tier(...)`, проверка границы PCIe-оффлоада (`ngl = 0` на 4–8 ГБ при низкой доле GPU-слоёв), приоритет `q4_0` KV на 4 ГБ, отступы `-1/-2` слоя для MoE, потолок `wddm_headroom_mb` для `moe_cache_mib` в `hybrid`/`dynamic_cache` и предупреждение `[HIGH RAM]`.
+- **Pure-Rust `Performance Model` (`src/performance/`)**: взвешенный kNN + `11 × 11` Ridge-регрессия (`f64`, Гаусс с частичным выбором главного элемента) без C/BLAS/ONNX; режимы `ColdStartPrior` / `HistoricalSimilarity` / `RidgeHybrid`, коррекция VRAM `[-1500, +1500] MiB`, оценка `OOM risk`, `confidence` и `rationale`.
+- **Миграция `ProfileStore v1 → v2` (`src/storage/`)**: `PROFILE_STORE_SCHEMA_VERSION = 2`, бесшовная миграция `migrate_v1_to_v2` (и `v0 → v1 → v2`), опциональные поля для `PerformanceModel` и `history_snapshot()`.
+- **Интеграция в `Auto-Tuner`, CLI, `doctor`, Admin API и Web UI**: `detect_extra_args_conflicts`, ранжирование и `PrunedByModel` (`--no-model-prune`), `PredictionAccuracySummary`, подкоманда `predict`, `GET /admin/predict?model=<id>` (fail-closed `admin_localhost_only` + `api_key`), `gpu.vram_tier` и кэшированный `models[].prediction` в `/admin/status`, бейджи `Tier` и строка `Est` в `dashboard.html`.
+- **Тесты (`tests/stage9_performance.rs`)**: 6 интеграционных тестов по всем новым возможностям.
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

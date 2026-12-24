@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod gguf;
 pub mod hardware;
 pub mod host;
+pub mod performance;
 pub mod proxy;
 pub mod solver;
 pub mod storage;

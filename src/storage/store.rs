@@ -9,8 +9,8 @@ use chrono::Utc;
 use tracing::{info, warn};
 
 use crate::storage::schema::{
-    migrate_v0_to_v1, ProfileKey, ProfileStoreFile, StoredBenchmarkEntry, TunedProfile,
-    PROFILE_STORE_SCHEMA_VERSION,
+    migrate_v0_to_v1, migrate_v1_to_v2, ProfileKey, ProfileStoreFile, StoredBenchmarkEntry,
+    TunedProfile, PROFILE_STORE_SCHEMA_VERSION,
 };
 use crate::supervisor::CalibrationStore;
 
@@ -77,13 +77,33 @@ impl ProfileStore {
                         );
                         (ProfileStoreFile::default(), true)
                     } else if version == 0 {
-                        match migrate_v0_to_v1(val) {
+                        match migrate_v0_to_v1(val).and_then(|v1| {
+                            serde_json::to_value(v1)
+                                .map_err(anyhow::Error::from)
+                                .and_then(migrate_v1_to_v2)
+                        }) {
                             Ok(migrated) => {
-                                info!(path = %p.display(), "migrated profile store from v0 to v1");
+                                info!(path = %p.display(), "migrated profile store from v0 to v2");
                                 (migrated, false)
                             }
                             Err(e) => {
                                 warn!(path = %p.display(), error = %e, "failed to migrate v0 profile store; starting empty");
+                                (ProfileStoreFile::default(), false)
+                            }
+                        }
+                    } else if version == 1 {
+                        match migrate_v1_to_v2(val) {
+                            Ok(migrated) => {
+                                info!(
+                                    path = %p.display(),
+                                    profiles = migrated.best_profiles.len(),
+                                    history = migrated.benchmark_history.len(),
+                                    "migrated profile store from v1 to v2"
+                                );
+                                (migrated, false)
+                            }
+                            Err(e) => {
+                                warn!(path = %p.display(), error = %e, "failed to migrate v1 profile store; starting empty");
                                 (ProfileStoreFile::default(), false)
                             }
                         }
@@ -186,6 +206,12 @@ impl ProfileStore {
 
     /// Returns a snapshot of `benchmark_history`.
     pub fn benchmark_history(&self) -> Vec<StoredBenchmarkEntry> {
+        self.history_snapshot()
+    }
+
+    /// Returns a point-in-time clone of `benchmark_history` under a short read lock
+    /// for feeding into [`crate::performance::PerformanceModel`].
+    pub fn history_snapshot(&self) -> Vec<StoredBenchmarkEntry> {
         self.inner
             .read()
             .map(|g| g.benchmark_history.clone())

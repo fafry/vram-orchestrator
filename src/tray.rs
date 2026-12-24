@@ -869,6 +869,7 @@ mod tests {
                 total_mb: 12288.0,
                 used_mb: 2662.4,
                 free_mb: 9625.6,
+                vram_tier: crate::hardware::VramTier::MidRange10To12Gb,
                 driver_version: Some("566.03".into()),
                 temperature_c: Some(42),
                 processes: vec![],

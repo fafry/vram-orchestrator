@@ -402,6 +402,8 @@ fn total_moe_layer_count(model: &GgufModelInfo) -> u32 {
 }
 
 struct MoePlanBudget {
+    total_vram_bytes: u64,
+    total_ram_bytes: u64,
     effective_free_vram_bytes: u64,
     safety_margin_bytes: u64,
     cuda_overhead_bytes: u64,
@@ -518,9 +520,36 @@ fn build_partial_moe_plan(
     let total_moe_layers = model.moe_layer_bytes.len() as u32;
     let unindexed_moe = model.unindexed_moe_bytes();
 
+    // Tier-aware physical VRAM ceiling for `moe_cache_mib` so `hybrid` / `dynamic_cache` always
+    // preserves at least `policy.wddm_headroom_mb` from physical VRAM (prevents 99% WDDM packing).
+    let tier = crate::hardware::VramTier::from_vram_bytes(budget.total_vram_bytes);
+    let tier_policy = crate::tuner::tier_policy::TierTuningPolicy::for_tier(
+        tier,
+        crate::tuner::tier_policy::detect_windows_wddm(),
+        budget.total_ram_bytes / MIB,
+    );
+    let physical_cache_ceiling_bytes = |extra_gpu_bytes: u64| -> u64 {
+        if budget.total_vram_bytes == 0 {
+            return u64::MAX;
+        }
+        budget
+            .total_vram_bytes
+            .saturating_sub(tier_policy.wddm_headroom_mb.saturating_mul(MIB))
+            .saturating_sub(budget.cuda_overhead_bytes)
+            .saturating_sub(active_compute)
+            .saturating_sub(budget.draft_bytes)
+            .saturating_sub(budget.mmproj_vram_bytes)
+            .saturating_sub(fixed_needed)
+            .saturating_sub(active_mtp_weights)
+            .saturating_sub(extra_gpu_bytes)
+            .saturating_sub(MOE_CACHE_STAGING_BYTES)
+    };
+
     // Dynamic cache mode: put all main MoE layers on CPU, give safe VRAM remainder to --moe-cache-mib.
     if effective_strategy == MoeStrategy::DynamicCache {
-        let cache_avail = remaining.saturating_sub(MOE_CACHE_STAGING_BYTES);
+        let cache_avail = remaining
+            .saturating_sub(MOE_CACHE_STAGING_BYTES)
+            .min(physical_cache_ceiling_bytes(0));
         let auto_mib = round_down_cache_mib(cache_avail);
         let cache_mib = match cfg.moe_cache_mib {
             Some(manual) => manual.min(auto_mib),
@@ -599,7 +628,8 @@ fn build_partial_moe_plan(
 
         let cache_avail = remaining
             .saturating_sub(gpu_moe_static_bytes)
-            .saturating_sub(MOE_CACHE_STAGING_BYTES);
+            .saturating_sub(MOE_CACHE_STAGING_BYTES)
+            .min(physical_cache_ceiling_bytes(gpu_moe_static_bytes));
         let auto_mib = round_down_cache_mib(cache_avail);
         let cache_mib = match cfg.moe_cache_mib {
             Some(manual) => manual.min(auto_mib),
@@ -980,6 +1010,8 @@ pub fn solve_with_options(
                     .map(|d| estimate_draft_model_bytes(d, kv, ctx, parallel))
                     .unwrap_or(0);
                 let budget = MoePlanBudget {
+                    total_vram_bytes: vram.total_bytes,
+                    total_ram_bytes: host.total_ram_bytes,
                     effective_free_vram_bytes,
                     safety_margin_bytes,
                     cuda_overhead_bytes,
