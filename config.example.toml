@@ -112,6 +112,21 @@ profile_store_path = "vram_profiles.json"
 # Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).
 enabled = false
 
+[discovery]
+# Local directories scanned recursively for `.gguf` models (ignores `.part`, temp, and secondary shards).
+# scan_dirs = ["D:\\models"]
+# Target directory for Hugging Face downloads (defaults to the first entry of `scan_dirs`).
+# download_dir = "D:\\models"
+max_scan_depth = 3
+default_backend = "llama_cpp"
+default_ctx = 16384
+# Hugging Face endpoint URL (override for custom mirrors).
+hf_endpoint = "https://huggingface.co"
+# Name of the environment variable holding an optional Hugging Face bearer token.
+hf_token_env = "HF_TOKEN"
+# Verify SHA256 digest of downloaded LFS blobs before moving `.part` -> `.gguf`.
+verify_sha256 = true
+
 # Optional quick context/mode presets (virtual "default" = model config is always included).
 # When omitted, 3 built-in presets are provided: max_speed (16k), balanced (32k), long_ctx (64k).
 # [[presets]]

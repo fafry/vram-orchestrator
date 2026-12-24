@@ -1,5 +1,6 @@
 pub mod benchmark;
 pub mod config;
+pub mod discovery;
 pub mod doctor;
 pub mod gguf;
 pub mod hardware;

@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub tuner: TunerConfig,
     #[serde(default)]
     pub tray: TrayConfig,
+    #[serde(default)]
+    pub discovery: DiscoveryConfig,
     /// Optional quick context/mode presets. When empty, 3 built-in presets are used.
     #[serde(default)]
     pub presets: Vec<PresetProfile>,
@@ -44,6 +46,7 @@ impl Default for AppConfig {
             wddm_guard: WddmGuardConfig::default(),
             tuner: TunerConfig::default(),
             tray: TrayConfig::default(),
+            discovery: DiscoveryConfig::default(),
             presets: Vec::new(),
             models: Vec::new(),
         }
@@ -116,6 +119,103 @@ pub fn default_presets() -> Vec<PresetProfile> {
 pub struct TrayConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Optional `[discovery]` configuration for local GGUF auto-scanning,
+/// Hugging Face discovery, and resumable downloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryConfig {
+    /// Local directories scanned recursively for `.gguf` models.
+    #[serde(default)]
+    pub scan_dirs: Vec<PathBuf>,
+    /// Target directory for downloaded models (falls back to `scan_dirs[0]` if unset).
+    #[serde(default)]
+    pub download_dir: Option<PathBuf>,
+    /// Maximum recursion depth when scanning `scan_dirs` (default: 3).
+    #[serde(default = "default_max_scan_depth")]
+    pub max_scan_depth: usize,
+    /// Default backend key applied to auto-discovered models.
+    #[serde(default = "default_discovery_backend")]
+    pub default_backend: String,
+    /// Default context size applied to auto-discovered models.
+    #[serde(default = "default_discovery_ctx")]
+    pub default_ctx: u32,
+    /// Hugging Face base endpoint URL (supports custom mirrors).
+    #[serde(default = "default_hf_endpoint")]
+    pub hf_endpoint: String,
+    /// Environment variable name holding an optional Hugging Face bearer token.
+    /// Secrets are never stored in `config.toml` or returned in `/admin/status`.
+    #[serde(default = "default_hf_token_env")]
+    pub hf_token_env: String,
+    /// Verify SHA256 digest of downloaded LFS blobs before renaming `.part` -> `.gguf`.
+    #[serde(default = "default_true")]
+    pub verify_sha256: bool,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            scan_dirs: Vec::new(),
+            download_dir: None,
+            max_scan_depth: default_max_scan_depth(),
+            default_backend: default_discovery_backend(),
+            default_ctx: default_discovery_ctx(),
+            hf_endpoint: default_hf_endpoint(),
+            hf_token_env: default_hf_token_env(),
+            verify_sha256: true,
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// Returns the effective download directory (`download_dir` or first entry of `scan_dirs`).
+    pub fn effective_download_dir(&self) -> Option<PathBuf> {
+        self.download_dir
+            .clone()
+            .or_else(|| self.scan_dirs.first().cloned())
+    }
+
+    /// Reads the optional Hugging Face bearer token from the configured environment variable.
+    pub fn resolve_hf_token(&self) -> Option<String> {
+        let var_name = self.hf_token_env.trim();
+        if var_name.is_empty() {
+            return None;
+        }
+        std::env::var(var_name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns normalized `hf_endpoint` without trailing slashes.
+    pub fn normalized_hf_endpoint(&self) -> String {
+        let trimmed = self.hf_endpoint.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            default_hf_endpoint()
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+fn default_max_scan_depth() -> usize {
+    3
+}
+
+fn default_discovery_backend() -> String {
+    "llama_cpp".to_string()
+}
+
+fn default_discovery_ctx() -> u32 {
+    16384
+}
+
+fn default_hf_endpoint() -> String {
+    "https://huggingface.co".to_string()
+}
+
+fn default_hf_token_env() -> String {
+    "HF_TOKEN".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,6 +764,42 @@ impl AppConfig {
         Ok(("default".to_string(), self.server.llama_server_path.clone()))
     }
 
+    /// Returns effective local scan directories merging legacy `models_dir` and `[discovery] scan_dirs`.
+    pub fn effective_scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for d in &self.discovery.scan_dirs {
+            if !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        if let Some(legacy) = &self.models_dir {
+            if !dirs.contains(legacy) {
+                dirs.push(legacy.clone());
+            }
+        }
+        dirs
+    }
+
+    /// Returns the default backend key for auto-discovered models (prefers `discovery.default_backend`
+    /// if declared in `[backends]`, otherwise `"llama_cpp"` or the first configured backend).
+    pub fn discovery_default_backend(&self) -> String {
+        let preferred = self.discovery.default_backend.trim();
+        if !preferred.is_empty() && (self.backends.is_empty() || self.backends.contains_key(preferred)) {
+            return preferred.to_string();
+        }
+        if self.backends.contains_key("llama_cpp") {
+            return "llama_cpp".to_string();
+        }
+        if let Some((k, _)) = self.backends.iter().next() {
+            return k.clone();
+        }
+        if !preferred.is_empty() {
+            preferred.to_string()
+        } else {
+            "default".to_string()
+        }
+    }
+
     /// Returns explicit models merged with auto-discovered models from `models_dir` (if configured).
     /// Explicit entries take precedence when IDs match.
     pub fn resolved_models(&self) -> Result<Vec<ModelProfile>> {
@@ -718,8 +854,8 @@ impl AppConfig {
             }
         }
         let models = self.resolved_models()?;
-        if models.is_empty() {
-            bail!("no models configured (set [[models]] or models_dir)");
+        if models.is_empty() && self.discovery.scan_dirs.is_empty() {
+            bail!("no models configured (set [[models]], models_dir, or [discovery] scan_dirs)");
         }
         for m in &models {
             if m.id.trim().is_empty() {

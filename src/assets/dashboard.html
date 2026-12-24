@@ -999,6 +999,230 @@
       gap: 8px;
     }
 
+    /* Tabs & Discover UI */
+    .tab-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+    }
+
+    .tab-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: #ddd6fe;
+    }
+
+    .tab-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .tab-pane.hidden {
+      display: none;
+    }
+
+    .discover-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: linear-gradient(135deg, rgba(124, 58, 237, 0.12), rgba(18, 24, 38, 0.94));
+      border: 1px solid var(--accent-border);
+      border-radius: var(--radius);
+      padding: 14px 18px;
+    }
+
+    .search-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .filter-chip {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--card-inner);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+
+    .filter-chip:hover {
+      border-color: var(--accent-border);
+      color: var(--text);
+    }
+
+    .filter-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-hover);
+      color: #ddd6fe;
+    }
+
+    .repo-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .repo-card {
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      transition: border-color 0.15s ease;
+    }
+
+    .repo-card:hover {
+      border-color: var(--border-strong);
+    }
+
+    .repo-card.expanded {
+      border-color: var(--accent-border);
+    }
+
+    .repo-head {
+      padding: 12px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      cursor: pointer;
+    }
+
+    .repo-name {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+
+    .repo-desc {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .inspect-panel {
+      border-top: 1px solid var(--border);
+      padding: 12px 14px;
+      background: rgba(9, 13, 21, 0.72);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .quant-table-wrap {
+      overflow-x: auto;
+    }
+
+    .quant-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    .quant-table th {
+      text-align: left;
+      padding: 7px 8px;
+      color: var(--text-dim);
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+
+    .quant-table td {
+      padding: 8px 8px;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.55);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    .quant-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .dl-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .dl-item {
+      background: var(--card-inner);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .dl-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .mmproj-opt {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
     @media (max-width: 1080px) {
       .grid-3 {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1036,6 +1260,12 @@
           <span class="dot"></span>
           <span id="state-pill-text">CONNECTING</span>
         </span>
+        <nav class="tab-bar" role="tablist" aria-label="Dashboard sections">
+          <button class="tab-btn active" id="tab-dashboard-btn" type="button" role="tab" aria-selected="true">Dashboard</button>
+          <button class="tab-btn" id="tab-discover-btn" type="button" role="tab" aria-selected="false">
+            <span id="tab-discover-label">Discover</span>
+          </button>
+        </nav>
       </div>
       <div class="top-actions">
         <button class="btn btn-purple-outline btn-sm" id="top-lock-btn" type="button">Pause GPU / Lock</button>
@@ -1045,6 +1275,7 @@
       </div>
     </header>
 
+    <div class="tab-pane" id="pane-dashboard">
     <!-- Row 1: 3 Cards -->
     <section class="grid-3">
       <!-- GPU STATUS -->
@@ -1162,7 +1393,10 @@
     <section class="card">
       <div class="card-header">
         <h2 class="card-title">Available Models</h2>
-        <span class="badge mono" id="models-count-badge">0 models</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="btn btn-sm" id="rescan-local-btn" type="button">Rescan Local</button>
+          <span class="badge mono" id="models-count-badge">0 models</span>
+        </div>
       </div>
       <div class="models-grid" id="models-grid">
         <div class="empty-state">Waiting for telemetry...</div>
@@ -1230,6 +1464,53 @@
         </div>
       </article>
     </section>
+    </div>
+
+    <!-- DISCOVER TAB -->
+    <div class="tab-pane hidden" id="pane-discover">
+      <section class="discover-banner">
+        <div>
+          <div style="font-size:15px;font-weight:700;color:#f8fafc;">Model Discovery &amp; Hugging Face GGUF Catalog</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;" id="discover-hw-line">Detecting GPU tier and storage...</div>
+        </div>
+        <div class="badge-row" id="discover-banner-badges">
+          <span class="badge accent mono" id="discover-tier-badge">Tier: —</span>
+          <span class="badge mono" id="discover-disk-badge">Disk: —</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Search Hugging Face</h2>
+          <span class="badge mono" id="discover-source-badge">Offline Curated</span>
+        </div>
+        <form class="search-row" id="discover-search-form">
+          <input class="text-input" id="discover-search-input" type="text" style="flex:1;min-width:220px;" placeholder="Search GGUF repos (e.g. Qwen3-14B, Gemma-3, DeepSeek-R1)...">
+          <button class="btn btn-accent btn-sm" id="discover-search-btn" type="submit">Search HF</button>
+        </form>
+        <div class="chip-row" id="discover-filters">
+          <button class="filter-chip active" type="button" data-filter="recommended">Recommended for my GPU</button>
+          <button class="filter-chip" type="button" data-filter="Qwen">Qwen</button>
+          <button class="filter-chip" type="button" data-filter="Gemma">Gemma</button>
+          <button class="filter-chip" type="button" data-filter="Llama">Llama</button>
+          <button class="filter-chip" type="button" data-filter="DeepSeek">DeepSeek</button>
+          <button class="filter-chip" type="button" data-filter="Mistral">Mistral</button>
+        </div>
+        <div class="repo-list" id="discover-repo-list">
+          <div class="empty-state">Loading curated recommendations...</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Active &amp; Recent Downloads</h2>
+          <span class="badge mono" id="downloads-count-badge">0 jobs</span>
+        </div>
+        <div class="dl-list" id="downloads-list">
+          <div class="empty-state">No downloads queued yet</div>
+        </div>
+      </section>
+    </div>
 
     <footer class="footer" id="footer-text">
       vram-orchestrator · Web UI · Localhost loopback enforced
@@ -1267,6 +1548,15 @@
       let pendingLoadModel = null;
       let pendingLoadUntilMs = 0;
       let busyAction = false;
+      let currentTab = "dashboard";
+      let discoverFilter = "recommended";
+      let discoverRecommended = [];
+      let discoverSearchResults = null;
+      let discoverInspectCache = {};
+      let expandedRepo = null;
+      let prevDownloadStatuses = {};
+      let downloadsPollTimer = null;
+      let mmprojSelections = {};
 
       const el = (id) => document.getElementById(id);
 
@@ -1623,6 +1913,11 @@
             }
             badges.push(`<span class="badge mono">ctx ${escapeHtml(fmtCtx(m.desired_ctx))}</span>`);
             badges.push(`<span class="badge mono">${escapeHtml(m.backend || "default")}</span>`);
+            if (m.source === "discovered") {
+              badges.push(`<span class="badge accent" title="Auto-discovered from scan_dirs">AUTO</span>`);
+            } else {
+              badges.push(`<span class="badge" title="Configured in config.toml">CONFIG</span>`);
+            }
             if (m.mmproj_enabled) {
               badges.push(`<span class="badge accent">Vision / MMProj</span>`);
             }
@@ -1834,7 +2129,9 @@
           <span>Decay: <strong>-${escapeHtml(decayStep)} MiB / ${escapeHtml(decayRuns)} clean runs</strong></span>
         `;
 
-        // Footer
+        // Footer & Discover tab badge
+        const activeDl = status.discovery?.active_downloads || 0;
+        el("tab-discover-label").textContent = activeDl > 0 ? `Discover · ${activeDl} DL` : "Discover";
         const netLabel = sec.admin_localhost_only === false ? "Network mode" : "Localhost loopback enforced";
         el("footer-text").textContent = `vram-orchestrator v${version} · Web UI · ${netLabel}`;
       }
@@ -2082,7 +2379,452 @@
         }
       }
 
+      function switchTab(tab) {
+        currentTab = tab;
+        const isDisc = tab === "discover";
+        el("pane-dashboard").classList.toggle("hidden", isDisc);
+        el("pane-discover").classList.toggle("hidden", !isDisc);
+        el("tab-dashboard-btn").classList.toggle("active", !isDisc);
+        el("tab-dashboard-btn").setAttribute("aria-selected", String(!isDisc));
+        el("tab-discover-btn").classList.toggle("active", isDisc);
+        el("tab-discover-btn").setAttribute("aria-selected", String(isDisc));
+        if (isDisc) {
+          if (discoverRecommended.length === 0) {
+            loadRecommended();
+          }
+          fetchDownloads();
+          startDownloadsPolling();
+        } else {
+          stopDownloadsPolling();
+        }
+      }
+
+      function verdictBadgeHtml(verdict) {
+        const map = {
+          all_gpu: ["All GPU", "green"],
+          hybrid_optimal: ["Hybrid", "accent"],
+          partial_offload: ["Partial", "amber"],
+          tight_swap_risk: ["Swap Risk", "amber"],
+          too_large: ["Too Large", "red"],
+        };
+        const [label, cls] = map[verdict] || [verdict || "—", ""];
+        return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+      }
+
+      function fmtBytesSize(bytes) {
+        if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "—";
+        const gib = bytes / (1024 * 1024 * 1024);
+        if (gib >= 1) return `${gib.toFixed(2)} GiB`;
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+      }
+
+      async function triggerRescanLocal() {
+        if (busyAction) return;
+        busyAction = true;
+        const btn = el("rescan-local-btn");
+        btn.disabled = true;
+        btn.textContent = "Scanning...";
+        try {
+          const resp = await apiFetch("/admin/models/rescan", { method: "POST" });
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            toast(`Rescan failed: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          const data = await resp.json();
+          toast(`Scan complete: ${data.total_models ?? 0} total (${data.discovered_models ?? 0} auto)`, "success");
+          await fetchStatus(false);
+        } catch (err) {
+          toast(`Rescan error: ${err.message}`, "error");
+        } finally {
+          busyAction = false;
+          btn.disabled = false;
+          btn.textContent = "Rescan Local";
+        }
+      }
+
+      async function loadRecommended() {
+        try {
+          const resp = await apiFetch("/admin/discover/recommended");
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            toast(`Failed loading recommendations: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          const data = await resp.json();
+          discoverRecommended = Array.isArray(data.models) ? data.models : [];
+          el("discover-tier-badge").textContent = `Tier: ${data.vram_tier_label || data.vram_tier || "—"}`;
+          if (data.download_dir_configured) {
+            el("discover-disk-badge").textContent = `Free: ${fmtBytesSize(data.free_disk_bytes)}`;
+            el("discover-disk-badge").className = "badge green mono";
+            el("discover-hw-line").textContent = `${data.gpu_name || "CPU-only"} · ${data.scan_dirs_count || 0} scan dir(s) configured`;
+          } else {
+            el("discover-disk-badge").textContent = "download_dir unset";
+            el("discover-disk-badge").className = "badge amber mono";
+            el("discover-hw-line").textContent = `${data.gpu_name || "CPU-only"} · Add [discovery] scan_dirs / download_dir in config.toml to enable downloads`;
+          }
+          renderDiscoverRepos();
+        } catch (err) {
+          el("discover-repo-list").innerHTML = `<div class="empty-state">Error: ${escapeHtml(err.message)}</div>`;
+        }
+      }
+
+      async function searchHuggingFace(query) {
+        const q = (query || "").trim();
+        if (!q) {
+          discoverSearchResults = null;
+          el("discover-source-badge").textContent = "Offline Curated";
+          renderDiscoverRepos();
+          return;
+        }
+        el("discover-search-btn").disabled = true;
+        el("discover-search-btn").textContent = "Searching...";
+        el("discover-source-badge").textContent = "Hugging Face API";
+        try {
+          const resp = await apiFetch(`/admin/discover/search?q=${encodeURIComponent(q)}&limit=15`);
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            toast(`HF search failed: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          const data = await resp.json();
+          discoverSearchResults = Array.isArray(data.repos) ? data.repos : [];
+          renderDiscoverRepos();
+        } catch (err) {
+          toast(`Search error: ${err.message}`, "error");
+        } finally {
+          el("discover-search-btn").disabled = false;
+          el("discover-search-btn").textContent = "Search HF";
+        }
+      }
+
+      async function toggleInspectRepo(repoId) {
+        if (expandedRepo === repoId) {
+          expandedRepo = null;
+          renderDiscoverRepos();
+          return;
+        }
+        expandedRepo = repoId;
+        if (!discoverInspectCache[repoId]) {
+          discoverInspectCache[repoId] = { loading: true, data: null, error: null };
+          renderDiscoverRepos();
+          try {
+            const resp = await apiFetch(`/admin/discover/inspect?repo=${encodeURIComponent(repoId)}&probe_top=4`);
+            if (resp.status === 401) {
+              openAuthModal("Authentication required.");
+              discoverInspectCache[repoId] = null;
+              return;
+            }
+            if (!resp.ok) {
+              discoverInspectCache[repoId] = { loading: false, data: null, error: await readErrorMessage(resp) };
+            } else {
+              const data = await resp.json();
+              discoverInspectCache[repoId] = { loading: false, data, error: null };
+            }
+          } catch (err) {
+            discoverInspectCache[repoId] = { loading: false, data: null, error: err.message };
+          }
+        }
+        renderDiscoverRepos();
+      }
+
+      function renderInspectPanelHtml(repoId) {
+        const entry = discoverInspectCache[repoId];
+        if (!entry || entry.loading) {
+          return `<div class="inspect-panel"><div class="empty-state">Probing remote GGUF headers via HTTP Range...</div></div>`;
+        }
+        if (entry.error) {
+          return `<div class="inspect-panel"><div class="ram-warning">Inspect error: ${escapeHtml(entry.error)}</div></div>`;
+        }
+        const data = entry.data;
+        const quants = Array.isArray(data.quants) ? data.quants : [];
+        const hasMmproj = Array.isArray(data.mmproj_files) && data.mmproj_files.length > 0;
+        const mmChecked = Boolean(mmprojSelections[repoId]);
+        if (quants.length === 0) {
+          return `<div class="inspect-panel"><div class="empty-state">No GGUF files found in repository tree.</div></div>`;
+        }
+        const mmprojBar = hasMmproj
+          ? `<label class="mmproj-opt"><input type="checkbox" data-mmproj-repo="${escapeHtml(repoId)}" ${mmChecked ? "checked" : ""}> Include mmproj (${escapeHtml(data.mmproj_files[0].filename)}, ${escapeHtml(fmtBytesSize(data.mmproj_files[0].size_bytes))})</label>`
+          : "";
+        const rows = quants.map((q) => {
+          const tps = q.prediction && typeof q.prediction.predicted_decode_tps === "number"
+            ? `~${q.prediction.predicted_decode_tps.toFixed(1)} tok/s`
+            : "—";
+          const srcTag = q.estimated_without_header
+            ? `<span class="badge" title="Fallback size estimate (header not probed)">est</span>`
+            : `<span class="badge green" title="Parsed remote GGUF header">hdr</span>`;
+          return `
+            <tr>
+              <td class="mono" style="font-weight:700;color:#f8fafc;">${escapeHtml(q.quant_name)} ${srcTag}</td>
+              <td class="mono">${escapeHtml(fmtBytesSize(q.total_bytes))}</td>
+              <td class="mono">${escapeHtml(q.shard_count)}</td>
+              <td>${verdictBadgeHtml(q.fit_verdict)}</td>
+              <td class="mono">${escapeHtml(fmtMiB(q.predicted_vram_mb))}</td>
+              <td class="mono">${escapeHtml(fmtMiB(q.ram_offload_mb))}</td>
+              <td class="mono">${escapeHtml(tps)}</td>
+              <td style="text-align:right;">
+                <button class="btn btn-accent btn-sm" type="button" data-dl-repo="${escapeHtml(repoId)}" data-dl-quant="${escapeHtml(q.quant_name)}">Download</button>
+              </td>
+            </tr>
+          `;
+        }).join("");
+        return `
+          <div class="inspect-panel">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <span style="font-size:11px;color:var(--text-dim);">Evaluated for ${escapeHtml(data.gpu_name || "CPU-only")} (${escapeHtml(data.vram_tier)})</span>
+              ${mmprojBar}
+            </div>
+            <div class="quant-table-wrap">
+              <table class="quant-table">
+                <thead>
+                  <tr>
+                    <th>Quant</th>
+                    <th>Size</th>
+                    <th>Shards</th>
+                    <th>Fit Verdict</th>
+                    <th>VRAM</th>
+                    <th>RAM Offload</th>
+                    <th>Forecast</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      }
+
+      function renderDiscoverRepos() {
+        const listEl = el("discover-repo-list");
+        const items = discoverSearchResults !== null
+          ? discoverSearchResults.map((r) => ({
+              repo_id: r.repo_id,
+              title: r.repo_id,
+              desc: `${r.downloads.toLocaleString()} downloads · ${r.likes.toLocaleString()} likes`,
+              badges: (r.tags || []).slice(0, 3).map((t) => `<span class="badge">${escapeHtml(t)}</span>`),
+            }))
+          : discoverRecommended
+              .filter((r) => discoverFilter === "recommended" ? r.recommended_for_current_tier : r.family.toLowerCase() === discoverFilter.toLowerCase())
+              .map((r) => ({
+                repo_id: r.repo_id,
+                title: `${r.name} · ${r.repo_id}`,
+                desc: r.description,
+                badges: [
+                  `<span class="badge mono">${escapeHtml(r.params_label)}</span>`,
+                  r.is_moe ? `<span class="badge accent">MoE</span>` : "",
+                  r.supports_vision ? `<span class="badge accent">Vision</span>` : "",
+                  r.recommended_for_current_tier ? `<span class="badge green">Fits Tier</span>` : "",
+                ].filter(Boolean),
+              }));
+
+        if (items.length === 0) {
+          listEl.innerHTML = `<div class="empty-state">No repositories matched this filter.</div>`;
+          return;
+        }
+        listEl.innerHTML = items.map((it) => {
+          const isExp = expandedRepo === it.repo_id;
+          return `
+            <div class="repo-card${isExp ? " expanded" : ""}">
+              <div class="repo-head" data-inspect-repo="${escapeHtml(it.repo_id)}">
+                <div style="min-width:0;flex:1;">
+                  <div class="repo-name">${escapeHtml(it.title)}</div>
+                  <div class="repo-desc">${escapeHtml(it.desc)}</div>
+                </div>
+                <div class="badge-row" style="align-items:center;">
+                  ${it.badges.join("")}
+                  <button class="btn btn-sm" type="button" data-inspect-repo="${escapeHtml(it.repo_id)}">${isExp ? "Hide" : "Inspect"}</button>
+                </div>
+              </div>
+              ${isExp ? renderInspectPanelHtml(it.repo_id) : ""}
+            </div>
+          `;
+        }).join("");
+      }
+
+      async function startDownload(repoId, quantName) {
+        try {
+          const resp = await apiFetch("/admin/downloads/start", {
+            method: "POST",
+            body: JSON.stringify({
+              repo: repoId,
+              quant: quantName,
+              include_mmproj: Boolean(mmprojSelections[repoId]),
+            }),
+          });
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            toast(`Download failed: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          const job = await resp.json();
+          toast(`Queued ${job.repo_id} (${job.quant_name})`, "success");
+          await fetchDownloads();
+          await fetchStatus(false);
+        } catch (err) {
+          toast(`Download error: ${err.message}`, "error");
+        }
+      }
+
+      async function cancelDownload(jobId) {
+        try {
+          const resp = await apiFetch("/admin/downloads/cancel", {
+            method: "POST",
+            body: JSON.stringify({ id: jobId, cleanup: false }),
+          });
+          if (!resp.ok) {
+            toast(`Cancel failed: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          toast(`Cancelled ${jobId}`, "warn");
+          await fetchDownloads();
+        } catch (err) {
+          toast(`Cancel error: ${err.message}`, "error");
+        }
+      }
+
+      async function fetchDownloads() {
+        if (authModalOpen) return;
+        try {
+          const resp = await apiFetch("/admin/downloads");
+          if (resp.status === 401 || !resp.ok) return;
+          const data = await resp.json();
+          const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+          const activeCount = data.active_count || 0;
+          el("tab-discover-label").textContent = activeCount > 0 ? `Discover · ${activeCount} DL` : "Discover";
+          el("downloads-count-badge").textContent = `${jobs.length} ${jobs.length === 1 ? "job" : "jobs"}`;
+
+          let anyCompletedNow = false;
+          for (const j of jobs) {
+            const st = j.status?.state || "unknown";
+            const prev = prevDownloadStatuses[j.id];
+            if (prev && prev !== "completed" && st === "completed") {
+              toast(`Download completed: ${j.repo_id} (${j.quant_name})`, "success");
+              anyCompletedNow = true;
+            }
+            prevDownloadStatuses[j.id] = st;
+          }
+          if (anyCompletedNow) {
+            await fetchStatus(false);
+          }
+
+          if (data.download_dir_configured) {
+            el("discover-disk-badge").textContent = `Free: ${fmtBytesSize(data.free_disk_bytes)}`;
+            el("discover-disk-badge").className = "badge green mono";
+          }
+
+          if (jobs.length === 0) {
+            el("downloads-list").innerHTML = `<div class="empty-state">No downloads queued yet</div>`;
+            return;
+          }
+          el("downloads-list").innerHTML = jobs.map((j) => {
+            const st = j.status?.state || "unknown";
+            const errMsg = j.status?.error || "";
+            const total = Math.max(j.total_bytes || 0, 1);
+            const done = Math.min(j.downloaded_bytes || 0, total);
+            const pct = Math.min(100, Math.max(0, (done / total) * 100));
+            const speedMb = (j.speed_bytes_per_sec || 0) / (1024 * 1024);
+            const isActive = st === "queued" || st === "downloading" || st === "verifying";
+            const badgeCls = st === "completed" ? "green" : st === "failed" ? "red" : st === "cancelled" ? "" : "accent";
+            const label = st === "verifying" ? "Verifying SHA256" : st.toUpperCase();
+            return `
+              <div class="dl-item">
+                <div class="dl-head">
+                  <div class="mono" style="font-weight:700;color:#f8fafc;">${escapeHtml(j.repo_id)} · ${escapeHtml(j.quant_name)}</div>
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="badge ${badgeCls}">${escapeHtml(label)}</span>
+                    ${isActive ? `<button class="btn btn-danger-outline btn-sm" type="button" data-cancel-job="${escapeHtml(j.id)}">Cancel</button>` : ""}
+                  </div>
+                </div>
+                <div class="bar-track"><div class="bar-fill${st === "failed" ? " crit" : ""}" style="width:${pct.toFixed(1)}%;"></div></div>
+                <div class="dl-meta">
+                  <span>${pct.toFixed(1)}% · ${(done / (1024 * 1024)).toFixed(1)} / ${(total / (1024 * 1024)).toFixed(1)} MiB</span>
+                  <span>${st === "downloading" ? `${speedMb.toFixed(2)} MB/s · ETA ${fmtDurationSec(j.eta_sec)}` : (j.current_file || "")}</span>
+                </div>
+                ${errMsg ? `<div class="ram-warning">${escapeHtml(errMsg)}</div>` : ""}
+              </div>
+            `;
+          }).join("");
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+
+      function startDownloadsPolling() {
+        stopDownloadsPolling();
+        downloadsPollTimer = setInterval(() => {
+          if (document.visibilityState === "visible" && currentTab === "discover") {
+            fetchDownloads();
+          }
+        }, 1200);
+      }
+
+      function stopDownloadsPolling() {
+        if (downloadsPollTimer) {
+          clearInterval(downloadsPollTimer);
+          downloadsPollTimer = null;
+        }
+      }
+
       // Event bindings
+      el("tab-dashboard-btn").addEventListener("click", () => switchTab("dashboard"));
+      el("tab-discover-btn").addEventListener("click", () => switchTab("discover"));
+      el("rescan-local-btn").addEventListener("click", () => triggerRescanLocal());
+      el("discover-search-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        searchHuggingFace(el("discover-search-input").value);
+      });
+      el("discover-filters").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-filter]");
+        if (!btn) return;
+        discoverFilter = btn.getAttribute("data-filter");
+        discoverSearchResults = null;
+        el("discover-search-input").value = "";
+        el("discover-source-badge").textContent = "Offline Curated";
+        for (const chip of el("discover-filters").querySelectorAll(".filter-chip")) {
+          chip.classList.toggle("active", chip === btn);
+        }
+        renderDiscoverRepos();
+      });
+      el("discover-repo-list").addEventListener("click", (e) => {
+        const dlBtn = e.target.closest("button[data-dl-repo]");
+        if (dlBtn) {
+          e.stopPropagation();
+          startDownload(dlBtn.getAttribute("data-dl-repo"), dlBtn.getAttribute("data-dl-quant"));
+          return;
+        }
+        if (e.target.closest("input[data-mmproj-repo]")) {
+          return;
+        }
+        const insp = e.target.closest("[data-inspect-repo]");
+        if (insp) {
+          toggleInspectRepo(insp.getAttribute("data-inspect-repo"));
+        }
+      });
+      el("discover-repo-list").addEventListener("change", (e) => {
+        const cb = e.target.closest("input[data-mmproj-repo]");
+        if (cb) {
+          mmprojSelections[cb.getAttribute("data-mmproj-repo")] = cb.checked;
+        }
+      });
+      el("downloads-list").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-cancel-job]");
+        if (btn) {
+          cancelDownload(btn.getAttribute("data-cancel-job"));
+        }
+      });
       el("refresh-btn").addEventListener("click", () => fetchStatus(true));
 
       el("top-lock-btn").addEventListener("click", () => {

@@ -916,6 +916,11 @@ mod tests {
                 auth_enabled: false,
                 admin_localhost_only: true,
             },
+            discovery: crate::discovery::DiscoveryStatusSummary {
+                scan_dirs_count: 0,
+                download_dir_configured: false,
+                active_downloads: 0,
+            },
         }
     }
 

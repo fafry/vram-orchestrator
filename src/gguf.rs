@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,6 +15,38 @@ use serde::Serialize;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const MAX_ARRAY_DEPTH: u32 = 8;
+
+/// Error returned when a GGUF header or tensor table ends prematurely
+/// (e.g. a partial HTTP `Range` buffer that needs a larger fetch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderTruncated;
+
+impl std::fmt::Display for HeaderTruncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GGUF header truncated (more bytes required)")
+    }
+}
+
+impl std::error::Error for HeaderTruncated {}
+
+/// Returns `true` when `err` (anywhere in its source chain) represents [`HeaderTruncated`].
+pub fn is_header_truncated(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<HeaderTruncated>().is_some()
+        || err.chain().any(|c| c.downcast_ref::<HeaderTruncated>().is_some())
+}
+
+/// Alias matching discovery terminology without duplicating [`GgufModelInfo`].
+pub type GgufMetadata = GgufModelInfo;
+
+/// Checks whether a filename refers to a multimodal projector (`mmproj`) file.
+pub fn is_mmproj_filename(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().contains("mmproj")
+}
+
+/// Checks whether a filename refers to an `imatrix` calibration file.
+pub fn is_imatrix_filename(file_name: &str) -> bool {
+    file_name.to_ascii_lowercase().contains("imatrix")
+}
 
 /// Returns `(block_elements, block_bytes)` for known `ggml_type` IDs.
 pub const fn ggml_type_block_spec(ty: u32) -> Option<(u64, u64)> {
@@ -196,7 +228,7 @@ impl GgufModelInfo {
             file_size_bytes = file_size_bytes.saturating_add(meta_fs.len());
 
             let mut reader = BufReader::with_capacity(256 * 1024, file);
-            let header = read_header(&mut reader)
+            let header = read_header(&mut reader, None)
                 .with_context(|| format!("invalid GGUF header in {}", shard_path.display()))?;
             if idx == 0 {
                 version = header.version;
@@ -204,192 +236,30 @@ impl GgufModelInfo {
             tensor_count = tensor_count.saturating_add(header.tensor_count);
 
             if idx == 0 {
-                meta = read_metadata(&mut reader, header.metadata_kv_count).with_context(|| {
+                meta = read_metadata(&mut reader, header.metadata_kv_count, None).with_context(|| {
                     format!("failed reading metadata in {}", shard_path.display())
                 })?;
             } else {
-                skip_metadata(&mut reader, header.metadata_kv_count).with_context(|| {
+                skip_metadata(&mut reader, header.metadata_kv_count, None).with_context(|| {
                     format!("failed skipping metadata in {}", shard_path.display())
                 })?;
             }
 
-            read_tensors(&mut reader, header.tensor_count, &mut tensors).with_context(|| {
+            read_tensors(&mut reader, header.tensor_count, &mut tensors, None).with_context(|| {
                 format!("failed reading tensor_info in {}", shard_path.display())
             })?;
         }
 
-        let arch = meta
-            .architecture
-            .unwrap_or_else(|| "unknown".to_string());
-        let block_count = meta.block_count.unwrap_or(0);
-        let embedding_length = meta.embedding_length.unwrap_or(0);
-        let head_count = meta.head_count.unwrap_or(0);
-        let key_length = meta
-            .key_length
-            .unwrap_or_else(|| embedding_length.checked_div(head_count).unwrap_or(0));
-        let value_length = meta.value_length.unwrap_or(key_length);
-
-        let mut layers: Vec<LayerFootprint> = (0..block_count)
-            .map(|i| {
-                let kv = meta
-                    .head_count_kv_per_layer
-                    .get(i as usize)
-                    .copied()
-                    .or(meta.head_count_kv_scalar)
-                    .unwrap_or(head_count);
-                let is_recurrent = meta
-                    .recurrent_layers
-                    .get(i as usize)
-                    .copied()
-                    .unwrap_or(false);
-                LayerFootprint {
-                    index: i,
-                    dense_bytes: 0,
-                    moe_expert_bytes: 0,
-                    head_count_kv: kv,
-                    is_recurrent,
-                }
-            })
-            .collect();
-
-        let nextn_predict_layers = meta.nextn_predict_layers.unwrap_or(0);
-        let mut mtp_idx_set: BTreeSet<u32> = BTreeSet::new();
-        if nextn_predict_layers > 0 && block_count > nextn_predict_layers {
-            let start_idx = block_count - nextn_predict_layers;
-            for i in start_idx..block_count {
-                mtp_idx_set.insert(i);
-            }
-        }
-        for t in &tensors {
-            if is_mtp_tensor_name(&t.name) {
-                if let Some(layer_idx) = parse_block_index(&t.name) {
-                    if let Ok(idx_u32) = u32::try_from(layer_idx) {
-                        mtp_idx_set.insert(idx_u32);
-                    }
-                }
-            }
-        }
-
-        let mut total_weights_bytes = 0u64;
-        let mut token_embd_bytes = 0u64;
-        let mut per_layer_embd_bytes = 0u64;
-        let mut output_bytes = 0u64;
-        let mut dense_layer_bytes = 0u64;
-        let mut moe_expert_bytes = 0u64;
-        let mut moe_layer_bytes: BTreeMap<u32, u64> = BTreeMap::new();
-        let mut mtp_bytes = 0u64;
-        let mut other_bytes = 0u64;
-
-        for t in tensors {
-            let bytes = tensor_byte_size(&t.dims, t.ggml_type).with_context(|| {
-                format!(
-                    "failed computing size for tensor '{}' (dims={:?}, type={})",
-                    t.name, t.dims, t.ggml_type
-                )
-            })?;
-            total_weights_bytes = total_weights_bytes.saturating_add(bytes);
-
-            if let Some(layer_idx) = parse_block_index(&t.name) {
-                if layer_idx >= layers.len() && layer_idx < 512 {
-                    while layers.len() <= layer_idx {
-                        let i = layers.len() as u32;
-                        layers.push(LayerFootprint {
-                            index: i,
-                            dense_bytes: 0,
-                            moe_expert_bytes: 0,
-                            head_count_kv: meta.head_count_kv_scalar.unwrap_or(head_count),
-                            is_recurrent: false,
-                        });
-                    }
-                }
-                if u32::try_from(layer_idx)
-                    .ok()
-                    .is_some_and(|idx_u32| mtp_idx_set.contains(&idx_u32))
-                {
-                    mtp_bytes = mtp_bytes.saturating_add(bytes);
-                    continue;
-                }
-                if is_routed_moe_expert(&t.name) {
-                    moe_expert_bytes = moe_expert_bytes.saturating_add(bytes);
-                    if is_overrideable_moe_expert_weight(&t.name) {
-                        if let Ok(idx_u32) = u32::try_from(layer_idx) {
-                            let entry = moe_layer_bytes.entry(idx_u32).or_insert(0);
-                            *entry = entry.saturating_add(bytes);
-                        }
-                    }
-                    if let Some(layer) = layers.get_mut(layer_idx) {
-                        layer.moe_expert_bytes = layer.moe_expert_bytes.saturating_add(bytes);
-                    }
-                } else {
-                    dense_layer_bytes = dense_layer_bytes.saturating_add(bytes);
-                    if let Some(layer) = layers.get_mut(layer_idx) {
-                        layer.dense_bytes = layer.dense_bytes.saturating_add(bytes);
-                    }
-                }
-            } else if is_mtp_tensor_name(&t.name) {
-                mtp_bytes = mtp_bytes.saturating_add(bytes);
-            } else if t.name.starts_with("per_layer_token_embd") || t.name.contains(".ple.") {
-                per_layer_embd_bytes = per_layer_embd_bytes.saturating_add(bytes);
-            } else if t.name.starts_with("token_embd") {
-                token_embd_bytes = token_embd_bytes.saturating_add(bytes);
-            } else if t.name.starts_with("output") {
-                output_bytes = output_bytes.saturating_add(bytes);
-            } else {
-                other_bytes = other_bytes.saturating_add(bytes);
-            }
-        }
-
-        let mtp_layer_indices: Vec<u32> = mtp_idx_set.into_iter().collect();
-        let has_mtp = !mtp_layer_indices.is_empty() || mtp_bytes > 0 || nextn_predict_layers > 0;
-        let head_count_kv_per_layer = layers.iter().map(|l| l.head_count_kv).collect();
-        let ssm = match (meta.ssm_conv_kernel, meta.ssm_state_size, meta.ssm_inner_size) {
-            (Some(conv_kernel), Some(state_size), Some(inner_size)) => Some(SsmInfo {
-                conv_kernel,
-                state_size,
-                inner_size,
-                group_count: meta.ssm_group_count.unwrap_or(0),
-                time_step_rank: meta.ssm_time_step_rank.unwrap_or(0),
-            }),
-            _ => None,
-        };
-
-        Ok(Self {
-            path: entry,
+        assemble_model_info(
+            entry,
             shards,
             version,
-            architecture: arch,
-            name: meta.name,
-            file_type: meta.file_type,
-            block_count: layers.len() as u32,
-            context_length: meta.context_length.unwrap_or(0),
-            embedding_length,
-            head_count,
-            head_count_kv_per_layer,
-            key_length,
-            value_length,
-            sliding_window: meta.sliding_window,
-            expert_count: meta.expert_count.unwrap_or(0),
-            expert_used_count: meta.expert_used_count.unwrap_or(0),
-            nextn_predict_layers,
-            has_mtp,
-            mtp_layer_indices,
-            mtp_bytes,
-            tokenizer_model: meta.tokenizer_model,
-            vocab_size: meta.vocab_size,
-            ssm,
+            meta,
             tensor_count,
-            total_weights_bytes,
-            token_embd_bytes,
-            per_layer_embd_bytes,
-            output_bytes,
-            dense_layer_bytes,
-            moe_expert_bytes,
-            moe_layer_bytes,
-            other_bytes,
-            layers,
+            tensors,
             file_size_bytes,
-            parse_time_us: start.elapsed().as_micros() as u64,
-        })
+            start.elapsed().as_micros() as u64,
+        )
     }
 
     pub fn is_moe(&self) -> bool {
@@ -444,6 +314,239 @@ impl GgufModelInfo {
     }
 }
 
+/// Parses a GGUF v2/v3 header, metadata, and `tensor_info` table from any seekable reader
+/// (e.g. a local file or an HTTP `Range` buffer wrapped in `std::io::Cursor<Vec<u8>>`).
+///
+/// Returns [`HeaderTruncated`] (detectable via [`is_header_truncated`]) if the reader ends
+/// before the header, metadata, or tensor table completes.
+pub fn parse_gguf_header_from_reader<R: Read + Seek>(
+    reader: &mut R,
+    total_file_bytes: u64,
+    shard_count: usize,
+    _mmproj_bytes: u64,
+) -> Result<GgufMetadata> {
+    let start = Instant::now();
+    let start_pos = reader
+        .stream_position()
+        .context("failed to read initial GGUF stream position")?;
+    let end_pos = reader
+        .seek(SeekFrom::End(0))
+        .context("failed to determine GGUF reader length")?;
+    reader
+        .seek(SeekFrom::Start(start_pos))
+        .context("failed to rewind GGUF reader")?;
+    let limit = Some(end_pos);
+
+    let header = read_header(reader, limit)?;
+    let meta = read_metadata(reader, header.metadata_kv_count, limit)?;
+    let mut tensors = Vec::new();
+    read_tensors(reader, header.tensor_count, &mut tensors, limit)?;
+
+    let shards = (0..shard_count.max(1))
+        .map(|i| PathBuf::from(format!("remote-shard-{i}")))
+        .collect();
+    assemble_model_info(
+        PathBuf::from("remote.gguf"),
+        shards,
+        header.version,
+        meta,
+        header.tensor_count,
+        tensors,
+        total_file_bytes,
+        start.elapsed().as_micros() as u64,
+    )
+}
+
+/// Compatibility wrapper for parsing a local GGUF file (or split-GGUF directory).
+pub fn parse_gguf_file(path: &Path) -> Result<GgufMetadata> {
+    GgufModelInfo::parse(path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_model_info(
+    entry: PathBuf,
+    shards: Vec<PathBuf>,
+    version: u32,
+    meta: RawMetadata,
+    tensor_count: u64,
+    tensors: Vec<RawTensor>,
+    file_size_bytes: u64,
+    parse_time_us: u64,
+) -> Result<GgufModelInfo> {
+    let arch = meta
+        .architecture
+        .unwrap_or_else(|| "unknown".to_string());
+    let block_count = meta.block_count.unwrap_or(0);
+    let embedding_length = meta.embedding_length.unwrap_or(0);
+    let head_count = meta.head_count.unwrap_or(0);
+    let key_length = meta
+        .key_length
+        .unwrap_or_else(|| embedding_length.checked_div(head_count).unwrap_or(0));
+    let value_length = meta.value_length.unwrap_or(key_length);
+
+    let mut layers: Vec<LayerFootprint> = (0..block_count)
+        .map(|i| {
+            let kv = meta
+                .head_count_kv_per_layer
+                .get(i as usize)
+                .copied()
+                .or(meta.head_count_kv_scalar)
+                .unwrap_or(head_count);
+            let is_recurrent = meta
+                .recurrent_layers
+                .get(i as usize)
+                .copied()
+                .unwrap_or(false);
+            LayerFootprint {
+                index: i,
+                dense_bytes: 0,
+                moe_expert_bytes: 0,
+                head_count_kv: kv,
+                is_recurrent,
+            }
+        })
+        .collect();
+
+    let nextn_predict_layers = meta.nextn_predict_layers.unwrap_or(0);
+    let mut mtp_idx_set: BTreeSet<u32> = BTreeSet::new();
+    if nextn_predict_layers > 0 && block_count > nextn_predict_layers {
+        let start_idx = block_count - nextn_predict_layers;
+        for i in start_idx..block_count {
+            mtp_idx_set.insert(i);
+        }
+    }
+    for t in &tensors {
+        if is_mtp_tensor_name(&t.name) {
+            if let Some(layer_idx) = parse_block_index(&t.name) {
+                if let Ok(idx_u32) = u32::try_from(layer_idx) {
+                    mtp_idx_set.insert(idx_u32);
+                }
+            }
+        }
+    }
+
+    let mut total_weights_bytes = 0u64;
+    let mut token_embd_bytes = 0u64;
+    let mut per_layer_embd_bytes = 0u64;
+    let mut output_bytes = 0u64;
+    let mut dense_layer_bytes = 0u64;
+    let mut moe_expert_bytes = 0u64;
+    let mut moe_layer_bytes: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut mtp_bytes = 0u64;
+    let mut other_bytes = 0u64;
+
+    for t in tensors {
+        let bytes = tensor_byte_size(&t.dims, t.ggml_type).with_context(|| {
+            format!(
+                "failed computing size for tensor '{}' (dims={:?}, type={})",
+                t.name, t.dims, t.ggml_type
+            )
+        })?;
+        total_weights_bytes = total_weights_bytes.saturating_add(bytes);
+
+        if let Some(layer_idx) = parse_block_index(&t.name) {
+            if layer_idx >= layers.len() && layer_idx < 512 {
+                while layers.len() <= layer_idx {
+                    let i = layers.len() as u32;
+                    layers.push(LayerFootprint {
+                        index: i,
+                        dense_bytes: 0,
+                        moe_expert_bytes: 0,
+                        head_count_kv: meta.head_count_kv_scalar.unwrap_or(head_count),
+                        is_recurrent: false,
+                    });
+                }
+            }
+            if u32::try_from(layer_idx)
+                .ok()
+                .is_some_and(|idx_u32| mtp_idx_set.contains(&idx_u32))
+            {
+                mtp_bytes = mtp_bytes.saturating_add(bytes);
+                continue;
+            }
+            if is_routed_moe_expert(&t.name) {
+                moe_expert_bytes = moe_expert_bytes.saturating_add(bytes);
+                if is_overrideable_moe_expert_weight(&t.name) {
+                    if let Ok(idx_u32) = u32::try_from(layer_idx) {
+                        let entry = moe_layer_bytes.entry(idx_u32).or_insert(0);
+                        *entry = entry.saturating_add(bytes);
+                    }
+                }
+                if let Some(layer) = layers.get_mut(layer_idx) {
+                    layer.moe_expert_bytes = layer.moe_expert_bytes.saturating_add(bytes);
+                }
+            } else {
+                dense_layer_bytes = dense_layer_bytes.saturating_add(bytes);
+                if let Some(layer) = layers.get_mut(layer_idx) {
+                    layer.dense_bytes = layer.dense_bytes.saturating_add(bytes);
+                }
+            }
+        } else if is_mtp_tensor_name(&t.name) {
+            mtp_bytes = mtp_bytes.saturating_add(bytes);
+        } else if t.name.starts_with("per_layer_token_embd") || t.name.contains(".ple.") {
+            per_layer_embd_bytes = per_layer_embd_bytes.saturating_add(bytes);
+        } else if t.name.starts_with("token_embd") {
+            token_embd_bytes = token_embd_bytes.saturating_add(bytes);
+        } else if t.name.starts_with("output") {
+            output_bytes = output_bytes.saturating_add(bytes);
+        } else {
+            other_bytes = other_bytes.saturating_add(bytes);
+        }
+    }
+
+    let mtp_layer_indices: Vec<u32> = mtp_idx_set.into_iter().collect();
+    let has_mtp = !mtp_layer_indices.is_empty() || mtp_bytes > 0 || nextn_predict_layers > 0;
+    let head_count_kv_per_layer = layers.iter().map(|l| l.head_count_kv).collect();
+    let ssm = match (meta.ssm_conv_kernel, meta.ssm_state_size, meta.ssm_inner_size) {
+        (Some(conv_kernel), Some(state_size), Some(inner_size)) => Some(SsmInfo {
+            conv_kernel,
+            state_size,
+            inner_size,
+            group_count: meta.ssm_group_count.unwrap_or(0),
+            time_step_rank: meta.ssm_time_step_rank.unwrap_or(0),
+        }),
+        _ => None,
+    };
+
+    Ok(GgufModelInfo {
+        path: entry,
+        shards,
+        version,
+        architecture: arch,
+        name: meta.name,
+        file_type: meta.file_type,
+        block_count: layers.len() as u32,
+        context_length: meta.context_length.unwrap_or(0),
+        embedding_length,
+        head_count,
+        head_count_kv_per_layer,
+        key_length,
+        value_length,
+        sliding_window: meta.sliding_window,
+        expert_count: meta.expert_count.unwrap_or(0),
+        expert_used_count: meta.expert_used_count.unwrap_or(0),
+        nextn_predict_layers,
+        has_mtp,
+        mtp_layer_indices,
+        mtp_bytes,
+        tokenizer_model: meta.tokenizer_model,
+        vocab_size: meta.vocab_size,
+        ssm,
+        tensor_count,
+        total_weights_bytes,
+        token_embd_bytes,
+        per_layer_embd_bytes,
+        output_bytes,
+        dense_layer_bytes,
+        moe_expert_bytes,
+        moe_layer_bytes,
+        other_bytes,
+        layers,
+        file_size_bytes,
+        parse_time_us,
+    })
+}
+
 /// Estimates the weight byte footprint of a multimodal projector (`--mmproj`) file.
 /// Parses the GGUF header and sums exact tensor sizes; falls back to file size if the
 /// format is non-standard or contains an unknown `ggml_type`.
@@ -461,12 +564,12 @@ fn parse_gguf_tensor_total_bytes(path: &Path) -> Result<u64> {
     let file = File::open(path)
         .with_context(|| format!("failed to open mmproj GGUF file: {}", path.display()))?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let header = read_header(&mut reader)
+    let header = read_header(&mut reader, None)
         .with_context(|| format!("invalid GGUF header in {}", path.display()))?;
-    skip_metadata(&mut reader, header.metadata_kv_count)
+    skip_metadata(&mut reader, header.metadata_kv_count, None)
         .with_context(|| format!("failed skipping metadata in {}", path.display()))?;
     let mut tensors = Vec::new();
-    read_tensors(&mut reader, header.tensor_count, &mut tensors)
+    read_tensors(&mut reader, header.tensor_count, &mut tensors, None)
         .with_context(|| format!("failed reading tensor_info in {}", path.display()))?;
     let mut total = 0u64;
     for t in tensors {
@@ -578,13 +681,19 @@ pub fn is_secondary_split_shard(file_name: &str) -> bool {
     parse_split_filename(file_name).is_some_and(|(_, idx, _)| idx > 1)
 }
 
-/// Parses `<prefix>-00001-of-00002.gguf` into `(prefix, 1-based index, total)`.
-fn parse_split_filename(file_name: &str) -> Option<(&str, u32, u32)> {
-    let stem = file_name
-        .strip_suffix(".gguf")
-        .or_else(|| file_name.strip_suffix(".GGUF"))?;
-    // Expect `-NNNNN-of-MMMMM` at the end (minimum 15 chars, check dynamically).
-    let of_pos = stem.rfind("-of-")?;
+/// Parses `<prefix>-00001-of-00002.gguf` (case-insensitive) into `(prefix, 1-based index, total)`.
+pub fn parse_split_filename(file_name: &str) -> Option<(&str, u32, u32)> {
+    let len = file_name.len();
+    if len < 14 {
+        return None;
+    }
+    let ext = &file_name[len - 5..];
+    if !ext.eq_ignore_ascii_case(".gguf") {
+        return None;
+    }
+    let stem = &file_name[..len - 5];
+    let lower_stem = stem.to_ascii_lowercase();
+    let of_pos = lower_stem.rfind("-of-")?;
     let total_str = &stem[of_pos + 4..];
     if total_str.is_empty() || !total_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -682,18 +791,46 @@ struct RawMetadata {
     ssm_time_step_rank: Option<u32>,
 }
 
-fn read_header<R: Read>(r: &mut R) -> Result<Header> {
+fn read_exact_or_truncated<R: Read>(r: &mut R, buf: &mut [u8], is_bounded: bool) -> Result<()> {
+    match r.read_exact(buf) {
+        Ok(()) => Ok(()),
+        Err(e) if is_bounded && e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(anyhow!(HeaderTruncated))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn seek_forward<R: Read + Seek>(r: &mut R, skip: i64, limit: Option<u64>) -> Result<()> {
+    if skip < 0 {
+        bail!("negative GGUF skip offset: {skip}");
+    }
+    if let Some(end) = limit {
+        let cur = r.stream_position()?;
+        let next = cur
+            .checked_add(skip as u64)
+            .ok_or_else(|| anyhow!("GGUF seek offset overflow"))?;
+        if next > end {
+            return Err(anyhow!(HeaderTruncated));
+        }
+    }
+    r.seek(SeekFrom::Current(skip))?;
+    Ok(())
+}
+
+fn read_header<R: Read>(r: &mut R, limit: Option<u64>) -> Result<Header> {
+    let is_bounded = limit.is_some();
     let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
+    read_exact_or_truncated(r, &mut magic, is_bounded)?;
     if &magic != GGUF_MAGIC {
         bail!("invalid GGUF magic: {:?}", magic);
     }
-    let version = read_u32(r)?;
+    let version = read_u32(r, is_bounded)?;
     if version != 2 && version != 3 {
         bail!("unsupported GGUF version: {version} (expected 2 or 3)");
     }
-    let tensor_count = read_u64(r)?;
-    let metadata_kv_count = read_u64(r)?;
+    let tensor_count = read_u64(r, is_bounded)?;
+    let metadata_kv_count = read_u64(r, is_bounded)?;
     Ok(Header {
         version,
         tensor_count,
@@ -712,7 +849,12 @@ fn scalar_value_size(value_type: u32) -> Option<u64> {
     }
 }
 
-fn read_metadata(r: &mut BufReader<File>, kv_count: u64) -> Result<RawMetadata> {
+fn read_metadata<R: Read + Seek>(
+    r: &mut R,
+    kv_count: u64,
+    limit: Option<u64>,
+) -> Result<RawMetadata> {
+    let is_bounded = limit.is_some();
     let mut meta = RawMetadata::default();
     // Temporarily store arch-prefixed keys only if architecture appears after them.
     let mut deferred_scalars: Vec<(String, u64)> = Vec::new();
@@ -720,74 +862,74 @@ fn read_metadata(r: &mut BufReader<File>, kv_count: u64) -> Result<RawMetadata> 
     let mut deferred_u32_arrays: Vec<(String, Vec<u32>)> = Vec::new();
 
     for _ in 0..kv_count {
-        let key = read_string(r)?;
-        let value_type = read_u32(r)?;
+        let key = read_string(r, is_bounded)?;
+        let value_type = read_u32(r, is_bounded)?;
 
         // Read tokenizer.ggml.model (string) for draft compatibility checks.
         if key == "tokenizer.ggml.model" && value_type == 8 {
-            meta.tokenizer_model = Some(read_string(r)?);
+            meta.tokenizer_model = Some(read_string(r, is_bounded)?);
             continue;
         }
-        // Always skip tokenizer.* arrays via seek_relative (only remember vocab array length).
+        // Always skip tokenizer.* arrays via seek (only remember vocab array length).
         if key == "tokenizer.ggml.tokens" && value_type == 9 {
-            let elem_type = read_u32(r)?;
-            let count = read_u64(r)?;
+            let elem_type = read_u32(r, is_bounded)?;
+            let count = read_u64(r, is_bounded)?;
             meta.vocab_size = Some(count);
-            skip_array_elements(r, elem_type, count)?;
+            skip_array_elements(r, elem_type, count, limit)?;
             continue;
         }
         if key.starts_with("tokenizer.") {
-            skip_value(r, value_type)?;
+            skip_value(r, value_type, limit)?;
             continue;
         }
 
         match key.as_str() {
             "general.architecture" if value_type == 8 => {
-                meta.architecture = Some(read_string(r)?);
+                meta.architecture = Some(read_string(r, is_bounded)?);
             }
             "general.name" if value_type == 8 => {
-                meta.name = Some(read_string(r)?);
+                meta.name = Some(read_string(r, is_bounded)?);
             }
             "general.file_type" => {
-                meta.file_type = read_int_as_u32(r, &key, value_type)?;
+                meta.file_type = read_int_as_u32(r, &key, value_type, limit)?;
             }
             _ if is_interested_scalar_key(&key) => {
-                if let Some(v) = read_int_as_u64(r, &key, value_type)? {
+                if let Some(v) = read_int_as_u64(r, &key, value_type, limit)? {
                     deferred_scalars.push((key, v));
                 }
             }
             _ if key.ends_with(".attention.recurrent_layers") && value_type == 9 => {
-                let elem_type = read_u32(r)?;
-                let count = read_u64(r)?;
+                let elem_type = read_u32(r, is_bounded)?;
+                let count = read_u64(r, is_bounded)?;
                 if elem_type == 7 && count <= 4096 {
                     let mut buf = vec![0u8; count as usize];
-                    r.read_exact(&mut buf)?;
+                    read_exact_or_truncated(r, &mut buf, is_bounded)?;
                     deferred_bool_arrays.push((key, buf.into_iter().map(|b| b != 0).collect()));
                 } else {
-                    skip_array_elements(r, elem_type, count)?;
+                    skip_array_elements(r, elem_type, count, limit)?;
                 }
             }
             _ if key.ends_with(".attention.head_count_kv") => {
                 if value_type == 9 {
-                    let elem_type = read_u32(r)?;
-                    let count = read_u64(r)?;
+                    let elem_type = read_u32(r, is_bounded)?;
+                    let count = read_u64(r, is_bounded)?;
                     if count <= 4096 && scalar_value_size(elem_type).is_some() {
                         let mut vals = Vec::with_capacity(count as usize);
                         for _ in 0..count {
-                            if let Some(v) = read_int_as_u32(r, &key, elem_type)? {
+                            if let Some(v) = read_int_as_u32(r, &key, elem_type, limit)? {
                                 vals.push(v);
                             }
                         }
                         deferred_u32_arrays.push((key, vals));
                     } else {
-                        skip_array_elements(r, elem_type, count)?;
+                        skip_array_elements(r, elem_type, count, limit)?;
                     }
-                } else if let Some(v) = read_int_as_u64(r, &key, value_type)? {
+                } else if let Some(v) = read_int_as_u64(r, &key, value_type, limit)? {
                     deferred_scalars.push((key, v));
                 }
             }
             _ => {
-                skip_value(r, value_type)?;
+                skip_value(r, value_type, limit)?;
             }
         }
     }
@@ -863,18 +1005,20 @@ fn is_interested_scalar_key(key: &str) -> bool {
     SUFFIXES.iter().any(|s| key.ends_with(s))
 }
 
-fn skip_metadata(r: &mut BufReader<File>, kv_count: u64) -> Result<()> {
+fn skip_metadata<R: Read + Seek>(r: &mut R, kv_count: u64, limit: Option<u64>) -> Result<()> {
+    let is_bounded = limit.is_some();
     for _ in 0..kv_count {
-        skip_string(r)?;
-        let value_type = read_u32(r)?;
-        skip_value(r, value_type)?;
+        skip_string(r, limit)?;
+        let value_type = read_u32(r, is_bounded)?;
+        skip_value(r, value_type, limit)?;
     }
     Ok(())
 }
 
 /// Iteratively skips any GGUF metadata value (including strings and arbitrarily nested arrays)
 /// without recursion and without multiplying lengths for non-scalar elements.
-fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
+fn skip_value<R: Read + Seek>(r: &mut R, root_type: u32, limit: Option<u64>) -> Result<()> {
+    let is_bounded = limit.is_some();
     enum Frame {
         Value(u32),
         Array { elem_type: u32, remaining: u64, depth: u32 },
@@ -885,12 +1029,12 @@ fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
         match frame {
             Frame::Value(ty) => {
                 if let Some(sz) = scalar_value_size(ty) {
-                    r.seek_relative(sz as i64)?;
+                    seek_forward(r, sz as i64, limit)?;
                 } else if ty == 8 {
-                    skip_string(r)?;
+                    skip_string(r, limit)?;
                 } else if ty == 9 {
-                    let elem_type = read_u32(r)?;
-                    let count = read_u64(r)?;
+                    let elem_type = read_u32(r, is_bounded)?;
+                    let count = read_u64(r, is_bounded)?;
                     if count == 0 {
                         continue;
                     }
@@ -901,7 +1045,7 @@ fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
                             .ok_or_else(|| {
                                 anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}")
                             })?;
-                        r.seek_relative(skip)?;
+                        seek_forward(r, skip, limit)?;
                     } else {
                         let depth = 1;
                         if depth > MAX_ARRAY_DEPTH {
@@ -933,10 +1077,10 @@ fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
                     });
                 }
                 if elem_type == 8 {
-                    skip_string(r)?;
+                    skip_string(r, limit)?;
                 } else if elem_type == 9 {
-                    let inner_type = read_u32(r)?;
-                    let inner_count = read_u64(r)?;
+                    let inner_type = read_u32(r, is_bounded)?;
+                    let inner_count = read_u64(r, is_bounded)?;
                     if inner_count == 0 {
                         continue;
                     }
@@ -949,7 +1093,7 @@ fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
                                     "GGUF nested array seek overflow: count={inner_count}, elem_size={sz}"
                                 )
                             })?;
-                        r.seek_relative(skip)?;
+                        seek_forward(r, skip, limit)?;
                     } else {
                         let next_depth = depth + 1;
                         if next_depth > MAX_ARRAY_DEPTH {
@@ -970,7 +1114,12 @@ fn skip_value(r: &mut BufReader<File>, root_type: u32) -> Result<()> {
     Ok(())
 }
 
-fn skip_array_elements(r: &mut BufReader<File>, elem_type: u32, count: u64) -> Result<()> {
+fn skip_array_elements<R: Read + Seek>(
+    r: &mut R,
+    elem_type: u32,
+    count: u64,
+    limit: Option<u64>,
+) -> Result<()> {
     if count == 0 {
         return Ok(());
     }
@@ -979,11 +1128,11 @@ fn skip_array_elements(r: &mut BufReader<File>, elem_type: u32, count: u64) -> R
             .checked_mul(sz)
             .and_then(|v| i64::try_from(v).ok())
             .ok_or_else(|| anyhow!("GGUF array seek overflow: count={count}, elem_size={sz}"))?;
-        r.seek_relative(skip)?;
+        seek_forward(r, skip, limit)?;
         return Ok(());
     }
     for _ in 0..count {
-        skip_value(r, elem_type)?;
+        skip_value(r, elem_type, limit)?;
     }
     Ok(())
 }
@@ -992,20 +1141,22 @@ fn read_tensors<R: Read + Seek>(
     r: &mut R,
     count: u64,
     out: &mut Vec<RawTensor>,
+    limit: Option<u64>,
 ) -> Result<()> {
+    let is_bounded = limit.is_some();
     out.reserve(count.min(100_000) as usize);
     for _ in 0..count {
-        let name = read_string(r)?;
-        let n_dims = read_u32(r)?;
+        let name = read_string(r, is_bounded)?;
+        let n_dims = read_u32(r, is_bounded)?;
         if n_dims > 16 {
             bail!("unreasonable tensor rank {n_dims} for '{name}'");
         }
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
-            dims.push(read_u64(r)?);
+            dims.push(read_u64(r, is_bounded)?);
         }
-        let ggml_type = read_u32(r)?;
-        let _offset = read_u64(r)?;
+        let ggml_type = read_u32(r, is_bounded)?;
+        let _offset = read_u64(r, is_bounded)?;
         out.push(RawTensor {
             name,
             dims,
@@ -1015,8 +1166,13 @@ fn read_tensors<R: Read + Seek>(
     Ok(())
 }
 
-fn read_int_as_u32(r: &mut BufReader<File>, key: &str, value_type: u32) -> Result<Option<u32>> {
-    match read_int_as_u64(r, key, value_type)? {
+fn read_int_as_u32<R: Read + Seek>(
+    r: &mut R,
+    key: &str,
+    value_type: u32,
+    limit: Option<u64>,
+) -> Result<Option<u32>> {
+    match read_int_as_u64(r, key, value_type, limit)? {
         Some(v) => Ok(Some(u32::try_from(v).with_context(|| {
             format!("metadata key '{key}' value {v} exceeds u32::MAX")
         })?)),
@@ -1024,86 +1180,93 @@ fn read_int_as_u32(r: &mut BufReader<File>, key: &str, value_type: u32) -> Resul
     }
 }
 
-fn read_int_as_u64(r: &mut BufReader<File>, key: &str, value_type: u32) -> Result<Option<u64>> {
+fn read_int_as_u64<R: Read + Seek>(
+    r: &mut R,
+    key: &str,
+    value_type: u32,
+    limit: Option<u64>,
+) -> Result<Option<u64>> {
+    let is_bounded = limit.is_some();
     let val = match value_type {
-        0 => Some(u64::from(read_u8(r)?)),
+        0 => Some(u64::from(read_u8(r, is_bounded)?)),
         1 => {
-            let v = read_u8(r)? as i8;
+            let v = read_u8(r, is_bounded)? as i8;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i8 value: {v}");
             }
             Some(v as u64)
         }
-        2 => Some(u64::from(read_u16(r)?)),
+        2 => Some(u64::from(read_u16(r, is_bounded)?)),
         3 => {
-            let v = read_u16(r)? as i16;
+            let v = read_u16(r, is_bounded)? as i16;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i16 value: {v}");
             }
             Some(v as u64)
         }
-        4 => Some(u64::from(read_u32(r)?)),
+        4 => Some(u64::from(read_u32(r, is_bounded)?)),
         5 => {
-            let v = read_u32(r)? as i32;
+            let v = read_u32(r, is_bounded)? as i32;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i32 value: {v}");
             }
             Some(v as u64)
         }
-        10 => Some(read_u64(r)?),
+        10 => Some(read_u64(r, is_bounded)?),
         11 => {
-            let v = read_u64(r)? as i64;
+            let v = read_u64(r, is_bounded)? as i64;
             if v < 0 {
                 bail!("metadata key '{key}' has negative i64 value: {v}");
             }
             Some(v as u64)
         }
         _ => {
-            skip_value(r, value_type)?;
+            skip_value(r, value_type, limit)?;
             None
         }
     };
     Ok(val)
 }
 
-fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
+fn read_u8<R: Read>(r: &mut R, is_bounded: bool) -> Result<u8> {
     let mut buf = [0u8; 1];
-    r.read_exact(&mut buf)?;
+    read_exact_or_truncated(r, &mut buf, is_bounded)?;
     Ok(buf[0])
 }
 
-fn read_u16<R: Read>(r: &mut R) -> Result<u16> {
+fn read_u16<R: Read>(r: &mut R, is_bounded: bool) -> Result<u16> {
     let mut buf = [0u8; 2];
-    r.read_exact(&mut buf)?;
+    read_exact_or_truncated(r, &mut buf, is_bounded)?;
     Ok(u16::from_le_bytes(buf))
 }
 
-fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
+fn read_u32<R: Read>(r: &mut R, is_bounded: bool) -> Result<u32> {
     let mut buf = [0u8; 4];
-    r.read_exact(&mut buf)?;
+    read_exact_or_truncated(r, &mut buf, is_bounded)?;
     Ok(u32::from_le_bytes(buf))
 }
 
-fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
+fn read_u64<R: Read>(r: &mut R, is_bounded: bool) -> Result<u64> {
     let mut buf = [0u8; 8];
-    r.read_exact(&mut buf)?;
+    read_exact_or_truncated(r, &mut buf, is_bounded)?;
     Ok(u64::from_le_bytes(buf))
 }
 
-fn read_string<R: Read>(r: &mut R) -> Result<String> {
-    let len = read_u64(r)?;
+fn read_string<R: Read>(r: &mut R, is_bounded: bool) -> Result<String> {
+    let len = read_u64(r, is_bounded)?;
     if len > 16 * 1024 * 1024 {
         bail!("GGUF string exceeds 16 MiB safety limit: {len}");
     }
     let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
+    read_exact_or_truncated(r, &mut buf, is_bounded)?;
     String::from_utf8(buf).context("invalid UTF-8 in GGUF string")
 }
 
-fn skip_string(r: &mut BufReader<File>) -> Result<()> {
-    let len = read_u64(r)?;
+fn skip_string<R: Read + Seek>(r: &mut R, limit: Option<u64>) -> Result<()> {
+    let is_bounded = limit.is_some();
+    let len = read_u64(r, is_bounded)?;
     let skip = i64::try_from(len).context("GGUF string length overflow")?;
-    r.seek_relative(skip)?;
+    seek_forward(r, skip, limit)?;
     Ok(())
 }
 

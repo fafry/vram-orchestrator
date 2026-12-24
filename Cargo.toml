@@ -1,6 +1,6 @@
 [package]
 name = "vram-orchestrator"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "VRAM-aware local LLM orchestrator and llama-server supervisor for 6-12 GB NVIDIA GPUs"
 license = "MIT"
@@ -16,16 +16,19 @@ nvml-wrapper = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
@@ -38,6 +41,7 @@ windows-sys = { version = "0.59", features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls"] }
 
 [dev-dependencies]
 tempfile = "3.14"

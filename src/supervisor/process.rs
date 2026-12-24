@@ -26,6 +26,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
+use crate::discovery::{
+    DiscoveryStatusSummary, DownloadManager, FitVerdict, HfClient, ModelCatalog, ModelSource,
+    ScanSummary,
+};
 use crate::doctor::probe_backend_binary;
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use crate::hardware::{HardwareProfile, VramTier};
@@ -206,6 +210,9 @@ pub struct AdminModelInfo {
     pub desired_ctx: u32,
     pub mmproj_enabled: bool,
     pub file_size_gb: Option<f64>,
+    pub source: ModelSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit_verdict: Option<FitVerdict>,
     pub tuned: bool,
     pub tuned_summary: Option<AdminTunedSummary>,
     pub prediction: Option<AdminModelPrediction>,
@@ -279,6 +286,7 @@ pub struct AdminStatus {
     pub active_preset: String,
     pub available_presets: Vec<AdminPresetItem>,
     pub security: AdminSecurityStatus,
+    pub discovery: DiscoveryStatusSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1230,10 +1238,12 @@ pub struct Supervisor {
     gpu_count: usize,
     cached_driver_version: Option<String>,
     cached_backend_versions: BTreeMap<String, Option<String>>,
-    cached_models_info: Vec<AdminModelInfo>,
+    cached_models_info: StdRwLock<BTreeMap<String, AdminModelInfo>>,
     cached_model_meta: StdRwLock<BTreeMap<String, (GgufModelInfo, u64)>>,
     cached_predictions: StdRwLock<BTreeMap<String, (usize, AdminModelPrediction)>>,
-    models: BTreeMap<String, ModelProfile>,
+    catalog: ModelCatalog,
+    hf_client: HfClient,
+    downloader: DownloadManager,
     presets: Vec<PresetProfile>,
     vram: Arc<dyn VramProvider>,
     runner: Arc<dyn BackendRunner>,
@@ -1331,22 +1341,36 @@ impl Supervisor {
             }
         }
         let presets = config.resolved_presets();
-        let map: BTreeMap<String, ModelProfile> =
-            models.into_iter().map(|m| (m.id.clone(), m)).collect();
-        let cached_models_info = map
-            .values()
-            .map(|m| build_model_info(&config, m))
-            .collect();
+        let catalog = ModelCatalog::new(&config, models.clone());
+        let hf_client = HfClient::from_config(&config.discovery)
+            .unwrap_or_else(|_| HfClient::from_config(&crate::config::DiscoveryConfig::default()).expect("default HfClient"));
+        let downloader = DownloadManager::new(
+            hf_client.clone(),
+            catalog.clone(),
+            Arc::clone(&vram),
+            None,
+        )
+        .expect("failed to initialize DownloadManager");
+
+        let mut cached_info_map = BTreeMap::new();
+        for entry in catalog.entries() {
+            cached_info_map.insert(
+                entry.profile.id.clone(),
+                build_model_info(&config, &entry.profile, entry.source, entry.fit_verdict, entry.total_bytes),
+            );
+        }
         Self {
             config,
             gpu_index,
             gpu_count,
             cached_driver_version,
             cached_backend_versions,
-            cached_models_info,
+            cached_models_info: StdRwLock::new(cached_info_map),
             cached_model_meta: StdRwLock::new(BTreeMap::new()),
             cached_predictions: StdRwLock::new(BTreeMap::new()),
-            models: map,
+            catalog,
+            hf_client,
+            downloader,
             presets,
             vram,
             runner,
@@ -1378,8 +1402,75 @@ impl Supervisor {
         }
     }
 
-    pub fn model_profiles(&self) -> Vec<&ModelProfile> {
-        self.models.values().collect()
+    pub fn model_profiles(&self) -> Vec<ModelProfile> {
+        self.catalog.profiles()
+    }
+
+    pub fn catalog(&self) -> &ModelCatalog {
+        &self.catalog
+    }
+
+    pub fn hf_client(&self) -> &HfClient {
+        &self.hf_client
+    }
+
+    pub fn downloader(&self) -> &DownloadManager {
+        &self.downloader
+    }
+
+    pub fn app_config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn vram_provider(&self) -> &Arc<dyn VramProvider> {
+        &self.vram
+    }
+
+    /// Rescans all configured local `scan_dirs`, refreshes cached model info,
+    /// and warms up performance predictions for newly discovered models.
+    pub async fn rescan_models(self: &Arc<Self>) -> Result<ScanSummary> {
+        let summary = self.catalog.rescan_async(Arc::clone(&self.vram)).await?;
+        let entries = self.catalog.entries();
+        let mut next_info = BTreeMap::new();
+        let mut new_ids = Vec::new();
+        for entry in &entries {
+            let info = build_model_info(
+                &self.config,
+                &entry.profile,
+                entry.source,
+                entry.fit_verdict,
+                entry.total_bytes,
+            );
+            if let Some(meta) = &entry.metadata {
+                if let Ok(mut meta_guard) = self.cached_model_meta.write() {
+                    meta_guard.insert(entry.profile.id.clone(), (meta.clone(), entry.total_bytes));
+                }
+            }
+            if !self
+                .cached_predictions
+                .read()
+                .ok()
+                .is_some_and(|g| g.contains_key(&entry.profile.id))
+            {
+                new_ids.push(entry.profile.id.clone());
+            }
+            next_info.insert(entry.profile.id.clone(), info);
+        }
+        if let Ok(mut g) = self.cached_models_info.write() {
+            *g = next_info;
+        }
+        if !new_ids.is_empty() {
+            let sup = Arc::clone(self);
+            tokio::spawn(async move {
+                for id in new_ids {
+                    if sup.shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = sup.predict_model_async(&id).await;
+                }
+            });
+        }
+        Ok(summary)
     }
 
     /// Replaces the attached [`ProfileStore`] (useful for integration tests or custom paths).
@@ -1399,7 +1490,7 @@ impl Supervisor {
         &self,
         model_id: &str,
     ) -> Result<AdminPredictResponse, SupervisorError> {
-        let Some(profile) = self.models.get(model_id).cloned() else {
+        let Some(profile) = self.catalog.get_profile(model_id) else {
             return Err(SupervisorError::ModelNotFound(model_id.to_string()));
         };
 
@@ -1452,7 +1543,7 @@ impl Supervisor {
         let history_len = history.len();
         let model_id_owned = model_id.to_string();
 
-        let resp = tokio::task::spawn_blocking(move || {
+        let (resp, fit_verdict) = tokio::task::spawn_blocking(move || {
             let hw = HardwareProfile::collect(vram.as_ref(), &RealHostTelemetry, gpu_idx);
             let host_info = RealHostTelemetry.query_host();
             let vram_info = hw
@@ -1479,6 +1570,12 @@ impl Supervisor {
                 });
             let plan =
                 solve_with_options(&model_info, None, None, &vram_info, &host_info, &solver_cfg);
+            let policy = crate::tuner::tier_policy::TierTuningPolicy::for_tier(
+                hw.primary_vram_tier(),
+                crate::tuner::tier_policy::detect_windows_wddm(),
+                hw.memory.total_ram_bytes / MIB,
+            );
+            let fit = crate::discovery::compute_fit_verdict(&plan, &hw, &policy);
             let tuning = TuningConfig::from_solve_result(&plan, &solver_cfg, &host_info);
             let pred = PerformanceModel::new().predict(
                 &hw,
@@ -1489,14 +1586,17 @@ impl Supervisor {
                 &plan,
                 &history,
             );
-            AdminPredictResponse {
-                model_id: model_id_owned,
-                gpu_name: hw.selected_gpu().map(|g| g.name.clone()),
-                vram_tier: hw.primary_vram_tier(),
-                strategy: format!("{:?}", plan.strategy),
-                context_size: plan.ctx_size,
-                prediction: pred,
-            }
+            (
+                AdminPredictResponse {
+                    model_id: model_id_owned,
+                    gpu_name: hw.selected_gpu().map(|g| g.name.clone()),
+                    vram_tier: hw.primary_vram_tier(),
+                    strategy: format!("{:?}", plan.strategy),
+                    context_size: plan.ctx_size,
+                    prediction: pred,
+                },
+                fit,
+            )
         })
         .await
         .map_err(|e| SupervisorError::MetadataError {
@@ -1504,6 +1604,11 @@ impl Supervisor {
             reason: format!("predict task panicked: {e}"),
         })?;
 
+        if let Ok(mut info_guard) = self.cached_models_info.write() {
+            if let Some(info) = info_guard.get_mut(model_id) {
+                info.fit_verdict = Some(fit_verdict);
+            }
+        }
         if let Ok(mut guard) = self.cached_predictions.write() {
             guard.insert(
                 model_id.to_string(),
@@ -1518,7 +1623,12 @@ impl Supervisor {
     /// without re-reading GGUF files on subsequent 2.5-second polls.
     pub fn spawn_prediction_warmup(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let sup = Arc::clone(self);
-        let model_ids: Vec<String> = self.models.keys().cloned().collect();
+        let model_ids: Vec<String> = self
+            .catalog
+            .profiles()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
         tokio::spawn(async move {
             for id in model_ids {
                 if sup.shutting_down.load(Ordering::Acquire) {
@@ -1543,8 +1653,8 @@ impl Supervisor {
             .into_iter()
             .map(|profile| {
                 let backend_ver = self
-                    .models
-                    .get(&profile.key.model_id)
+                    .catalog
+                    .get_profile(&profile.key.model_id)
                     .and_then(|m| self.config.resolve_backend(m.backend.as_deref()).ok())
                     .and_then(|(bname, _)| self.cached_backend_versions.get(&bname).cloned().flatten());
                 let compatible = profile
@@ -1584,7 +1694,7 @@ impl Supervisor {
     }
 
     pub fn has_model(&self, model_id: &str) -> bool {
-        self.models.contains_key(model_id)
+        self.catalog.contains(model_id)
     }
 
     /// Resolves configured authentication secrets (expanding `env:VAR_NAME`).
@@ -1814,8 +1924,8 @@ impl Supervisor {
                         .map(|e| e.architecture.clone())
                 });
                 let arch_key = active_arch.or_else(|| {
-                    self.models
-                        .get(id)
+                    self.catalog
+                        .get_profile(id)
                         .and_then(|p| self.metadata_loader.load(&p.path).ok())
                         .map(|m| m.architecture)
                 });
@@ -2344,12 +2454,34 @@ impl Supervisor {
                 .is_some_and(|s| !s.trim().is_empty());
 
         let cached_preds = self.cached_predictions.read().ok();
+        let cached_info = self.cached_models_info.read().ok();
         let models: Vec<AdminModelInfo> = self
-            .cached_models_info
-            .iter()
-            .map(|m| {
-                let mut item = m.clone();
-                if let Some(best) = self.profile_store.find_best_for_model(&m.id) {
+            .catalog
+            .entries()
+            .into_iter()
+            .map(|entry| {
+                let id = entry.profile.id.clone();
+                let mut item = cached_info
+                    .as_ref()
+                    .and_then(|g| g.get(&id).cloned())
+                    .unwrap_or_else(|| {
+                        build_model_info(
+                            &self.config,
+                            &entry.profile,
+                            entry.source,
+                            entry.fit_verdict,
+                            entry.total_bytes,
+                        )
+                    });
+                item.source = entry.source;
+                if entry.fit_verdict.is_some() {
+                    item.fit_verdict = entry.fit_verdict;
+                }
+                if entry.total_bytes > 0 {
+                    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+                    item.file_size_gb = Some(((entry.total_bytes as f64 / GIB) * 100.0).round() / 100.0);
+                }
+                if let Some(best) = self.profile_store.find_best_for_model(&id) {
                     item.tuned = true;
                     item.tuned_summary = Some(AdminTunedSummary {
                         profile_id: best.id,
@@ -2362,7 +2494,7 @@ impl Supervisor {
                 }
                 if let Some(pred) = cached_preds
                     .as_ref()
-                    .and_then(|g| g.get(&m.id))
+                    .and_then(|g| g.get(&id))
                     .map(|(_, p)| p.clone())
                 {
                     item.prediction = Some(pred);
@@ -2370,7 +2502,14 @@ impl Supervisor {
                 item
             })
             .collect();
+        drop(cached_info);
         drop(cached_preds);
+
+        let discovery = DiscoveryStatusSummary {
+            scan_dirs_count: self.catalog.scan_dirs().len(),
+            download_dir_configured: self.downloader.download_dir().is_some(),
+            active_downloads: self.downloader.active_count(),
+        };
 
         AdminStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2396,6 +2535,7 @@ impl Supervisor {
                 auth_enabled,
                 admin_localhost_only: self.config.server.admin_localhost_only,
             },
+            discovery,
         }
     }
 
@@ -2436,9 +2576,8 @@ impl Supervisor {
         force_load: bool,
     ) -> Result<ModelLease, SupervisorError> {
         let profile = self
-            .models
-            .get(model_id)
-            .cloned()
+            .catalog
+            .get_profile(model_id)
             .ok_or_else(|| SupervisorError::ModelNotFound(model_id.to_string()))?;
 
         if self.shutting_down.load(Ordering::Acquire) {
@@ -3388,17 +3527,31 @@ fn compute_model_file_size_gb(path: &Path) -> Option<f64> {
     Some(((total_bytes as f64 / GIB) * 100.0).round() / 100.0)
 }
 
-fn build_model_info(config: &AppConfig, m: &ModelProfile) -> AdminModelInfo {
+fn build_model_info(
+    config: &AppConfig,
+    m: &ModelProfile,
+    source: ModelSource,
+    fit_verdict: Option<FitVerdict>,
+    total_bytes: u64,
+) -> AdminModelInfo {
+    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
     let backend = config
         .resolve_backend(m.backend.as_deref())
         .map(|(k, _)| k)
         .unwrap_or_else(|_| m.backend.clone().unwrap_or_else(|| "default".to_string()));
+    let file_size_gb = if total_bytes > 0 {
+        Some(((total_bytes as f64 / GIB) * 100.0).round() / 100.0)
+    } else {
+        compute_model_file_size_gb(&m.path)
+    };
     AdminModelInfo {
         id: m.id.clone(),
         backend,
         desired_ctx: m.target_context.unwrap_or(config.solver.target_context),
         mmproj_enabled: m.mmproj_path.is_some(),
-        file_size_gb: compute_model_file_size_gb(&m.path),
+        file_size_gb,
+        source,
+        fit_verdict,
         tuned: false,
         tuned_summary: None,
         prediction: None,

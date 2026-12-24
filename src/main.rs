@@ -13,6 +13,9 @@ use vram_orchestrator::benchmark::{
     BenchmarkEngine, BenchmarkEnvironment, BenchmarkRequest, BenchmarkResult, BenchmarkSpec,
 };
 use vram_orchestrator::config::{is_loopback_host, AppConfig, KvCacheType};
+use vram_orchestrator::discovery::{
+    curated_recommendations, DownloadManager, DownloadStatus, HfClient, ModelCatalog,
+};
 use vram_orchestrator::doctor::{collect_doctor_report, format_doctor_text, probe_backend_binary};
 use vram_orchestrator::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use vram_orchestrator::hardware::HardwareProfile;
@@ -233,6 +236,54 @@ enum Commands {
     Profiles {
         #[command(subcommand)]
         action: ProfilesAction,
+    },
+
+    /// Scan local directories for GGUF models, group split shards, attach mmproj, and score FitVerdict.
+    Scan {
+        /// Override directories to scan (defaults to `[discovery] scan_dirs` + legacy `models_dir`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+
+        /// Output scan results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Search Hugging Face GGUF models, inspect a repository's quants, or list offline tier recommendations.
+    Discover {
+        /// Search query for Hugging Face GGUF repositories.
+        #[arg(long)]
+        query: Option<String>,
+
+        /// Inspect all quants of a specific Hugging Face repository (`org/repo`).
+        #[arg(long)]
+        repo: Option<String>,
+
+        /// Maximum search results or probed quants (default: 10).
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+
+        /// Output results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Download a GGUF quant (all shards + optional mmproj) from Hugging Face with resume & SHA256 check.
+    Pull {
+        /// Hugging Face repository ID (`org/repo`).
+        repo: String,
+
+        /// Quantization label to download (e.g. `Q4_K_M`, `IQ4_XS`, `UD-IQ2_XS`).
+        #[arg(long)]
+        quant: String,
+
+        /// Also download matching `mmproj*.gguf` projector if available.
+        #[arg(long)]
+        with_mmproj: bool,
+
+        /// Override target download directory (defaults to `[discovery] download_dir` or `scan_dirs[0]`).
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
 }
 
@@ -642,7 +693,10 @@ async fn main() -> Result<()> {
         | Commands::Bench { .. }
         | Commands::Optimize { .. }
         | Commands::Predict { .. }
-        | Commands::Profiles { .. } => "warn",
+        | Commands::Profiles { .. }
+        | Commands::Scan { .. }
+        | Commands::Discover { .. }
+        | Commands::Pull { .. } => "warn",
         Commands::Serve { .. } => "info",
     };
     let force_stderr_logs = matches!(
@@ -652,6 +706,9 @@ async fn main() -> Result<()> {
             | Commands::Optimize { .. }
             | Commands::Predict { .. }
             | Commands::Profiles { .. }
+            | Commands::Scan { .. }
+            | Commands::Discover { .. }
+            | Commands::Pull { .. }
     );
     let env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
@@ -1078,6 +1135,17 @@ async fn main() -> Result<()> {
             let runner = Arc::new(LlamaServerRunner::new()?);
             let vram = Arc::new(NvmlProvider);
             let supervisor = Arc::new(Supervisor::new(cfg, models, vram, runner));
+            if !supervisor.catalog().scan_dirs().is_empty() {
+                match supervisor.rescan_models().await {
+                    Ok(summary) => info!(
+                        total = summary.total_models,
+                        discovered = summary.discovered_models,
+                        incomplete = summary.incomplete_models,
+                        "initial local model scan completed"
+                    ),
+                    Err(e) => warn!(error = %e, "initial local model scan failed"),
+                }
+            }
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             let idle_task = supervisor.spawn_idle_watcher(shutdown_rx.clone());
             let yield_task = supervisor.spawn_auto_yield_watcher(shutdown_rx.clone());
@@ -1183,11 +1251,11 @@ async fn main() -> Result<()> {
             no_warmup,
             json,
         } => {
-            let models = cfg.resolved_models()?;
+            let models = resolve_cli_models(&cfg, &NvmlProvider).await?;
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration"))?;
+                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1388,11 +1456,11 @@ async fn main() -> Result<()> {
             let max_trials_val = max_trials.unwrap_or_else(|| budget_val.max_trials()).max(1);
             let apply_winner = !no_apply && !dry_plan;
 
-            let models = cfg.resolved_models()?;
+            let models = resolve_cli_models(&cfg, &NvmlProvider).await?;
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration"))?;
+                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1543,11 +1611,11 @@ async fn main() -> Result<()> {
             store,
             json,
         } => {
-            let models = cfg.resolved_models()?;
+            let models = resolve_cli_models(&cfg, &NvmlProvider).await?;
             let profile = models
                 .into_iter()
                 .find(|m| m.id == model)
-                .with_context(|| format!("model '{model}' not found in configuration"))?;
+                .with_context(|| format!("model '{model}' not found in configuration or scan_dirs"))?;
 
             let mut solver_cfg = cfg.solver.clone();
             profile.apply_to_solver(&mut solver_cfg);
@@ -1782,7 +1850,286 @@ async fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::Scan { dir, json } => {
+            if let Some(d) = dir {
+                cfg.discovery.scan_dirs = vec![d];
+                cfg.models_dir = None;
+            }
+            let catalog = ModelCatalog::new(&cfg, cfg.models.clone());
+            let summary = catalog.rescan_async(Arc::new(NvmlProvider)).await?;
+            let entries = catalog.entries();
+            if json {
+                let payload = serde_json::json!({
+                    "summary": summary,
+                    "models": entries,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "=== vram-orchestrator scan ({} total: {} config, {} discovered, {} incomplete) ===",
+                    summary.total_models,
+                    summary.config_models,
+                    summary.discovered_models,
+                    summary.incomplete_models
+                );
+                if entries.is_empty() {
+                    println!("  No GGUF models found.");
+                } else {
+                    println!(
+                        "  {:<32} {:<10} {:>9} {:>7} {:<10} {:<14} Strategy",
+                        "ID", "Source", "Size", "Shards", "MMProj", "Fit"
+                    );
+                    for e in &entries {
+                        let size_gb = e.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let mm = if e.mmproj_path.is_some() { "yes" } else { "no" };
+                        let fit = if !e.complete {
+                            "Incomplete"
+                        } else {
+                            e.fit_verdict.map(|v| v.display_label()).unwrap_or("—")
+                        };
+                        let strat = e
+                            .strategy_label
+                            .as_deref()
+                            .or(e.parse_error.as_deref())
+                            .unwrap_or("—");
+                        println!(
+                            "  {:<32} {:<10} {:>7.2} G {:>7} {:<10} {:<14} {}",
+                            e.profile.id,
+                            e.source.as_str(),
+                            size_gb,
+                            e.shards.len(),
+                            mm,
+                            fit,
+                            strat
+                        );
+                    }
+                }
+                for err in &summary.errors {
+                    eprintln!("  WARN: {err}");
+                }
+            }
+        }
+
+        Commands::Discover {
+            query,
+            repo,
+            limit,
+            json,
+        } => {
+            let gpu_idx = cfg.solver.gpu_index;
+            let hw = tokio::task::spawn_blocking(move || {
+                HardwareProfile::collect(&NvmlProvider, &RealHostTelemetry, gpu_idx)
+            })
+            .await
+            .context("hardware probe panicked")?;
+            let tier = hw.primary_vram_tier();
+            let hf = HfClient::from_config(&cfg.discovery)?;
+
+            if let Some(repo_id) = repo {
+                let config_dir = cli.config.as_deref().and_then(|p| p.parent());
+                let store_path =
+                    resolve_profile_store_path(&cfg.tuner.profile_store_path, config_dir);
+                let history = ProfileStore::load_or_default(Some(store_path)).history_snapshot();
+                let res = hf
+                    .inspect_repo(&repo_id, limit.min(12), &hw, &cfg.solver, &history)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "=== Inspect: {} ({} | {}) ===",
+                        res.repo_id,
+                        res.gpu_name.as_deref().unwrap_or("CPU-only"),
+                        res.vram_tier.display_label()
+                    );
+                    if !res.mmproj_files.is_empty() {
+                        println!(
+                            "  MMProj available: {}",
+                            res.mmproj_files
+                                .iter()
+                                .map(|m| m.filename.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    println!(
+                        "  {:<22} {:>8} {:>6} {:<12} {:>9} {:>9} {:>9}  Source",
+                        "Quant", "Size", "Shard", "Fit", "VRAM MB", "RAM MB", "Est tok/s"
+                    );
+                    for q in &res.quants {
+                        let size_gb = q.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                        let tps = q
+                            .prediction
+                            .as_ref()
+                            .map(|p| format!("{:.1}", p.predicted_decode_tps))
+                            .unwrap_or_else(|| "—".to_string());
+                        let src = if q.estimated_without_header {
+                            "size-est"
+                        } else {
+                            "hdr-range"
+                        };
+                        println!(
+                            "  {:<22} {:>6.2} G {:>6} {:<12} {:>9.0} {:>9.0} {:>9}  {}",
+                            q.quant_name,
+                            size_gb,
+                            q.shard_count,
+                            q.fit_verdict.display_label(),
+                            q.predicted_vram_mb,
+                            q.ram_offload_mb,
+                            tps,
+                            src
+                        );
+                    }
+                }
+            } else if let Some(q) = query {
+                let repos = hf.search_models(&q, limit).await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&repos)?);
+                } else {
+                    println!("=== Hugging Face GGUF Search: '{q}' ({} results) ===", repos.len());
+                    for r in &repos {
+                        println!(
+                            "  - {:<52} dl={:<8} likes={}",
+                            r.repo_id, r.downloads, r.likes
+                        );
+                    }
+                }
+            } else {
+                let recs = curated_recommendations(tier);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&recs)?);
+                } else {
+                    let gpu_name = hw
+                        .selected_gpu()
+                        .map(|g| g.name.as_str())
+                        .unwrap_or("CPU-only");
+                    println!(
+                        "=== Recommended GGUF Models (offline catalog) — {} | {} ({}) ===",
+                        gpu_name,
+                        tier.as_str(),
+                        tier.display_label()
+                    );
+                    for r in &recs {
+                        let mark = if r.recommended_for_current_tier { "*" } else { " " };
+                        let moe = if r.is_moe { " [MoE]" } else { "" };
+                        let vis = if r.supports_vision { " [Vision]" } else { "" };
+                        println!(
+                            " {mark} {:<44} {:<18} min={:<20}{moe}{vis}",
+                            r.repo_id,
+                            r.params_label,
+                            r.min_vram_tier.as_str()
+                        );
+                        println!(
+                            "     quants: {} | {}",
+                            r.suggested_quants.join(", "),
+                            r.description
+                        );
+                    }
+                    println!("\nTip: pass --query <text> to search Hugging Face or --repo <org/repo> to inspect quants.");
+                }
+            }
+        }
+
+        Commands::Pull {
+            repo,
+            quant,
+            with_mmproj,
+            dir,
+        } => {
+            if let Some(d) = dir.clone() {
+                cfg.discovery.download_dir = Some(d);
+            }
+            if cfg.discovery.effective_download_dir().is_none() {
+                bail!("download_dir is not configured; pass --dir <path> or set [discovery] download_dir / scan_dirs in config.toml");
+            }
+            let hf = HfClient::from_config(&cfg.discovery)?;
+            let (quants, mmprojs) = hf.fetch_repo_tree(&repo).await?;
+            let matched = quants
+                .into_iter()
+                .find(|q| q.quant_name.eq_ignore_ascii_case(quant.trim()))
+                .with_context(|| format!("quant '{quant}' not found in '{repo}'"))?;
+            let mut files = matched.files;
+            if with_mmproj {
+                if let Some(mp) = mmprojs.into_iter().next() {
+                    files.push(mp);
+                } else {
+                    eprintln!("WARN: no mmproj*.gguf found in '{repo}'; continuing without mmproj");
+                }
+            }
+            let catalog = ModelCatalog::new(&cfg, cfg.models.clone());
+            let vram: Arc<dyn VramProvider> = Arc::new(NvmlProvider);
+            let mgr = DownloadManager::new(hf, catalog, vram, None)?;
+            let job = mgr.enqueue(repo.clone(), matched.quant_name.clone(), files, with_mmproj, dir)?;
+            eprintln!(
+                "Downloading {} ({}) -> {} ({:.2} GiB)...",
+                job.repo_id,
+                job.quant_name,
+                job.target_dir.display(),
+                job.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let Some(cur) = mgr.get_job(&job.id) else {
+                    break;
+                };
+                match &cur.status {
+                    DownloadStatus::Queued => {}
+                    DownloadStatus::Downloading => {
+                        let pct = if cur.total_bytes > 0 {
+                            (cur.downloaded_bytes as f64 / cur.total_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let mib_s = cur.speed_bytes_per_sec as f64 / (1024.0 * 1024.0);
+                        let eta = cur
+                            .eta_sec
+                            .map(|s| format!("{s}s"))
+                            .unwrap_or_else(|| "—".to_string());
+                        eprint!(
+                            "\r  {:>5.1}%  {:.1}/{:.1} MiB  {:.2} MB/s  ETA {}  {}   ",
+                            pct,
+                            cur.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            cur.total_bytes as f64 / (1024.0 * 1024.0),
+                            mib_s,
+                            eta,
+                            cur.current_file.as_deref().unwrap_or("")
+                        );
+                    }
+                    DownloadStatus::Verifying => {
+                        eprint!("\r  Verifying SHA256 for {}...   ", cur.current_file.as_deref().unwrap_or(""));
+                    }
+                    DownloadStatus::Completed => {
+                        eprintln!("\nCompleted: {} ({})", cur.repo_id, cur.quant_name);
+                        break;
+                    }
+                    DownloadStatus::Cancelled => {
+                        eprintln!("\nCancelled: {}", cur.id);
+                        bail!("download cancelled");
+                    }
+                    DownloadStatus::Failed(msg) => {
+                        eprintln!("\nFailed: {msg}");
+                        bail!("download failed: {msg}");
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+async fn resolve_cli_models(
+    cfg: &AppConfig,
+    vram: &NvmlProvider,
+) -> Result<Vec<vram_orchestrator::config::ModelProfile>> {
+    let initial = cfg.resolved_models()?;
+    let scan_dirs = cfg.effective_scan_dirs();
+    if scan_dirs.is_empty() {
+        return Ok(initial);
+    }
+    let catalog = ModelCatalog::new(cfg, initial);
+    let _ = vram;
+    let _ = catalog.rescan_async(Arc::new(NvmlProvider)).await?;
+    Ok(catalog.profiles())
 }

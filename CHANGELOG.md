@@ -2,6 +2,42 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.8.0] - 2026-12-24
+
+### Added
+- **Model Discovery Config (`src/config.rs`, `config.example.toml`)**:
+  - Added optional `[discovery]` section with `#[serde(default)]` defaults and 100% backward compatibility: `scan_dirs`, `download_dir` (falls back to `scan_dirs[0]`), `max_scan_depth` (`3`), `default_backend` (`"llama_cpp"`), `default_ctx` (`16384`), `hf_endpoint` (`"https://huggingface.co"`), `hf_token_env` (`"HF_TOKEN"` — env-only, never logged or returned in `/admin/status`), and `verify_sha256` (`true`).
+- **Shared GGUF Header Reader (`src/gguf.rs`)**:
+  - Extracted `parse_gguf_header_from_reader<R: Read + Seek>(reader, total_file_bytes, shard_count, mmproj_bytes)` returning `HeaderTruncated` (via `is_header_truncated`) on short buffers/seeks, sharing `assemble_model_info` with `GgufModelInfo::parse` without duplicating parsing logic. Added `parse_gguf_file`, `GgufMetadata`, and exported split/`mmproj`/`imatrix` filename helpers.
+- **Local Auto-Scanner & Dynamic Catalog (`src/discovery/{mod.rs, types.rs, local.rs, catalog.rs}`)**:
+  - Recursive scanner (`spawn_blocking`) ignoring `.part`/`.tmp`/hidden/`imatrix`, grouping case-insensitive split shards (`*-00001-of-0000N.gguf`) with `missing_shards` detection, auto-attaching `mmproj*.gguf` (sole projector or longest common prefix), caching metadata by `(canonical_path, modified_unix_sec, total_bytes)`, and enforcing `config.toml` precedence on ID or canonical path collision.
+  - Thread-safe `ModelCatalog` (`Arc<RwLock<...>>`) integrated into `Supervisor`, `/v1/models`, `/v1/chat/completions`, `/admin/load`, `/admin/status`, `/admin/predict`, and CLI `bench` / `optimize` / `predict`.
+- **Hugging Face Discover & Remote `Range` Inspection (`src/discovery/huggingface.rs`)**:
+  - Offline-first curated recommendations (`Qwen`, `Gemma`, `Llama`, `DeepSeek`, `Mistral`, 4B–70B) sorted and highlighted for `HardwareProfile::primary_vram_tier()`.
+  - Explicit-only HF search API (`15s` timeout, optional Bearer token from `hf_token_env`) and repo tree inspection grouping split shards and `mmproj` files.
+  - Remote GGUF header probing via HTTP `Range` (`2 MiB` → single `8 MiB` retry on `HeaderTruncated`, 15-min in-memory TTL cache, streaming cap even on `200 OK`), proportional split-header weight scaling, `Solver v2` + `PerformanceModel` scoring, and honest size-based fallback (`estimated_without_header = true`).
+  - `FitVerdict` (`AllGpu`, `HybridOptimal`, `PartialOffload`, `TightSwapRisk`, `TooLarge`): viable sparse MoE `PartialMoeOffload` / `HybridMoeCache` / `MoeDynamicCache` plans running via `mmap` with `headroom >= 0` and `ram_offload <= total_ram * 2.5` are reported as `TightSwapRisk` (`Swap Risk`) instead of `TooLarge`, while Dense and VRAM-exceeding/failed plans stay `TooLarge`.
+- **Resumable Download Manager (`src/discovery/downloader.rs`)**:
+  - Single-active sequential queue (`DownloadManager`) with strict path-traversal/symlink rejection, `canonicalize` containment inside `download_dir`, pre-flight free disk space check (`total_bytes + 2 GiB`, Windows `GetDiskFreeSpaceExW` / Unix `statvfs`) inside `spawn_blocking`, `.part` HTTP `Range` resume (`206` append / `200` restart), pure-Rust `sha2` SHA256 verification before atomic rename, immediate cancellation via `watch::Receiver<bool>`, lazy worker startup, and automatic `ModelCatalog::rescan_async()` on completion.
+- **CLI, Admin API & Web UI `Discover` Tab (`src/main.rs`, `src/proxy/routes.rs`, `src/assets/dashboard.html`)**:
+  - Added CLI subcommands `scan [--dir] [--json]`, `discover [--query] [--repo] [--limit] [--json]`, and `pull <org/repo> --quant <name> [--with-mmproj] [--dir]`.
+  - Added `POST /admin/models/rescan`, `GET /admin/discover/recommended`, `GET /admin/discover/search`, `GET /admin/discover/inspect`, `GET /admin/downloads`, `POST /admin/downloads/start` (`202 Accepted`), and `POST /admin/downloads/cancel` under `auth_middleware` + fail-closed `admin_localhost_only`.
+  - Extended `GET /admin/status` with `models[].source`, `models[].fit_verdict` (also populated during `predict_model_async` warmup), and `discovery: { scan_dirs_count, download_dir_configured, active_downloads }`.
+  - Added `Dashboard` | `Discover` tab switcher (active DL counter), `Rescan Local` button, `AUTO` / `CONFIG` badges, offline-themed `Discover` tab (banner, search, family filters, expandable quant table with `FitVerdict`/VRAM/RAM/`tok/s`/`mmproj`/`Download`, and live `Active & Recent Downloads` progress + `Cancel` + toast). Zero external `http://`/`https://` links.
+- **TLS Strategy (`Cargo.toml`)**: configured `reqwest` with `native-tls` on Windows (OS SChannel, no C compilation) and `rustls-tls` on Unix (no system OpenSSL dev dependency).
+- **Tests (`tests/stage10_discovery.rs`)**: added 7 tests covering local scanner, `HeaderTruncated` reader, remote `Range` GGUF parsing + fallback, multi-shard SHA256 downloader + resume + path traversal + cancel, admin security (fail-closed `403` / `401`), and `FitVerdict` MoE `mmap` classification.
+
+### Русский (v0.8.0)
+
+#### Добавлено
+- **Конфигурация `[discovery]` (`src/config.rs`, `config.example.toml`)**: опциональная секция с `#[serde(default)]` (`scan_dirs`, `download_dir`, `max_scan_depth`, `default_backend`, `default_ctx`, `hf_endpoint`, `hf_token_env`, `verify_sha256`), 100% обратная совместимость.
+- **Общий парсер заголовков GGUF (`src/gguf.rs`)**: выделен `parse_gguf_header_from_reader<R: Read + Seek>` с ошибкой `HeaderTruncated` без дублирования логики `GgufModelInfo::parse`.
+- **Локальный автосканер и динамический каталог (`src/discovery/`)**: группировка split-шардов с `missing_shards`, автопривязка `mmproj`, инкрементальный кэш по `mtime`/размеру, приоритет `config.toml`, интеграция `ModelCatalog` в `Supervisor`, `/v1/*`, `/admin/*` и CLI (`bench`, `optimize`, `predict`).
+- **Hugging Face Discover и `Range`-инспекция (`src/discovery/huggingface.rs`)**: offline-first рекомендации под `VramTier`, поиск, дерево репозитория, чтение заголовка через HTTP `Range` (`2 MiB` → `8 MiB` retry, TTL 15 мин), оценка `Solver v2` + `PerformanceModel` и фолбэк `estimated_without_header = true`. Уточнён `FitVerdict`: рабочие разреженные MoE-планы `PartialMoeOffload` через `mmap` (до `total_ram * 2.5`) получают `TightSwapRisk` (`Swap Risk`) вместо `TooLarge`.
+- **Возобновляемый `DownloadManager` (`src/discovery/downloader.rs`)**: очередь на 1 активную загрузку, защита от path traversal/симлинков, проверка места (`+ 2 GiB`, `GetDiskFreeSpaceExW` / `statvfs`), докачка `.part`, проверка SHA256 (`sha2`), мгновенная отмена и автообновление `ModelCatalog`.
+- **CLI, Admin API и вкладка `Discover` в Web UI**: команды `scan`, `discover`, `pull`, маршруты `/admin/models/rescan`, `/admin/discover/*`, `/admin/downloads/*` под `auth_middleware` + fail-closed `admin_localhost_only`, поля `source`/`fit_verdict`/`discovery` в `/admin/status` и полная вкладка `Discover` в `src/assets/dashboard.html` (без внешних ссылок).
+- **Тесты (`tests/stage10_discovery.rs`)**: 7 тестов на локальном моковом `axum`-сервере (вкл. проверку MoE `mmap` → `TightSwapRisk`).
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

@@ -65,6 +65,13 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/lock", post(admin_lock_handler))
         .route("/admin/unlock", post(admin_unlock_handler))
         .route("/admin/preset", post(admin_preset_handler))
+        .route("/admin/models/rescan", post(admin_models_rescan_handler))
+        .route("/admin/discover/recommended", get(admin_discover_recommended_handler))
+        .route("/admin/discover/search", get(admin_discover_search_handler))
+        .route("/admin/discover/inspect", get(admin_discover_inspect_handler))
+        .route("/admin/downloads", get(admin_downloads_handler))
+        .route("/admin/downloads/start", post(admin_downloads_start_handler))
+        .route("/admin/downloads/cancel", post(admin_downloads_cancel_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/chat/completions", post(proxy_completion_handler))
         .route("/v1/completions", post(proxy_completion_handler))
@@ -233,6 +240,286 @@ struct PresetQuery {
     preset: Option<String>,
     #[serde(default)]
     unload_active: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DiscoverSearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DiscoverInspectQuery {
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    probe_top: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadCancelRequest {
+    id: String,
+    #[serde(default)]
+    cleanup: bool,
+}
+
+async fn admin_models_rescan_handler(State(state): State<ProxyState>) -> Response {
+    match state.supervisor.rescan_models().await {
+        Ok(summary) => Json(
+            serde_json::to_value(summary).unwrap_or_else(|e| json!({"error": e.to_string()})),
+        )
+        .into_response(),
+        Err(e) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            format!("local rescan failed: {e:#}"),
+        ),
+    }
+}
+
+async fn admin_discover_recommended_handler(State(state): State<ProxyState>) -> Response {
+    let vram = Arc::clone(state.supervisor.vram_provider());
+    let gpu_idx = state.supervisor.app_config().solver.gpu_index;
+    let hw = tokio::task::spawn_blocking(move || {
+        crate::hardware::HardwareProfile::collect(
+            vram.as_ref(),
+            &crate::host::RealHostTelemetry,
+            gpu_idx,
+        )
+    })
+    .await;
+    let (gpu_name, tier) = match hw {
+        Ok(profile) => (
+            profile.selected_gpu().map(|g| g.name.clone()),
+            profile.primary_vram_tier(),
+        ),
+        Err(_) => (None, crate::hardware::VramTier::CpuOnly),
+    };
+    let models = crate::discovery::curated_recommendations(tier);
+    let dl_snap = state.supervisor.downloader().snapshot().await;
+    Json(json!({
+        "gpu_name": gpu_name,
+        "vram_tier": tier,
+        "vram_tier_label": tier.display_label(),
+        "download_dir_configured": dl_snap.download_dir_configured,
+        "free_disk_bytes": dl_snap.free_disk_bytes,
+        "scan_dirs_count": state.supervisor.catalog().scan_dirs().len(),
+        "models": models,
+    }))
+    .into_response()
+}
+
+async fn admin_discover_search_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<DiscoverSearchQuery>,
+) -> Response {
+    let q = query.q.unwrap_or_default();
+    let limit = query.limit.unwrap_or(15).clamp(1, 50);
+    match state.supervisor.hf_client().search_models(&q, limit).await {
+        Ok(repos) => Json(json!({
+            "query": q,
+            "count": repos.len(),
+            "repos": repos,
+        }))
+        .into_response(),
+        Err(e) => openai_error(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("{e:#}"),
+        ),
+    }
+}
+
+async fn admin_discover_inspect_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<DiscoverInspectQuery>,
+) -> Response {
+    let Some(repo) = query
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing required query parameter 'repo'".to_string(),
+        );
+    };
+    if let Err(e) = crate::discovery::huggingface::validate_repo_id(repo) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("{e:#}"),
+        );
+    }
+
+    let probe_top = query.probe_top.unwrap_or(4).min(12);
+    let vram = Arc::clone(state.supervisor.vram_provider());
+    let solver_cfg = state.supervisor.app_config().solver.clone();
+    let gpu_idx = solver_cfg.gpu_index;
+    let hw = match tokio::task::spawn_blocking(move || {
+        crate::hardware::HardwareProfile::collect(
+            vram.as_ref(),
+            &crate::host::RealHostTelemetry,
+            gpu_idx,
+        )
+    })
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("hardware probe failed: {e}"),
+            );
+        }
+    };
+    let history = state.supervisor.profile_store().history_snapshot();
+    match state
+        .supervisor
+        .hf_client()
+        .inspect_repo(repo, probe_top, &hw, &solver_cfg, &history)
+        .await
+    {
+        Ok(res) => Json(
+            serde_json::to_value(res).unwrap_or_else(|e| json!({"error": e.to_string()})),
+        )
+        .into_response(),
+        Err(e) => openai_error(
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            format!("{e:#}"),
+        ),
+    }
+}
+
+async fn admin_downloads_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
+    let snap = state.supervisor.downloader().snapshot().await;
+    Json(serde_json::to_value(snap).unwrap_or_else(|e| json!({"error": e.to_string()})))
+}
+
+async fn admin_downloads_start_handler(
+    State(state): State<ProxyState>,
+    body: Bytes,
+) -> Response {
+    let req: crate::discovery::DownloadStartRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid JSON body for /admin/downloads/start: {e}"),
+            );
+        }
+    };
+    let repo = req.repo.trim();
+    let quant = req.quant.trim();
+    if let Err(e) = crate::discovery::huggingface::validate_repo_id(repo) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("{e:#}"),
+        );
+    }
+    if quant.is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "field 'quant' must not be empty".to_string(),
+        );
+    }
+    if state.supervisor.downloader().download_dir().is_none() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "configuration_error",
+            "download_dir is not configured; set [discovery] download_dir or scan_dirs in config.toml".to_string(),
+        );
+    }
+
+    let (quants, mmprojs) = match state.supervisor.hf_client().fetch_repo_tree(repo).await {
+        Ok(t) => t,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_error",
+                format!("{e:#}"),
+            );
+        }
+    };
+    let Some(matched_quant) = quants
+        .into_iter()
+        .find(|q| q.quant_name.eq_ignore_ascii_case(quant))
+    else {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("quant '{quant}' not found in repository '{repo}'"),
+        );
+    };
+    let mut files = matched_quant.files;
+    if req.include_mmproj {
+        let selected = match req.mmproj_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mp) => mmprojs.into_iter().find(|m| m.path == mp || m.filename == mp),
+            None => mmprojs.into_iter().next(),
+        };
+        if let Some(mp) = selected {
+            files.push(mp);
+        }
+    }
+
+    match state.supervisor.downloader().enqueue(
+        repo.to_string(),
+        matched_quant.quant_name,
+        files,
+        req.include_mmproj,
+        None,
+    ) {
+        Ok(job) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::to_value(job).unwrap_or_else(|e| json!({"error": e.to_string()}))),
+        )
+            .into_response(),
+        Err(e) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("{e:#}"),
+        ),
+    }
+}
+
+async fn admin_downloads_cancel_handler(
+    State(state): State<ProxyState>,
+    body: Bytes,
+) -> Response {
+    let req: DownloadCancelRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid JSON body for /admin/downloads/cancel: {e}"),
+            );
+        }
+    };
+    match state
+        .supervisor
+        .downloader()
+        .cancel(req.id.trim(), req.cleanup)
+    {
+        Ok(job) => Json(
+            serde_json::to_value(job).unwrap_or_else(|e| json!({"error": e.to_string()})),
+        )
+        .into_response(),
+        Err(e) => openai_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("{e:#}"),
+        ),
+    }
 }
 
 async fn admin_preset_handler(
