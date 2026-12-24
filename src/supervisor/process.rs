@@ -25,10 +25,10 @@ use tokio::sync::{watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{AppConfig, ModelProfile};
-use crate::gguf::GgufModelInfo;
+use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
+use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use crate::host::{HostTelemetry, RealHostTelemetry};
-use crate::solver::{solve_with_host, OffloadStrategy, SolveResult, MIB};
+use crate::solver::{solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB};
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
@@ -99,6 +99,9 @@ pub struct AdminLaunchPlan {
     pub available_ram_mb: f64,
     pub ram_warning: Option<String>,
     pub draft_model: Option<String>,
+    pub mmproj_enabled: bool,
+    pub mmproj_vram_mb: f64,
+    pub mmproj_offload_cpu: bool,
     pub predicted_vram_mb: f64,
     pub actual_vram_mb: Option<f64>,
     pub base_reserve_mb: u64,
@@ -140,6 +143,20 @@ pub struct AdminTelemetry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AdminPresetItem {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PresetSetReport {
+    pub active_preset: String,
+    pub unloaded_model: Option<String>,
+    pub was_loaded: bool,
+    pub available_presets: Vec<AdminPresetItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminStatus {
     pub state: RuntimePhase,
     pub active_model: Option<AdminActiveModel>,
@@ -149,6 +166,8 @@ pub struct AdminStatus {
     pub wddm_guard: AdminWddmStatus,
     pub telemetry: AdminTelemetry,
     pub game_lock: GameLockStatus,
+    pub active_preset: String,
+    pub available_presets: Vec<AdminPresetItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +200,7 @@ pub struct CalibrationResetReport {
 #[derive(Debug)]
 pub enum SupervisorError {
     ModelNotFound(String),
+    InvalidPreset(String),
     GpuLocked(LockBlockInfo),
     Cancelled { model_id: String, reason: String },
     InsufficientVram { model_id: String, reason: String },
@@ -198,6 +218,7 @@ impl std::fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModelNotFound(id) => write!(f, "model '{id}' not found in configuration"),
+            Self::InvalidPreset(id) => write!(f, "preset '{id}' not found in configuration"),
             Self::GpuLocked(info) => write!(f, "{}", info.message()),
             Self::Cancelled { model_id, reason } => {
                 write!(f, "load cancelled for model '{model_id}': {reason}")
@@ -895,6 +916,9 @@ impl ActiveModelEntry {
                 .draft_model_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            mmproj_enabled: self.plan.mmproj_enabled,
+            mmproj_vram_mb: self.plan.mmproj_vram_mb,
+            mmproj_offload_cpu: self.plan.mmproj_offload_cpu,
             predicted_vram_mb: self.plan.memory.total_projected_bytes as f64 / MIB as f64,
             actual_vram_mb: actual_mb,
             base_reserve_mb: self.base_reserve_mb,
@@ -912,6 +936,7 @@ struct RuntimeSnapshot {
     spillover_reason: Option<String>,
     telemetry: AdminTelemetry,
     game_lock: GameLockState,
+    active_preset: Option<String>,
 }
 
 struct CancelSlotGuard<'a> {
@@ -1076,6 +1101,7 @@ pub struct Supervisor {
     gpu_index: u32,
     gpu_count: usize,
     models: BTreeMap<String, ModelProfile>,
+    presets: Vec<PresetProfile>,
     vram: Arc<dyn VramProvider>,
     runner: Arc<dyn BackendRunner>,
     metadata_loader: Arc<dyn ModelMetadataLoader>,
@@ -1147,12 +1173,14 @@ impl Supervisor {
             ),
             Err(_) => (config.solver.gpu_index.unwrap_or(0), 1),
         };
+        let presets = config.resolved_presets();
         let map = models.into_iter().map(|m| (m.id.clone(), m)).collect();
         Self {
             config,
             gpu_index,
             gpu_count,
             models: map,
+            presets,
             vram,
             runner,
             metadata_loader,
@@ -1168,6 +1196,7 @@ impl Supervisor {
                 spillover_reason: None,
                 telemetry: AdminTelemetry::default(),
                 game_lock: GameLockState::Unlocked,
+                active_preset: None,
             }),
             calibration: StdMutex::new(calibration),
             load_cancel_tx: StdMutex::new(None),
@@ -1184,6 +1213,76 @@ impl Supervisor {
 
     pub fn has_model(&self, model_id: &str) -> bool {
         self.models.contains_key(model_id)
+    }
+
+    /// Resolves configured authentication secrets (expanding `env:VAR_NAME`).
+    pub fn resolve_auth(&self) -> Result<ResolvedAuth> {
+        self.config.server.resolve_auth()
+    }
+
+    /// Returns the currently active preset ID (`"default"` when using model config).
+    pub fn active_preset_id(&self) -> String {
+        self.runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.active_preset.clone())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    /// Returns all selectable presets including virtual `"default"`.
+    pub fn available_presets(&self) -> Vec<AdminPresetItem> {
+        let mut items = Vec::with_capacity(self.presets.len() + 1);
+        items.push(AdminPresetItem {
+            id: "default".to_string(),
+            label: "По конфигу модели".to_string(),
+        });
+        for p in &self.presets {
+            items.push(AdminPresetItem {
+                id: p.id.clone(),
+                label: p.label.clone(),
+            });
+        }
+        items
+    }
+
+    /// Switches the active mode/context preset and optionally unloads any currently loaded model
+    /// so the next request launches with the new budget without blocking the caller on reload.
+    pub async fn set_preset(
+        &self,
+        id: Option<String>,
+        unload_active: bool,
+    ) -> Result<PresetSetReport, SupervisorError> {
+        let normalized = match id.as_deref().map(str::trim) {
+            None | Some("") | Some("default") => None,
+            Some(pid) => {
+                if !self.presets.iter().any(|p| p.id == pid) {
+                    return Err(SupervisorError::InvalidPreset(pid.to_string()));
+                }
+                Some(pid.to_string())
+            }
+        };
+
+        let active_label = normalized.as_deref().unwrap_or("default").to_string();
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.active_preset = normalized;
+        }
+        info!(preset = %active_label, unload_active, "active preset updated");
+
+        let unload = if unload_active {
+            self.manual_unload(false).await
+        } else {
+            UnloadReport {
+                unloaded_model: None,
+                was_loaded: false,
+            }
+        };
+
+        Ok(PresetSetReport {
+            active_preset: active_label,
+            unloaded_model: unload.unloaded_model,
+            was_loaded: unload.was_loaded,
+            available_presets: self.available_presets(),
+        })
     }
 
     fn now_ms(&self) -> u64 {
@@ -1758,6 +1857,8 @@ impl Supervisor {
             },
             telemetry,
             game_lock,
+            active_preset: self.active_preset_id(),
+            available_presets: self.available_presets(),
         }
     }
 
@@ -1848,9 +1949,36 @@ impl Supervisor {
             })?),
             None => None,
         };
+        let mmproj_spec = match &profile.mmproj_path {
+            Some(mp) => {
+                let bytes = estimate_mmproj_bytes(mp).map_err(|e| {
+                    SupervisorError::MetadataError {
+                        model_id: model_id.to_string(),
+                        reason: format!("mmproj error: {e:#}"),
+                    }
+                })?;
+                Some(MmprojSpec {
+                    path: mp.clone(),
+                    bytes,
+                    offload_cpu: profile.mmproj_offload_cpu,
+                })
+            }
+            None => None,
+        };
 
         let mut solver_cfg = self.config.solver.clone();
         profile.apply_to_solver(&mut solver_cfg);
+        // Overlay active runtime preset without mutating the original config.toml.
+        let active_preset_id = self
+            .runtime
+            .read()
+            .ok()
+            .and_then(|rt| rt.active_preset.clone());
+        if let Some(pid) = active_preset_id.as_deref() {
+            if let Some(preset) = self.presets.iter().find(|p| p.id == pid) {
+                preset.apply_to_solver(&mut solver_cfg);
+            }
+        }
         let host_info = RealHostTelemetry.query_host();
 
         // Apply WDDM auto-calibrated extra reserve for this architecture.
@@ -1869,8 +1997,14 @@ impl Supervisor {
                 .min(live_vram.used_bytes);
             let mut dry_cfg = solver_cfg.clone();
             dry_cfg.reclaimable_vram_bytes = reclaimable;
-            let dry_plan =
-                solve_with_host(&model_info, draft_info.as_ref(), &live_vram, &host_info, &dry_cfg);
+            let dry_plan = solve_with_options(
+                &model_info,
+                draft_info.as_ref(),
+                mmproj_spec.as_ref(),
+                &live_vram,
+                &host_info,
+                &dry_cfg,
+            );
             if dry_cfg.strict_gpu
                 && (!dry_plan.strict_gpu_satisfied
                     || dry_plan.memory.headroom_after_load_bytes < 0)
@@ -1929,9 +2063,10 @@ impl Supervisor {
         solver_cfg.reclaimable_vram_bytes = 0;
         let fresh_vram = self.query_vram()?;
         let free_before_bytes = fresh_vram.free_bytes;
-        let final_plan = solve_with_host(
+        let final_plan = solve_with_options(
             &model_info,
             draft_info.as_ref(),
+            mmproj_spec.as_ref(),
             &fresh_vram,
             &host_info,
             &solver_cfg,

@@ -237,6 +237,8 @@ async fn setup_stage4(configured_gpu: Option<u32>, gpus: Vec<VramInfo>) -> Stage
         path: PathBuf::from("qwen.gguf"),
         backend: Some("llama_cpp".into()),
         draft_path: None,
+        mmproj_path: None,
+        mmproj_offload_cpu: false,
         target_context: Some(4096),
         min_context: Some(4096),
         strict_gpu: Some(true),

@@ -22,6 +22,8 @@ pub const MOE_FULL_GPU_NGL: u32 = 999;
 pub const PARTIAL_MOE_EXTRA_BUFFER_BYTES: u64 = 256 * MIB;
 /// Extra compute/state VRAM headroom reserved when built-in MTP (`--spec-type draft-mtp`) is enabled.
 pub const MTP_EXTRA_RESERVE_BYTES: u64 = 128 * MIB;
+/// Extra VRAM headroom reserved for vision compute / image buffers alongside a GPU-resident `--mmproj` projector.
+pub const MMPROJ_VISION_RESERVE_BYTES: u64 = 256 * MIB;
 /// Staging buffer reserved alongside `--moe-cache-mib`.
 pub const MOE_CACHE_STAGING_BYTES: u64 = 64 * MIB;
 /// Rounding step for `--moe-cache-mib`.
@@ -55,6 +57,14 @@ pub enum OffloadStrategy {
     PartialLayers { gpu_layers: u32, total_layers: u32 },
 }
 
+/// Optional multimodal projector (`--mmproj`) specification for the solver.
+#[derive(Debug, Clone)]
+pub struct MmprojSpec {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub offload_cpu: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MemoryBreakdown {
     pub total_vram_bytes: u64,
@@ -67,6 +77,8 @@ pub struct MemoryBreakdown {
     pub cuda_overhead_bytes: u64,
     pub compute_buffer_bytes: u64,
     pub draft_model_bytes: u64,
+    /// Mandatory VRAM reserved for multimodal projector weights + vision compute buffer (`0` when CPU-offloaded or unused).
+    pub mmproj_vram_bytes: u64,
     /// Free VRAM left for the main model's GPU weights, KV cache, and recurrent state.
     pub usable_for_model_bytes: u64,
     pub weights_gpu_bytes: u64,
@@ -93,6 +105,9 @@ pub struct SolveResult {
     pub override_tensors: Vec<String>,
     pub draft_model_path: Option<PathBuf>,
     pub draft_ngl: Option<u32>,
+    pub mmproj_enabled: bool,
+    pub mmproj_vram_mb: f64,
+    pub mmproj_offload_cpu: bool,
     pub strategy: OffloadStrategy,
     pub gpu_moe_layers: u32,
     pub total_moe_layers: u32,
@@ -391,6 +406,7 @@ struct MoePlanBudget {
     safety_margin_bytes: u64,
     cuda_overhead_bytes: u64,
     draft_bytes: u64,
+    mmproj_vram_bytes: u64,
     rec_bytes: u64,
     parallel: u32,
 }
@@ -460,7 +476,8 @@ fn build_partial_moe_plan(
         .saturating_sub(budget.safety_margin_bytes)
         .saturating_sub(budget.cuda_overhead_bytes)
         .saturating_sub(base_compute)
-        .saturating_sub(budget.draft_bytes);
+        .saturating_sub(budget.draft_bytes)
+        .saturating_sub(budget.mmproj_vram_bytes);
     let fixed_needed = base_gpu_weights
         .saturating_add(kv_b)
         .saturating_add(budget.rec_bytes);
@@ -821,11 +838,33 @@ pub fn solve_with_host(
     host: &HostInfo,
     cfg: &SolverConfig,
 ) -> SolveResult {
+    solve_with_options(model, draft, None, vram, host, cfg)
+}
+
+/// Solves for the best GPU launch configuration with optional draft and multimodal projector (`--mmproj`).
+pub fn solve_with_options(
+    model: &GgufModelInfo,
+    draft: Option<&GgufModelInfo>,
+    mmproj: Option<&MmprojSpec>,
+    vram: &VramInfo,
+    host: &HostInfo,
+    cfg: &SolverConfig,
+) -> SolveResult {
     let mut warnings = Vec::new();
     let parallel = cfg.parallel.max(1);
     let total_layers = model.block_count;
     let safety_margin_bytes = cfg.safety_margin_mb.saturating_mul(MIB);
     let cuda_overhead_bytes = cfg.cuda_overhead_mb.saturating_mul(MIB);
+    let mmproj_enabled = mmproj.is_some();
+    let mmproj_offload_cpu = mmproj.is_some_and(|m| m.offload_cpu);
+    let mmproj_vram_bytes = mmproj
+        .filter(|m| !m.offload_cpu)
+        .map(|m| m.bytes.saturating_add(MMPROJ_VISION_RESERVE_BYTES))
+        .unwrap_or(0);
+    let mmproj_cpu_bytes = mmproj
+        .filter(|m| m.offload_cpu)
+        .map(|m| m.bytes)
+        .unwrap_or(0);
     let reclaimable_vram_bytes = cfg.reclaimable_vram_bytes;
     let effective_free_vram_bytes = vram
         .free_bytes
@@ -892,7 +931,8 @@ pub fn solve_with_host(
                         .saturating_sub(safety_margin_bytes)
                         .saturating_sub(cuda_overhead_bytes)
                         .saturating_sub(compute_bytes)
-                        .saturating_sub(draft_bytes);
+                        .saturating_sub(draft_bytes)
+                        .saturating_sub(mmproj_vram_bytes);
                     let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
                     let needed = strat
                         .weights_gpu_bytes
@@ -944,6 +984,7 @@ pub fn solve_with_host(
                     safety_margin_bytes,
                     cuda_overhead_bytes,
                     draft_bytes,
+                    mmproj_vram_bytes,
                     rec_bytes,
                     parallel,
                 };
@@ -967,7 +1008,8 @@ pub fn solve_with_host(
                         .saturating_sub(safety_margin_bytes)
                         .saturating_sub(cuda_overhead_bytes)
                         .saturating_sub(compute_bytes)
-                        .saturating_sub(draft_bytes);
+                        .saturating_sub(draft_bytes)
+                        .saturating_sub(mmproj_vram_bytes);
                     let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
                     let needed = strat
                         .weights_gpu_bytes
@@ -1019,7 +1061,8 @@ pub fn solve_with_host(
                         .saturating_sub(safety_margin_bytes)
                         .saturating_sub(cuda_overhead_bytes)
                         .saturating_sub(compute_bytes)
-                        .saturating_sub(draft_bytes);
+                        .saturating_sub(draft_bytes)
+                        .saturating_sub(mmproj_vram_bytes);
                     let kv_b = kv_cache_bytes(model, kv, ctx, parallel);
                     let needed = strat
                         .weights_gpu_bytes
@@ -1085,7 +1128,8 @@ pub fn solve_with_host(
             .saturating_sub(safety_margin_bytes)
             .saturating_sub(cuda_overhead_bytes)
             .saturating_sub(compute_bytes)
-            .saturating_sub(draft_bytes);
+            .saturating_sub(draft_bytes)
+            .saturating_sub(mmproj_vram_bytes);
         // Keep token_embd + output + other conservatively reserved on GPU (matches llama.cpp
         // keeping the output head on GPU when offloading top layers).
         let fixed_non_layer = model
@@ -1252,13 +1296,15 @@ pub fn solve_with_host(
         .saturating_sub(safety_margin_bytes)
         .saturating_sub(cuda_overhead_bytes)
         .saturating_sub(plan.compute_buffer_bytes)
-        .saturating_sub(plan.draft_model_bytes);
+        .saturating_sub(plan.draft_model_bytes)
+        .saturating_sub(mmproj_vram_bytes);
     let total_projected = plan
         .weights_gpu_bytes
         .saturating_add(kv_b)
         .saturating_add(rec_b)
         .saturating_add(plan.compute_buffer_bytes)
         .saturating_add(plan.draft_model_bytes)
+        .saturating_add(mmproj_vram_bytes)
         .saturating_add(cuda_overhead_bytes);
     let headroom = (i128::from(effective_free_vram_bytes)
         - i128::from(safety_margin_bytes)
@@ -1302,7 +1348,7 @@ pub fn solve_with_host(
         "-np".to_string(),
         parallel.to_string(),
     ];
-    let host_offload_bytes = plan.weights_cpu_bytes;
+    let host_offload_bytes = plan.weights_cpu_bytes.saturating_add(mmproj_cpu_bytes);
     let host_active_moe_bytes = plan.cpu_moe_bytes;
     let available_ram_bytes = host.available_ram_bytes;
     let ram_warning = if host_offload_bytes > 0 && available_ram_bytes > 0 {
@@ -1374,6 +1420,13 @@ pub fn solve_with_host(
         args.push("-ngld".to_string());
         args.push(dn.to_string());
     }
+    if let Some(mp) = mmproj {
+        args.push("--mmproj".to_string());
+        args.push(mp.path.to_string_lossy().into_owned());
+        if mp.offload_cpu {
+            args.push("--no-mmproj-offload".to_string());
+        }
+    }
 
     SolveResult {
         ctx_size: plan.ctx_size,
@@ -1388,6 +1441,9 @@ pub fn solve_with_host(
         override_tensors: plan.override_tensors,
         draft_model_path: draft_path,
         draft_ngl,
+        mmproj_enabled,
+        mmproj_vram_mb: mmproj_vram_bytes as f64 / MIB as f64,
+        mmproj_offload_cpu,
         strategy: plan.strategy,
         gpu_moe_layers: plan.gpu_moe_layers,
         total_moe_layers: plan.total_moe_layers,
@@ -1413,6 +1469,7 @@ pub fn solve_with_host(
             cuda_overhead_bytes,
             compute_buffer_bytes: plan.compute_buffer_bytes,
             draft_model_bytes: plan.draft_model_bytes,
+            mmproj_vram_bytes,
             usable_for_model_bytes: usable_for_model,
             weights_gpu_bytes: plan.weights_gpu_bytes,
             weights_cpu_bytes: plan.weights_cpu_bytes,

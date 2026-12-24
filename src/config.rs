@@ -24,6 +24,9 @@ pub struct AppConfig {
     pub wddm_guard: WddmGuardConfig,
     #[serde(default)]
     pub tray: TrayConfig,
+    /// Optional quick context/mode presets. When empty, 3 built-in presets are used.
+    #[serde(default)]
+    pub presets: Vec<PresetProfile>,
     #[serde(default)]
     pub models: Vec<ModelProfile>,
 }
@@ -38,9 +41,72 @@ impl Default for AppConfig {
             auto_yield: AutoYieldConfig::default(),
             wddm_guard: WddmGuardConfig::default(),
             tray: TrayConfig::default(),
+            presets: Vec::new(),
             models: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PresetProfile {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub desired_ctx: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_preferences: Option<Vec<KvCacheType>>,
+    #[serde(default)]
+    pub moe_strategy: Option<MoeStrategy>,
+}
+
+impl PresetProfile {
+    /// Overlays preset parameters onto a cloned `SolverConfig` (without mutating `config.toml`).
+    pub fn apply_to_solver(&self, cfg: &mut SolverConfig) {
+        if let Some(ctx) = self.desired_ctx {
+            cfg.target_context = ctx;
+            if cfg.min_context > ctx {
+                cfg.min_context = ctx;
+            }
+            if cfg.max_context < ctx {
+                cfg.max_context = ctx;
+            }
+        }
+        if let Some(kvs) = &self.kv_cache_preferences {
+            if !kvs.is_empty() {
+                cfg.kv_cache_preferences = kvs.clone();
+            }
+        }
+        if let Some(ms) = self.moe_strategy {
+            cfg.moe_strategy = ms;
+        }
+    }
+}
+
+/// Built-in quick presets used when `[[presets]]` is not specified in `config.toml`.
+pub fn default_presets() -> Vec<PresetProfile> {
+    vec![
+        PresetProfile {
+            id: "max_speed".to_string(),
+            label: "Макс. скорость (16k)".to_string(),
+            desired_ctx: Some(16384),
+            kv_cache_preferences: Some(vec![KvCacheType::Q8_0]),
+            moe_strategy: None,
+        },
+        PresetProfile {
+            id: "balanced".to_string(),
+            label: "Баланс (32k)".to_string(),
+            desired_ctx: Some(32768),
+            kv_cache_preferences: Some(vec![KvCacheType::Q8_0]),
+            moe_strategy: None,
+        },
+        PresetProfile {
+            id: "long_ctx".to_string(),
+            label: "Длинный контекст (64k)".to_string(),
+            desired_ctx: Some(65536),
+            kv_cache_preferences: Some(vec![KvCacheType::Q8_0, KvCacheType::Q4_0]),
+            moe_strategy: None,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -150,7 +216,7 @@ impl Default for WddmGuardConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Legacy single-backend fallback if `[backends]` is empty.
     #[serde(default = "default_llama_server_path")]
@@ -169,6 +235,58 @@ pub struct ServerConfig {
     /// Delay before background preload begins (seconds).
     #[serde(default = "default_preload_delay_sec")]
     pub preload_delay_sec: u64,
+    /// Optional API key protecting `/v1/*` and `/admin/*` (when `admin_api_key` is unset).
+    /// Supports `env:VAR_NAME` syntax to load the secret from an environment variable.
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Optional separate API key protecting `/admin/*` only.
+    /// Supports `env:VAR_NAME` syntax.
+    #[serde(default)]
+    pub admin_api_key: Option<String>,
+    /// When `true` (default), `/admin/*` rejects non-loopback client IPs with `403 Forbidden`.
+    #[serde(default = "default_true")]
+    pub admin_localhost_only: bool,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("llama_server_path", &self.llama_server_path)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("idle_timeout_sec", &self.idle_timeout_sec)
+            .field("startup_timeout_sec", &self.startup_timeout_sec)
+            .field("preload_model", &self.preload_model)
+            .field("preload_delay_sec", &self.preload_delay_sec)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "admin_api_key",
+                &self.admin_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_localhost_only", &self.admin_localhost_only)
+            .finish()
+    }
+}
+
+/// Resolved server authentication configuration with redacted `Debug`.
+#[derive(Clone)]
+pub struct ResolvedAuth {
+    pub api_key: Option<String>,
+    pub admin_api_key: Option<String>,
+    pub admin_localhost_only: bool,
+}
+
+impl std::fmt::Debug for ResolvedAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAuth")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field(
+                "admin_api_key",
+                &self.admin_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_localhost_only", &self.admin_localhost_only)
+            .finish()
+    }
 }
 
 impl Default for ServerConfig {
@@ -181,8 +299,71 @@ impl Default for ServerConfig {
             startup_timeout_sec: default_startup_timeout_sec(),
             preload_model: None,
             preload_delay_sec: default_preload_delay_sec(),
+            api_key: None,
+            admin_api_key: None,
+            admin_localhost_only: true,
         }
     }
+}
+
+impl ServerConfig {
+    /// Resolves `api_key` and `admin_api_key` (expanding `env:VAR_NAME` syntax).
+    pub fn resolve_auth(&self) -> Result<ResolvedAuth> {
+        Ok(ResolvedAuth {
+            api_key: resolve_secret_value("server.api_key", self.api_key.as_deref())?,
+            admin_api_key: resolve_secret_value(
+                "server.admin_api_key",
+                self.admin_api_key.as_deref(),
+            )?,
+            admin_localhost_only: self.admin_localhost_only,
+        })
+    }
+}
+
+/// Resolves an optional secret string, expanding `env:VAR_NAME` from the environment.
+pub fn resolve_secret_value(field_name: &str, raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(var_name) = trimmed.strip_prefix("env:") {
+        let var_name = var_name.trim();
+        if var_name.is_empty() {
+            bail!("{field_name} uses empty 'env:' variable name");
+        }
+        let val = std::env::var(var_name).map_err(|_| {
+            anyhow::anyhow!(
+                "{field_name} references environment variable '{var_name}', which is not set"
+            )
+        })?;
+        let val_trimmed = val.trim();
+        if val_trimmed.is_empty() {
+            bail!(
+                "{field_name} references environment variable '{var_name}', which is empty"
+            );
+        }
+        return Ok(Some(val_trimmed.to_string()));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Returns `true` when `host` refers to a loopback address (`127.0.0.1`, `::1`, `localhost`, etc.).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let stripped = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if stripped.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +465,12 @@ pub struct ModelProfile {
     pub backend: Option<String>,
     #[serde(default, alias = "draft_model")]
     pub draft_path: Option<PathBuf>,
+    /// Optional multimodal projector `.gguf` path (`--mmproj`).
+    #[serde(default)]
+    pub mmproj_path: Option<PathBuf>,
+    /// Keep multimodal projector on CPU (`--no-mmproj-offload`) instead of allocating VRAM.
+    #[serde(default)]
+    pub mmproj_offload_cpu: bool,
     #[serde(default, alias = "desired_ctx")]
     pub target_context: Option<u32>,
     #[serde(default, alias = "min_ctx")]
@@ -469,10 +656,33 @@ impl AppConfig {
         Ok(models)
     }
 
+    /// Returns configured `[[presets]]`, or the 3 built-in defaults if none are configured.
+    pub fn resolved_presets(&self) -> Vec<PresetProfile> {
+        if self.presets.is_empty() {
+            default_presets()
+        } else {
+            self.presets.clone()
+        }
+    }
+
     /// Validates configuration for `serve` mode without loading any GGUF weights.
     pub fn validate(&self) -> Result<Vec<ModelProfile>> {
         if self.server.port == 0 {
             bail!("server.port must be between 1 and 65535");
+        }
+        let _ = self.server.resolve_auth()?;
+        let mut seen_presets = std::collections::BTreeSet::new();
+        for p in &self.presets {
+            let pid = p.id.trim();
+            if pid.is_empty() {
+                bail!("preset entry has an empty id");
+            }
+            if pid.eq_ignore_ascii_case("default") {
+                bail!("preset id 'default' is reserved for the model default configuration");
+            }
+            if !seen_presets.insert(pid.to_string()) {
+                bail!("duplicate preset id '{pid}' in config");
+            }
         }
         let models = self.resolved_models()?;
         if models.is_empty() {
@@ -544,6 +754,8 @@ fn collect_gguf_models(dir: &Path, depth: u32, out: &mut Vec<ModelProfile>) -> R
             path,
             backend: None,
             draft_path: None,
+            mmproj_path: None,
+            mmproj_offload_cpu: false,
             target_context: None,
             min_context: None,
             strict_gpu: None,
@@ -812,6 +1024,8 @@ mod tests {
                 path: explicit_path.clone(),
                 backend: Some("llama_cpp".into()),
                 draft_path: None,
+                mmproj_path: None,
+                mmproj_offload_cpu: false,
                 target_context: Some(16384),
                 min_context: None,
                 strict_gpu: Some(true),

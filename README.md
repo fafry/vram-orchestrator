@@ -24,8 +24,11 @@ On Windows with 6–12 GB VRAM GPUs, naive local LLM launchers (like default Oll
 - **Auto-Yield & Game Lock (v0.3.0)** — polls NVML graphics processes (including Windows WDDM `UsedGpuMemory::Unavailable` entries) with case-insensitive `ignore_processes`, `min_vram_mb` threshold (`250` MiB default), and optional `force_lock_processes` (checked via WinAPI `CreateToolhelp32Snapshot`, zero external tools). On conflict, transitions to `AutoLocked`, **cancels any in-flight `llama-server` load mid-flight** (`tokio::select!`), unloads idle models (or defers via `yield_pending` during active SSE), and holds a `release_cooldown_sec` (`15s`) guard against launcher → anti-cheat → game reload loops. Blocked requests return **HTTP `503` + `Retry-After`** immediately; `X-Force-Load: true` bypasses only `AutoLocked` (when `allow_force_header = true`), never manual `/admin/lock` (optional TTL `minutes` and `reason`).
 - **WDDM Guard 2.0 & live `tok/s` telemetry (v0.3.0)** — compares `free_before` vs `free_after` VRAM against the solver prediction **and** parses `timings` (`prompt_per_second`, `predicted_per_second`, `predicted_n`) from non-streaming JSON and streaming SSE chunks with zero full-response buffering. Maintains per-model EMA baseline speed (`alpha = 0.2`) in `vram_calibration.json`, flags `speed_drop` spillover after `speed_drop_consecutive` slow responses (`>= speed_drop_min_tokens` and `< baseline * speed_drop_ratio`), bumps `extra_reserve_mb`, and exposes live `telemetry` in `/admin/status` and the tray tooltip.
 - **Background Preload & Multi-GPU selection (v0.3.0)** — optional `preload_model` + `preload_delay_sec` warms up a model after `serve` starts (automatically skipped if Game Lock is active or a model is already loading/loaded, supports cancel mid-load). Optional `gpu_index: Option<u32>` defaults to auto-selecting the NVIDIA GPU with the largest VRAM and passes `CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<idx>` on multi-GPU hosts.
-- **Diagnostic CLI (`doctor [--json]`) (v0.3.0)** — checks NVML/driver/GPU list & active processes, host RAM/CPU and `-t`/`-tb` formula, backend binary/version and `--help` flag support (`-ot`, `-fa`, `--moe-cache-mib`, `--spec-type`, `-t`, `-tb`), `config.toml` validation, and per-model `dry-run` plans (redacting user home directories to `<USER_HOME>` in text output).
-- **Native Windows system tray (`--tray`)** — pure `windows-sys` tray icon running on a dedicated OS thread with procedurally drawn 32×32 RGBA status icons (no external `.ico`/`.png` files), distinct **purple `Locked` icon**, **Game Lock** toggle menu item, live VRAM and `tok/s` tooltip, soft/force unload, status/log shortcuts, and unified graceful shutdown.
+- **Diagnostic CLI (`doctor [--json]`) (v0.3.0 / v0.4.0)** — checks NVML/driver/GPU list & active processes, host RAM/CPU and `-t`/`-tb` formula, backend binary/version and `--help` flag support (`-ot`, `-fa`, `--moe-cache-mib`, `--spec-type`, `-t`, `-tb`, `--mmproj`, `--no-mmproj-offload`), `config.toml` validation (including non-loopback `host` without `api_key` and `mmproj_path` existence), and per-model `dry-run` plans (redacting user home directories to `<USER_HOME>` in text output).
+- **Network Auth & `/admin/*` Protection (v0.4.0)** — optional `api_key` (protects `/v1/*` and `/admin/*`), optional separate `admin_api_key`, `admin_localhost_only = true` (rejects non-loopback clients on `/admin/*` with `403 Forbidden`), `env:VAR_NAME` secret expansion, constant-time token comparison (`Authorization: Bearer` or `x-api-key`), and a minimal public `GET /health` (`{"status":"ok"}`). Secrets are never logged or exposed in `/admin/status` or `doctor`.
+- **Multimodal Vision Support `--mmproj` (v0.4.0)** — optional per-model `mmproj_path` and `mmproj_offload_cpu`. Parses projector tensor sizes from the GGUF header (with file-size fallback). Reserves `mmproj_bytes + 256 MiB` in VRAM **before** MoE layer packing and KV cache selection (or counts it in `host_offload_bytes` and emits `--no-mmproj-offload` when CPU-offloaded).
+- **Quick Context/Mode Presets (v0.4.0)** — optional `[[presets]]` section (or 3 built-in presets `max_speed` 16k, `balanced` 32k, `long_ctx` 64k plus virtual `"default"`). Switch at runtime via `POST /admin/preset` or the tray submenu (**"Пресет режима"**) without mutating `config.toml`; active preset unloads the current model cleanly when `unload_active = true` and shows in the tray tooltip.
+- **Native Windows system tray (`--tray`)** — pure `windows-sys` tray icon running on a dedicated OS thread with procedurally drawn 32×32 RGBA status icons (no external `.ico`/`.png` files), distinct **purple `Locked` icon**, **Game Lock** toggle menu item, **preset submenu** (bypasses HTTP auth locally), live VRAM / `tok/s` / active preset tooltip, soft/force unload, status/log shortcuts, and unified graceful shutdown.
 - **Zero-console background install** — `scripts/install.ps1` and `scripts/uninstall.ps1` manage an interactive-session Scheduled Task (`AtLogOn + 10s`) with log rotation.
 
 ## Real-World Benchmarks (Anonymized)
@@ -90,14 +93,15 @@ CPU thread sweep on `UD-Q3_K_XL` (`static_partial`, MTP off, `q8_0` KV): default
 
 See [`config.example.toml`](config.example.toml) for a fully commented template. Main sections:
 
-- `[server]` — `host`, `port` (default `127.0.0.1:8080`), `idle_timeout_sec` (`300`), `startup_timeout_sec` (`180`), optional `preload_model` and `preload_delay_sec` (`15`).
+- `[server]` — `host`, `port` (default `127.0.0.1:8080`), `idle_timeout_sec` (`300`), `startup_timeout_sec` (`180`), optional `preload_model` and `preload_delay_sec` (`15`), plus optional auth settings `api_key`, `admin_api_key` (both support `env:VAR_NAME`), and `admin_localhost_only` (default `true`).
 - `[backends]` — named backend executables, e.g. `llama_cpp` and optional `ik_llama`.
 - `[solver]` — optional `gpu_index` (`None` = auto-pick max VRAM GPU), `strict_gpu`, `safety_margin_mb` (alias `vram_reserve_mb`), `cuda_overhead_mb`, `kv_cache_preferences` (`["f16", "q8_0", "q4_0"]`), `target_context` (`desired_ctx`), `min_context` (`min_ctx`), `max_context`, `parallel`, `allow_moe_cpu_offload`, `allow_embedding_cpu_offload`.
 - `[auto_yield]` — `enabled`, `poll_interval_sec`, `min_free_vram_mb` (keep below `solver.safety_margin_mb`), `debounce_ticks`, `ignore_processes`, `lock_on_conflict`, `min_vram_mb`, `release_cooldown_sec`, `force_lock_processes`, `allow_force_header`.
 - `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`, `decay_after_clean_runs` (`5`), `decay_step_mb` (`128`).
 - `[tray]` — `enabled = false` (override via `--tray` / `--no-tray`).
+- `[[presets]]` — optional quick context/mode presets (`id`, `label`, `desired_ctx`, `kv_cache_preferences`, `moe_strategy`). When omitted, 3 built-in presets are provided alongside virtual `"default"` (model config): `max_speed` (`16384`, `q8_0`), `balanced` (`32768`, `q8_0`), and `long_ctx` (`65536`, `q8_0`/`q4_0`).
 - `models_dir` — optional directory for automatic `.gguf` discovery (ignores secondary shards `*-00002-of-*`, `mmproj`, `imatrix`).
-- `[[models]]` — explicit model entries (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `extra_args`). Explicit entries override auto-discovered models with the same `id`.
+- `[[models]]` — explicit model entries (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `mmproj_path`, `mmproj_offload_cpu`, `extra_args`). Explicit entries override auto-discovered models with the same `id`.
 
 ## CLI (`dry-run` / `serve --tray`)
 
@@ -113,6 +117,7 @@ Useful flags:
 - `--target-ctx <n>` / `--min-ctx <n>` / `--strict-gpu <true|false>`
 - `--kv <f16|q8_0|q4_0>` — prioritize a KV cache quantization
 - `--draft <path>` — test draft model compatibility (`-md` / `-ngld`)
+- `--mmproj <path>` / `--mmproj-offload-cpu` — test multimodal projector VRAM reservation (`mmproj_bytes + 256 MiB`) or CPU offload (`--no-mmproj-offload`)
 - `--llama-server <path>` — override binary path in the printed command
 
 ### `doctor [--json]`
@@ -128,11 +133,12 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /health` | Orchestrator health check (`status: "ok"`) |
+| `GET /health` | Public minimal health check (`{"status": "ok"}`, never requires auth) |
 | `GET /v1/models` | OpenAI-format list of configured/discovered models |
 | `POST /v1/chat/completions` | Proxied chat completions (lazy load, hot-swap, streaming SSE, client-disconnect cancellation) |
 | `POST /v1/completions` | Proxied text completions |
-| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan`, `gpu` with `index`, `auto_yield`, `wddm_guard`, `telemetry` with `last_prompt_tok_s`/`last_gen_tok_s`/`baseline_gen_tok_s`/`speed_drop_streak`, and `game_lock`) |
+| `GET /admin/status` | Non-blocking JSON snapshot (`state`, `active_model`, `launch_plan` incl. `mmproj_*`, `gpu` with `index`, `auto_yield`, `wddm_guard`, `telemetry`, `game_lock`, `active_preset`, `available_presets`) |
+| `POST /admin/preset` | Switch runtime preset (JSON `{"preset": "long_ctx", "unload_active": true}` or query `?preset=long_ctx`; `"default"` / `null` resets; unknown ID → `400`) |
 | `POST /admin/unload[?force=true]` | Graceful unload (or immediate kill with `?force=true`, also cancels mid-load) |
 | `POST /admin/calibration/reset[?model=<id>]` | Reset WDDM calibration overrides, clean-run counters, and baseline speeds (single model or all) and save `vram_calibration.json` |
 | `POST /admin/lock` | Enable manual Game Lock (optional JSON `{"minutes": 120, "reason": "Gaming"}` or query `?minutes=120&reason=...`); cancels active load and unloads model |
@@ -140,11 +146,11 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 
 Point any OpenAI-compatible client (IDE agent, Python `openai` SDK, etc.) at:
 - **Base URL**: `http://127.0.0.1:8080/v1`
-- **API Key**: any non-empty string (e.g. `local`)
+- **API Key**: your configured `server.api_key` (sent via `Authorization: Bearer <token>` or `x-api-key: <token>`), or any non-empty string if auth is disabled
 - **Model**: any `id` from `GET /v1/models`
 - **Timeout**: set a generous client timeout (e.g. `180s+`) to cover cold starts of large MoE models.
 
-Errors are returned in OpenAI JSON format (`400`/`404` `invalid_request_error`, `507` `insufficient_vram`, `503` `backend_unavailable`, `502` `bad_gateway`).
+Errors are returned in OpenAI JSON format (`400`/`404` `invalid_request_error`, `401` `authentication_error`, `403` `permission_error`, `507` `insufficient_vram`, `503` `backend_unavailable` / `gpu_locked`, `502` `bad_gateway`).
 
 ## Windows Background Install (`scripts/install.ps1` / `uninstall.ps1`)
 
@@ -210,8 +216,11 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 - **Auto-Yield и Game Lock (v0.3.0)** — опрашивает графические процессы через NVML (включая WDDM `UsedGpuMemory::Unavailable`), с ignore-листом, порогом `min_vram_mb` (`250` MiB) и опциональным списком `force_lock_processes` (через нативный WinAPI `CreateToolhelp32Snapshot`, без внешних утилит). При конфликте включает `AutoLocked`, **мгновенно прерывает текущую загрузку модели** (`tokio::select!`), выгружает модель (или откладывает через `yield_pending` при активном SSE) и держит кулдаун `release_cooldown_sec` (`15с`) против петли «лаунчер → античит → игра». Запросы при блокировке сразу получают **HTTP `503` + `Retry-After`**; `X-Force-Load: true` обходит только `AutoLocked` (при `allow_force_header = true`), но не ручной `/admin/lock`.
 - **WDDM Guard 2.0 и живая телеметрия `tok/s` (v0.3.0)** — проверяет расход VRAM **и** парсит `timings` (`prompt_per_second`, `predicted_per_second`, `predicted_n`) из JSON и SSE-потока без буферизации всего ответа. Хранит per-model EMA baseline скорости (`alpha = 0.2`) в `vram_calibration.json`, детектирует `speed_drop` при `speed_drop_consecutive` медленных ответах подряд (`>= speed_drop_min_tokens` и `< baseline * speed_drop_ratio`), повышает `extra_reserve_mb` и показывает `telemetry` в `/admin/status` и tooltip трея.
 - **Фоновый прогрев `preload_model` и выбор GPU `gpu_index` (v0.3.0)** — опциональные `preload_model` + `preload_delay_sec` прогревают модель после старта `serve` (пропускается при активном Game Lock или уже загруженной/грузящейся модели, поддерживает cancel mid-load). Опциональный `gpu_index: Option<u32>` по умолчанию автоматически выбирает NVIDIA GPU с максимальной VRAM и передаёт `CUDA_DEVICE_ORDER=PCI_BUS_ID` + `CUDA_VISIBLE_DEVICES=<idx>` на multi-GPU системах.
-- **Диагностическая команда `doctor [--json]` (v0.3.0)** — проверяет NVML/драйвер/GPU и процессы, RAM/CPU и формулу `-t`/`-tb`, версию и поддерживаемые флаги бэкенда (`-ot`, `-fa`, `--moe-cache-mib`, `--spec-type`, `-t`, `-tb`), валидность `config.toml` и `dry-run` для каждой модели (маскирует домашний каталог пользователя в `<USER_HOME>` в текстовом выводе).
-- **Нативный системный трей Windows (`--tray`)** — чистый `windows-sys` в отдельном OS-потоке, процедурные 32×32 RGBA иконки (без внешних `.ico`/`.png`), отдельная **фиолетовая иконка `Locked`**, переключатель **Game Lock** в меню, живой tooltip по VRAM и `tok/s`, мягкая/принудительная выгрузка, открытие статуса и логов, единый graceful shutdown.
+- **Диагностическая команда `doctor [--json]` (v0.3.0 / v0.4.0)** — проверяет NVML/драйвер/GPU и процессы, RAM/CPU и формулу `-t`/`-tb`, версию и поддерживаемые флаги бэкенда (`-ot`, `-fa`, `--moe-cache-mib`, `--spec-type`, `-t`, `-tb`, `--mmproj`, `--no-mmproj-offload`), валидность `config.toml` (включая предупреждение для non-loopback `host` без `api_key` и проверку существования `mmproj_path`) и `dry-run` для каждой модели (маскирует домашний каталог пользователя в `<USER_HOME>` в текстовом выводе).
+- **Сетевая авторизация и защита `/admin/*` (v0.4.0)** — опциональные `api_key` (защищает `/v1/*` и `/admin/*`), отдельный `admin_api_key`, `admin_localhost_only = true` (блокирует не-loopback запросы к `/admin/*` с `403 Forbidden`), поддержка `env:VAR_NAME`, сравнение токенов за константное время (`Authorization: Bearer` или `x-api-key`) и публичный минимальный `GET /health` (`{"status":"ok"}`). Ключи никогда не попадают в логи, `/admin/status` и `doctor`.
+- **Мультимодальность `--mmproj` (v0.4.0)** — опциональные поля модели `mmproj_path` и `mmproj_offload_cpu`. Размер проектора определяется по заголовку GGUF (с фолбэком на размер файла). При GPU-размещении резервируется `mmproj_bytes + 256 MiB` **до** распределения MoE-слоёв и KV-кэша; при `mmproj_offload_cpu = true` вес учитывается в `host_offload_bytes` и передаётся `--no-mmproj-offload`.
+- **Быстрые пресеты контекста и режима (v0.4.0)** — опциональная секция `[[presets]]` (если не задана, доступны 3 встроенных пресета `max_speed` 16k, `balanced` 32k, `long_ctx` 64k + виртуальный `"default"`). Переключаются через `POST /admin/preset` или подменю **«Пресет режима»** в трее без изменения `config.toml`; при `unload_active = true` активная модель выгружается перед следующим запросом, а активный пресет отображается в tooltip трея.
+- **Нативный системный трей Windows (`--tray`)** — чистый `windows-sys` в отдельном OS-потоке, процедурные 32×32 RGBA иконки (без внешних `.ico`/`.png`), отдельная **фиолетовая иконка `Locked`**, переключатель **Game Lock**, подменю **«Пресет режима»** (работает напрямую, в обход HTTP-авторизации), живой tooltip по VRAM / `tok/s` / пресету, мягкая/принудительная выгрузка, открытие статуса и логов, единый graceful shutdown.
 - **Фоновая установка без окна консоли** — `scripts/install.ps1` и `scripts/uninstall.ps1` настраивают задачу в Планировщике заданий Windows в интерактивной сессии (`AtLogOn + 10s`) с ротацией логов.
 
 ## Реальные замеры (обезличено)
@@ -276,14 +285,15 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 Полный шаблон с комментариями находится в [`config.example.toml`](config.example.toml). Основные секции:
 
-- `[server]` — `host`, `port` (по умолчанию `127.0.0.1:8080`), `idle_timeout_sec` (`300`), `startup_timeout_sec` (`180`), опциональные `preload_model` и `preload_delay_sec` (`15`).
+- `[server]` — `host`, `port` (по умолчанию `127.0.0.1:8080`), `idle_timeout_sec` (`300`), `startup_timeout_sec` (`180`), опциональные `preload_model` и `preload_delay_sec` (`15`), а также настройки авторизации: `api_key`, `admin_api_key` (поддерживают `env:VAR_NAME`) и `admin_localhost_only` (по умолчанию `true`).
 - `[backends]` — карта исполняемых файлов бэкендов, например `llama_cpp` и опциональный `ik_llama`.
 - `[solver]` — опциональный `gpu_index` (`None` = автовыбор GPU с макс. VRAM), `strict_gpu`, `safety_margin_mb` (алиас `vram_reserve_mb`), `cuda_overhead_mb`, `kv_cache_preferences` (`["f16", "q8_0", "q4_0"]`), `target_context` (`desired_ctx`), `min_context` (`min_ctx`), `max_context`, `parallel`, `allow_moe_cpu_offload`, `allow_embedding_cpu_offload`.
 - `[auto_yield]` — `enabled`, `poll_interval_sec`, `min_free_vram_mb` (держите ниже `solver.safety_margin_mb`), `debounce_ticks`, `ignore_processes`, `lock_on_conflict`, `min_vram_mb`, `release_cooldown_sec`, `force_lock_processes`, `allow_force_header`.
 - `[wddm_guard]` — `enabled`, `danger_free_floor_mb`, `overrun_tolerance_mb`, `calibration_step_mb`, `max_extra_reserve_mb`, `calibration_file`, `speed_drop_detection`, `speed_drop_ratio`, `speed_drop_min_tokens`, `speed_drop_consecutive`, `decay_after_clean_runs` (`5`), `decay_step_mb` (`128`).
 - `[tray]` — `enabled = false` (переопределяется флагами `--tray` / `--no-tray`).
+- `[[presets]]` — опциональные быстрые пресеты (`id`, `label`, `desired_ctx`, `kv_cache_preferences`, `moe_strategy`). Если секция отсутствует, доступны 3 встроенных пресета плюс виртуальный `"default"` («По конфигу модели»): `max_speed` (`16384`, `q8_0`), `balanced` (`32768`, `q8_0`), `long_ctx` (`65536`, `q8_0`/`q4_0`).
 - `models_dir` — опциональная папка для автообнаружения `.gguf` (игнорирует не-первые шарды `*-00002-of-*`, `mmproj`, `imatrix`).
-- `[[models]]` — явный список моделей (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `extra_args`). Ручные записи имеют приоритет над автообнаружением с тем же `id`.
+- `[[models]]` — явный список моделей (`id`, `path`, `backend`, `desired_ctx`, `min_ctx`, `strict_gpu`, `draft_model`, `mmproj_path`, `mmproj_offload_cpu`, `extra_args`). Ручные записи имеют приоритет над автообнаружением с тем же `id`.
 
 ## CLI (`dry-run` / `serve --tray`)
 
@@ -299,6 +309,7 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 - `--target-ctx <n>` / `--min-ctx <n>` / `--strict-gpu <true|false>`
 - `--kv <f16|q8_0|q4_0>` — приоритетная квантизация KV-кэша
 - `--draft <path>` — проверка совместимости draft-модели (`-md` / `-ngld`)
+- `--mmproj <path>` / `--mmproj-offload-cpu` — проверка резерва VRAM под мультимодальный проектор (`mmproj_bytes + 256 MiB`) или выноса на CPU (`--no-mmproj-offload`)
 - `--llama-server <path>` — путь к бинарнику в выводимой команде
 
 ### `doctor [--json]`
@@ -314,11 +325,12 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 | Метод и путь | Описание |
 | :--- | :--- |
-| `GET /health` | Проверка живости оркестратора (`status: "ok"`) |
+| `GET /health` | Публичная минимальная проверка живости (`{"status": "ok"}`, без авторизации) |
 | `GET /v1/models` | Список доступных моделей в формате OpenAI |
 | `POST /v1/chat/completions` | Прокси для chat completions (lazy load, hot-swap, SSE-стриминг, отмена при обрыве клиента) |
 | `POST /v1/completions` | Прокси для text completions |
-| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan`, `gpu` с `index`, `auto_yield`, `wddm_guard`, `telemetry` с `last_prompt_tok_s`/`last_gen_tok_s`/`baseline_gen_tok_s`/`speed_drop_streak`, `game_lock`) |
+| `GET /admin/status` | Неблокирующий статус (`state`, `active_model`, `launch_plan` вкл. `mmproj_*`, `gpu` с `index`, `auto_yield`, `wddm_guard`, `telemetry`, `game_lock`, `active_preset`, `available_presets`) |
+| `POST /admin/preset` | Переключение пресета (JSON `{"preset": "long_ctx", "unload_active": true}` или query `?preset=long_ctx`; `"default"` / `null` сбрасывает; неизвестный ID → `400`) |
 | `POST /admin/unload[?force=true]` | Мягкая выгрузка модели (или принудительная с `?force=true`, также отменяет загрузку mid-load) |
 | `POST /admin/calibration/reset[?model=<id>]` | Сброс калибровки WDDM, счётчиков чистых запусков и baseline скорости (для одной модели или всех) с сохранением `vram_calibration.json` |
 | `POST /admin/lock` | Включает ручной Game Lock (опциональный JSON `{"minutes": 120, "reason": "Gaming"}` или query `?minutes=120&reason=...`), отменяет загрузку и выгружает модель |
@@ -326,11 +338,11 @@ The release binary is placed at `target/release/vram-orchestrator.exe` (Windows)
 
 Настройки для любого OpenAI-совместимого клиента (IDE-агент, Python `openai` SDK и т.д.):
 - **Base URL**: `http://127.0.0.1:8080/v1`
-- **API Key**: любая непустая строка (например, `local`)
+- **API Key**: ваш `server.api_key` (заголовок `Authorization: Bearer <token>` или `x-api-key: <token>`), либо любая непустая строка, если авторизация выключена
 - **Model**: любой `id` из `GET /v1/models`
 - **Timeout**: задайте с запасом (например, `180s+`) на случай холодного старта тяжёлой MoE-модели.
 
-Ошибки возвращаются в формате OpenAI JSON (`400`/`404` `invalid_request_error`, `507` `insufficient_vram`, `503` `backend_unavailable`, `502` `bad_gateway`).
+Ошибки возвращаются в формате OpenAI JSON (`400`/`404` `invalid_request_error`, `401` `authentication_error`, `403` `permission_error`, `507` `insufficient_vram`, `503` `backend_unavailable` / `gpu_locked`, `502` `bad_gateway`).
 
 ## Фоновая установка на Windows (`scripts/install.ps1` / `uninstall.ps1`)
 

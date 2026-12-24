@@ -444,6 +444,38 @@ impl GgufModelInfo {
     }
 }
 
+/// Estimates the weight byte footprint of a multimodal projector (`--mmproj`) file.
+/// Parses the GGUF header and sums exact tensor sizes; falls back to file size if the
+/// format is non-standard or contains an unknown `ggml_type`.
+pub fn estimate_mmproj_bytes(path: &Path) -> Result<u64> {
+    let file_size = fs::metadata(path)
+        .with_context(|| format!("failed to stat mmproj file: {}", path.display()))?
+        .len();
+    match parse_gguf_tensor_total_bytes(path) {
+        Ok(total) if total > 0 => Ok(total),
+        _ => Ok(file_size),
+    }
+}
+
+fn parse_gguf_tensor_total_bytes(path: &Path) -> Result<u64> {
+    let file = File::open(path)
+        .with_context(|| format!("failed to open mmproj GGUF file: {}", path.display()))?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let header = read_header(&mut reader)
+        .with_context(|| format!("invalid GGUF header in {}", path.display()))?;
+    skip_metadata(&mut reader, header.metadata_kv_count)
+        .with_context(|| format!("failed skipping metadata in {}", path.display()))?;
+    let mut tensors = Vec::new();
+    read_tensors(&mut reader, header.tensor_count, &mut tensors)
+        .with_context(|| format!("failed reading tensor_info in {}", path.display()))?;
+    let mut total = 0u64;
+    for t in tensors {
+        let bytes = tensor_byte_size(&t.dims, t.ggml_type)?;
+        total = total.saturating_add(bytes);
+    }
+    Ok(total)
+}
+
 /// Resolves a model file path from either a `.gguf` file or a directory containing `.gguf` files.
 pub fn resolve_model_entry(path: &Path) -> Result<PathBuf> {
     if path.is_file() {

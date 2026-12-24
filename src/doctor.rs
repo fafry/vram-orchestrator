@@ -10,10 +10,10 @@ use std::process::Command;
 
 use serde::Serialize;
 
-use crate::config::AppConfig;
-use crate::gguf::GgufModelInfo;
+use crate::config::{is_loopback_host, AppConfig};
+use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use crate::host::HostTelemetry;
-use crate::solver::{compute_auto_threads, solve_with_host, MIB};
+use crate::solver::{compute_auto_threads, solve_with_options, MmprojSpec, MIB};
 use crate::supervisor::{AutoYieldEvaluator, ProcessInspector};
 use crate::vram::{select_gpu_index, VramProvider};
 
@@ -24,6 +24,8 @@ const CHECKED_FLAGS: &[&str] = &[
     "--spec-type",
     "-t",
     "-tb",
+    "--mmproj",
+    "--no-mmproj-offload",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,6 +92,9 @@ pub struct DoctorDryRunSummary {
     pub kv_type_k: String,
     pub kv_type_v: String,
     pub gpu_layers: u32,
+    pub mmproj_enabled: bool,
+    pub mmproj_vram_mb: f64,
+    pub mmproj_offload_cpu: bool,
     pub projected_vram_mb: f64,
     pub host_offload_mb: f64,
     pub strict_gpu_satisfied: bool,
@@ -102,6 +107,10 @@ pub struct DoctorModelReport {
     pub path: String,
     pub backend: String,
     pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj_exists: Option<bool>,
     pub dry_run: Option<DoctorDryRunSummary>,
     pub error: Option<String>,
 }
@@ -327,6 +336,18 @@ pub fn collect_doctor_report(
             cfg.auto_yield.min_free_vram_mb, cfg.solver.safety_margin_mb
         ));
     }
+    let has_api_key = cfg
+        .server
+        .resolve_auth()
+        .ok()
+        .and_then(|a| a.api_key)
+        .is_some();
+    if !is_loopback_host(&cfg.server.host) && !has_api_key {
+        config_warnings.push(format!(
+            "server.host is '{}' (non-loopback) without server.api_key: /v1/* endpoints are exposed without authentication",
+            cfg.server.host
+        ));
+    }
 
     let mut model_reports = Vec::new();
     for m in resolved_models {
@@ -334,6 +355,18 @@ pub fn collect_doctor_report(
             .resolve_backend(m.backend.as_deref())
             .map(|(n, _)| n)
             .unwrap_or_else(|_| "unknown".to_string());
+        let mmproj_path_str = m
+            .mmproj_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let mmproj_exists = m.mmproj_path.as_ref().map(|p| p.exists());
+        if m.mmproj_path.is_some() && mmproj_exists == Some(false) {
+            config_warnings.push(format!(
+                "model '{}' mmproj_path not found on disk: {}",
+                m.id,
+                mmproj_path_str.as_deref().unwrap_or("")
+            ));
+        }
         let exists = m.path.exists();
         if !exists {
             model_reports.push(DoctorModelReport {
@@ -341,6 +374,8 @@ pub fn collect_doctor_report(
                 path: m.path.to_string_lossy().into_owned(),
                 backend: backend_name,
                 exists: false,
+                mmproj_path: mmproj_path_str,
+                mmproj_exists,
                 dry_run: None,
                 error: Some("model file not found on disk".to_string()),
             });
@@ -349,16 +384,33 @@ pub fn collect_doctor_report(
         match GgufModelInfo::parse(&m.path) {
             Ok(info) => {
                 let draft_info = m.draft_path.as_deref().and_then(|p| GgufModelInfo::parse(p).ok());
+                let mmproj_spec = m.mmproj_path.as_deref().and_then(|p| {
+                    estimate_mmproj_bytes(p).ok().map(|bytes| MmprojSpec {
+                        path: p.to_path_buf(),
+                        bytes,
+                        offload_cpu: m.mmproj_offload_cpu,
+                    })
+                });
                 let dry_run = selected_vram_info.as_ref().map(|gpu_info| {
                     let mut solver_cfg = cfg.solver.clone();
                     m.apply_to_solver(&mut solver_cfg);
-                    let res = solve_with_host(&info, draft_info.as_ref(), gpu_info, &host, &solver_cfg);
+                    let res = solve_with_options(
+                        &info,
+                        draft_info.as_ref(),
+                        mmproj_spec.as_ref(),
+                        gpu_info,
+                        &host,
+                        &solver_cfg,
+                    );
                     DoctorDryRunSummary {
                         strategy: format!("{:?}", res.strategy),
                         context_size: res.ctx_size,
                         kv_type_k: res.kv_type_k.as_cli_value().to_string(),
                         kv_type_v: res.kv_type_v.as_cli_value().to_string(),
                         gpu_layers: res.ngl,
+                        mmproj_enabled: res.mmproj_enabled,
+                        mmproj_vram_mb: res.mmproj_vram_mb,
+                        mmproj_offload_cpu: res.mmproj_offload_cpu,
                         projected_vram_mb: res.memory.total_projected_bytes as f64 / MIB as f64,
                         host_offload_mb: res.host_offload_bytes as f64 / MIB as f64,
                         strict_gpu_satisfied: res.strict_gpu_satisfied,
@@ -370,6 +422,8 @@ pub fn collect_doctor_report(
                     path: m.path.to_string_lossy().into_owned(),
                     backend: backend_name,
                     exists: true,
+                    mmproj_path: mmproj_path_str,
+                    mmproj_exists,
                     dry_run,
                     error: None,
                 });
@@ -380,6 +434,8 @@ pub fn collect_doctor_report(
                     path: m.path.to_string_lossy().into_owned(),
                     backend: backend_name,
                     exists: true,
+                    mmproj_path: mmproj_path_str,
+                    mmproj_exists,
                     dry_run: None,
                     error: Some(format!("failed to parse GGUF: {e:#}")),
                 });
@@ -555,9 +611,21 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
             "  - {} [{}] (exists: {}) -> {}",
             m.id, m.backend, m.exists, m.path
         ));
+        if let (Some(mp), Some(mp_ok)) = (&m.mmproj_path, m.mmproj_exists) {
+            lines.push(format!("      mmproj (exists: {mp_ok}) -> {mp}"));
+        }
         if let Some(d) = &m.dry_run {
+            let mm_info = if d.mmproj_enabled {
+                if d.mmproj_offload_cpu {
+                    " | mmproj=cpu".to_string()
+                } else {
+                    format!(" | mmproj={:.0} MiB", d.mmproj_vram_mb)
+                }
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "      dry-run: {} | ctx={} | kv={}/{} | ngl={} | vram={:.0} MiB | ram_offload={:.0} MiB | strict_ok={}",
+                "      dry-run: {} | ctx={} | kv={}/{} | ngl={} | vram={:.0} MiB | ram_offload={:.0} MiB{} | strict_ok={}",
                 d.strategy,
                 d.context_size,
                 d.kv_type_k,
@@ -565,6 +633,7 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
                 d.gpu_layers,
                 d.projected_vram_mb,
                 d.host_offload_mb,
+                mm_info,
                 d.strict_gpu_satisfied
             ));
             for w in &d.warnings {

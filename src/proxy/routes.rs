@@ -1,14 +1,16 @@
 //! OpenAI-compatible HTTP / SSE proxy routes built on Axum.
 
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -17,21 +19,32 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{debug, warn};
 
+use crate::config::ResolvedAuth;
 use crate::supervisor::{ModelLease, Supervisor, SupervisorError, TimingsSample};
 
 #[derive(Clone)]
 pub struct ProxyState {
     pub supervisor: Arc<Supervisor>,
     pub client: reqwest::Client,
+    auth: Arc<ResolvedAuth>,
 }
 
 impl ProxyState {
     pub fn new(supervisor: Arc<Supervisor>) -> anyhow::Result<Self> {
+        let auth = supervisor.resolve_auth()?;
+        Self::with_auth(supervisor, auth)
+    }
+
+    pub fn with_auth(supervisor: Arc<Supervisor>, auth: ResolvedAuth) -> anyhow::Result<Self> {
         // IMPORTANT: No overall request timeout — long generations and SSE streams must not be cut off.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { supervisor, client })
+        Ok(Self {
+            supervisor,
+            client,
+            auth: Arc::new(auth),
+        })
     }
 }
 
@@ -43,10 +56,97 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
         .route("/admin/lock", post(admin_lock_handler))
         .route("/admin/unlock", post(admin_unlock_handler))
+        .route("/admin/preset", post(admin_preset_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/chat/completions", post(proxy_completion_handler))
         .route("/v1/completions", post(proxy_completion_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
+}
+
+/// Constant-time comparison against an expected secret byte slice (prevents timing leaks).
+pub fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
+    let mut diff: u8 = u8::from(provided.len() != expected.len());
+    for (i, &eb) in expected.iter().enumerate() {
+        let pb = provided.get(i).copied().unwrap_or(0);
+        diff |= pb ^ eb;
+    }
+    diff == 0
+}
+
+fn extract_auth_token(headers: &HeaderMap) -> Option<&str> {
+    if let Some(auth_val) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = auth_val.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return Some(tok);
+            }
+        }
+    }
+    if let Some(api_key_val) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let tok = api_key_val.trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/health" {
+        return next.run(req).await;
+    }
+
+    let is_admin = path == "/admin" || path.starts_with("/admin/");
+    let is_v1 = path == "/v1" || path.starts_with("/v1/");
+
+    if is_admin {
+        if state.auth.admin_localhost_only {
+            // Tests without ConnectInfo<SocketAddr> safely default to loopback.
+            if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+                if !addr.ip().to_canonical().is_loopback() {
+                    return openai_error(
+                        StatusCode::FORBIDDEN,
+                        "permission_error",
+                        "admin endpoints are restricted to loopback addresses".to_string(),
+                    );
+                }
+            }
+        }
+
+        let expected = state
+            .auth
+            .admin_api_key
+            .as_deref()
+            .or(state.auth.api_key.as_deref());
+        if let Some(secret) = expected {
+            let ok = extract_auth_token(req.headers())
+                .is_some_and(|tok| constant_time_eq(tok.as_bytes(), secret.as_bytes()));
+            if !ok {
+                return openai_error(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "invalid or missing API key for admin endpoint".to_string(),
+                );
+            }
+        }
+    } else if is_v1 {
+        if let Some(secret) = state.auth.api_key.as_deref() {
+            let ok = extract_auth_token(req.headers())
+                .is_some_and(|tok| constant_time_eq(tok.as_bytes(), secret.as_bytes()));
+            if !ok {
+                return openai_error(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "invalid or missing API key".to_string(),
+                );
+            }
+        }
+    }
+
+    next.run(req).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,6 +167,92 @@ struct LockParams {
     minutes: Option<u64>,
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PresetQuery {
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    unload_active: Option<bool>,
+}
+
+async fn admin_preset_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<PresetQuery>,
+    body: Bytes,
+) -> Response {
+    let trimmed = body.trim_ascii();
+    let mut preset_specified = false;
+    let mut preset_id: Option<String> = None;
+    let mut unload_active: Option<bool> = None;
+
+    if !trimmed.is_empty() {
+        let val: serde_json::Value = match serde_json::from_slice(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid JSON body for /admin/preset: {e}"),
+                );
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "JSON body for /admin/preset must be an object".to_string(),
+            );
+        };
+        if let Some(p) = obj.get("preset") {
+            preset_specified = true;
+            if p.is_null() {
+                preset_id = None;
+            } else if let Some(s) = p.as_str() {
+                preset_id = Some(s.to_string());
+            } else {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "field 'preset' must be a string or null".to_string(),
+                );
+            }
+        }
+        if let Some(u) = obj.get("unload_active") {
+            match u.as_bool() {
+                Some(b) => unload_active = Some(b),
+                None => {
+                    return openai_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "field 'unload_active' must be a boolean".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    if !preset_specified {
+        if let Some(q_preset) = query.preset {
+            preset_specified = true;
+            preset_id = Some(q_preset);
+        }
+    }
+    if !preset_specified {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing 'preset' parameter (pass JSON {\"preset\": \"...\"} or query ?preset=...)".to_string(),
+        );
+    }
+
+    let should_unload = unload_active.or(query.unload_active).unwrap_or(true);
+    match state.supervisor.set_preset(preset_id, should_unload).await {
+        Ok(report) => Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+            .into_response(),
+        Err(err) => map_supervisor_error(err),
+    }
 }
 
 async fn admin_status_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
@@ -143,14 +329,9 @@ struct OpenAiModelObject {
     owned_by: &'static str,
 }
 
-async fn health_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
-    let active = state.supervisor.active_state().await;
+async fn health_handler() -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
-        "active_model": active.as_ref().map(|a| &a.model_id),
-        "active_requests": active.as_ref().map(|a| a.active_requests).unwrap_or(0),
-        "backend": active.as_ref().map(|a| &a.backend),
-        "port": active.as_ref().map(|a| a.port),
     }))
 }
 
@@ -506,6 +687,9 @@ fn map_supervisor_error(err: SupervisorError) -> Response {
     match err {
         SupervisorError::ModelNotFound(msg) => {
             openai_error(StatusCode::NOT_FOUND, "invalid_request_error", format!("model '{msg}' not found"))
+        }
+        SupervisorError::InvalidPreset(msg) => {
+            openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("unknown preset '{msg}'"))
         }
         SupervisorError::GpuLocked(info) => {
             let mut resp = (

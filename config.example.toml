@@ -8,6 +8,10 @@ startup_timeout_sec = 180
 # Optional background preload after serve starts (skipped if Game Lock is active or a model is already loading/loaded):
 # preload_model = "example-model"
 preload_delay_sec = 15
+# Optional network authentication (supports "env:VAR_NAME" to avoid storing secrets in TOML):
+# api_key = "env:VRAM_ORCH_API_KEY"
+# admin_api_key = "env:VRAM_ORCH_ADMIN_KEY"
+admin_localhost_only = true
 # Legacy fallback path if [backends] is empty:
 llama_server_path = "C:\\path\\to\\llama-server.exe"
 
@@ -103,6 +107,26 @@ decay_step_mb = 128
 # Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).
 enabled = false
 
+# Optional quick context/mode presets (virtual "default" = model config is always included).
+# When omitted, 3 built-in presets are provided: max_speed (16k), balanced (32k), long_ctx (64k).
+# [[presets]]
+# id = "max_speed"
+# label = "Макс. скорость (16k)"
+# desired_ctx = 16384
+# kv_cache_preferences = ["q8_0"]
+#
+# [[presets]]
+# id = "balanced"
+# label = "Баланс (32k)"
+# desired_ctx = 32768
+# kv_cache_preferences = ["q8_0"]
+#
+# [[presets]]
+# id = "long_ctx"
+# label = "Длинный контекст (64k)"
+# desired_ctx = 65536
+# kv_cache_preferences = ["q8_0", "q4_0"]
+
 # Optional directory for automatic `.gguf` model discovery (ignores *-00002-of-*, mmproj, imatrix).
 # models_dir = "C:\\path\\to\\models"
 
@@ -114,4 +138,6 @@ backend = "llama_cpp"
 desired_ctx = 32768
 strict_gpu = true
 # draft_model = "C:\\path\\to\\draft.gguf"
+# mmproj_path = "C:\\path\\to\\mmproj-model.gguf"
+# mmproj_offload_cpu = false
 extra_args = []

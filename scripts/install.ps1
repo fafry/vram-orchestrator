@@ -70,7 +70,15 @@ if ($existingTask -and $existingTask.State -eq "Running") {
             Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/admin/unload?force=true" -TimeoutSec 3 | Out-Null
             Write-Host "Sent graceful unload request to active instance."
         } catch {
-            Write-Verbose "Could not reach /admin/unload before stopping: $_"
+            $statusCode = $null
+            if ($_.Exception.Response -and $_.Exception.Response.StatusCode) {
+                $statusCode = [int]$_.Exception.Response.StatusCode
+            }
+            if ($statusCode -eq 401) {
+                Write-Host "/admin/unload returned 401 Unauthorized (api_key is configured); falling back to graceful task stop."
+            } else {
+                Write-Verbose "Could not reach /admin/unload before stopping: $_"
+            }
         }
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 700

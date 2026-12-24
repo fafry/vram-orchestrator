@@ -177,6 +177,15 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
     };
 
     let mut parts = vec![head];
+    if status.active_preset != "default" {
+        let preset_label = status
+            .available_presets
+            .iter()
+            .find(|p| p.id == status.active_preset)
+            .map(|p| p.label.as_str())
+            .unwrap_or(status.active_preset.as_str());
+        parts.push(preset_label.to_string());
+    }
     if !status.game_lock.locked
         && status.state == RuntimePhase::Ready
         && status.active_model.is_some()
@@ -354,9 +363,9 @@ mod win {
         DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
         KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer,
         SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
     use super::{
@@ -375,6 +384,7 @@ mod win {
     const CMD_OPEN_LOGS: usize = 1004;
     const CMD_EXIT: usize = 1005;
     const CMD_TOGGLE_GAME_LOCK: usize = 1006;
+    const CMD_PRESET_BASE: usize = 2000;
 
     struct TrayState {
         cfg: TrayConfigRuntime,
@@ -382,6 +392,7 @@ mod win {
         current_icon_state: TrayVisualState,
         current_hicon: HICON,
         last_tooltip: String,
+        menu_preset_ids: Vec<String>,
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -487,10 +498,15 @@ mod win {
         }
     }
 
-    fn show_context_menu(hwnd: HWND, state: &TrayState) {
+    fn show_context_menu(hwnd: HWND, state: &mut TrayState) {
         let status = state.cfg.supervisor.admin_status();
         let (line1, line2) = format_menu_headers(&status);
         let model_loaded = status.active_model.is_some();
+        state.menu_preset_ids = status
+            .available_presets
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
 
         // SAFETY: menu handle is created and destroyed within this function.
         unsafe {
@@ -514,6 +530,31 @@ mod win {
             };
             let m_lock = to_wide_null(lock_label);
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE_GAME_LOCK, m_lock.as_ptr());
+
+            let preset_menu = CreatePopupMenu();
+            if !preset_menu.is_null() {
+                for (idx, preset) in status.available_presets.iter().enumerate() {
+                    let check = if preset.id == status.active_preset {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                    let label = to_wide_null(&preset.label);
+                    AppendMenuW(
+                        preset_menu,
+                        MF_STRING | check,
+                        CMD_PRESET_BASE + idx,
+                        label.as_ptr(),
+                    );
+                }
+                let sub_title = to_wide_null("Пресет режима");
+                AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    preset_menu as usize,
+                    sub_title.as_ptr(),
+                );
+            }
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
 
             let unload_flags = if model_loaded {
@@ -606,6 +647,22 @@ mod win {
                     DestroyWindow(hwnd);
                 }
             }
+            id if id >= CMD_PRESET_BASE => {
+                let idx = id - CMD_PRESET_BASE;
+                if let Some(preset_id) = state.menu_preset_ids.get(idx).cloned() {
+                    let sup = state.cfg.supervisor.clone();
+                    let target = if preset_id == "default" {
+                        None
+                    } else {
+                        Some(preset_id)
+                    };
+                    state.cfg.rt_handle.spawn(async move {
+                        if let Err(e) = sup.set_preset(target, true).await {
+                            warn!(error = %e, "failed to switch preset from tray");
+                        }
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -621,7 +678,7 @@ mod win {
             WM_TRAY_CALLBACK if !ptr.is_null() => {
                 let event = lparam as u32;
                 if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                    show_context_menu(hwnd, &*ptr);
+                    show_context_menu(hwnd, &mut *ptr);
                     return 0;
                 }
                 if event == WM_LBUTTONDBLCLK {
@@ -740,6 +797,7 @@ mod win {
                     current_icon_state: visual,
                     current_hicon: hicon,
                     last_tooltip: tip,
+                    menu_preset_ids: Vec::new(),
                 });
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
                 SetTimer(hwnd, TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
@@ -822,6 +880,11 @@ mod tests {
                 cooldown_remaining_sec: None,
                 expires_in_sec: None,
             },
+            active_preset: "default".into(),
+            available_presets: vec![crate::supervisor::AdminPresetItem {
+                id: "default".into(),
+                label: "По конфигу модели".into(),
+            }],
         }
     }
 

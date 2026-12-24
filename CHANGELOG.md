@@ -2,6 +2,45 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.4.0] - 2026-12-24
+
+### Added
+- **Network authentication & `/admin/*` protection (`src/config.rs`, `src/proxy/routes.rs`, `src/main.rs`, `src/doctor.rs`, `scripts/install.ps1`)**:
+  - Added optional `[server]` fields with `#[serde(default)]`: `api_key`, `admin_api_key`, and `admin_localhost_only = true`.
+  - Added `env:VAR_NAME` resolution for API keys and redacted `Debug` formatting so secrets never leak in logs, `/admin/status`, or `doctor`.
+  - Added Axum `auth_middleware` accepting `Authorization: Bearer <token>` or `x-api-key: <token>` with constant-time comparison (`constant_time_eq`), OpenAI-compatible `401 Unauthorized` (`type: "authentication_error"`), `403 Forbidden` for non-loopback `/admin/*` access via `ConnectInfo<SocketAddr>`, and a minimal public `GET /health` (`{"status":"ok"}`).
+  - Added startup and `doctor` warnings when `server.host` is non-loopback without `api_key`.
+  - Updated `scripts/install.ps1` to gracefully fall back to stopping the scheduled task when `/admin/unload` returns `401 Unauthorized`.
+- **Multimodal projector (`--mmproj`) support (`src/config.rs`, `src/gguf.rs`, `src/solver.rs`, `src/supervisor/process.rs`, `src/doctor.rs`, `src/main.rs`)**:
+  - Added optional `[[models]]` fields: `mmproj_path: Option<PathBuf>` and `mmproj_offload_cpu: bool` (`false`).
+  - Added `estimate_mmproj_bytes()` parsing GGUF tensor totals with file-size fallback.
+  - Added `MMPROJ_VISION_RESERVE_BYTES` (`256 MiB`) and `MmprojSpec`: GPU-resident projectors reserve `mmproj_bytes + 256 MiB` **before** MoE layer split and KV cache choice; CPU-offloaded projectors add `mmproj_bytes` to `host_offload_bytes` and emit `--no-mmproj-offload`.
+  - Exposed `mmproj_enabled`, `mmproj_vram_mb`, and `mmproj_offload_cpu` in `SolveResult`, `dry-run` (plus `--mmproj` / `--mmproj-offload-cpu` CLI flags), and `GET /admin/status` (`launch_plan`).
+  - Extended `doctor` to verify `--mmproj` and `--no-mmproj-offload` backend flags and check `mmproj_path` existence (with `<USER_HOME>` redaction).
+- **Quick context/mode presets (`src/config.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`, `src/tray.rs`)**:
+  - Added optional `[[presets]]` config section with 3 built-in defaults (`max_speed` 16k `q8_0`, `balanced` 32k `q8_0`, `long_ctx` 64k `q8_0`/`q4_0`) plus virtual `"default"`.
+  - Added `active_preset` in `RuntimeSnapshot`, `Supervisor::set_preset(id, unload_active)`, `POST /admin/preset` (JSON or `?preset=...`, `400` on unknown ID), and `active_preset` / `available_presets` in `GET /admin/status`.
+  - Added **«Пресет режима»** submenu with checkmarks in the Windows system tray (calls `set_preset` directly, bypassing HTTP auth) and displays non-default preset labels in the tooltip (within `127` UTF-16).
+- **Tests (`tests/stage5_v040.rs`)**: added 7 tests covering auth middleware, `env:VAR` secrets, `admin_localhost_only`, `mmproj` GPU/CPU budgeting and fallback, preset switching/unloading/validation, `doctor` warnings, and tray tooltip formatting.
+
+### Русский (v0.4.0)
+
+#### Добавлено
+- **Сетевая авторизация и защита `/admin/*` (`src/config.rs`, `src/proxy/routes.rs`, `src/main.rs`, `src/doctor.rs`, `scripts/install.ps1`)**:
+  - Добавлены опциональные поля `[server]`: `api_key`, `admin_api_key`, `admin_localhost_only = true` с поддержкой `env:VAR_NAME` и маскировкой в `Debug`.
+  - Реализован Axum `auth_middleware` (`Authorization: Bearer` и `x-api-key`, константное сравнение `constant_time_eq`, публичный минимальный `GET /health`, `401` `authentication_error`, `403` для не-loopback IP на `/admin/*` через `ConnectInfo<SocketAddr>`).
+  - Добавлены предупреждения в `doctor` и при старте `serve` для non-loopback `host` без `api_key`.
+  - Обновлён `scripts/install.ps1`: при `401` от `/admin/unload` корректный фолбэк на остановку задачи без падения деплоя.
+- **Поддержка мультимодальности `--mmproj` (`src/config.rs`, `src/gguf.rs`, `src/solver.rs`, `src/supervisor/process.rs`, `src/doctor.rs`, `src/main.rs`)**:
+  - Добавлены поля `mmproj_path` и `mmproj_offload_cpu` в `[[models]]`, парсер веса `estimate_mmproj_bytes()` (GGUF header → фолбэк на размер файла).
+  - Учёт `mmproj_bytes + 256 MiB` в обязательном GPU-бюджете **до** MoE-сплита и выбора KV-кэша (или в `host_offload_bytes` с флагом `--no-mmproj-offload` при выносе на CPU).
+  - Поля `mmproj_enabled`, `mmproj_vram_mb`, `mmproj_offload_cpu` в `SolveResult`, `dry-run` (плюс флаги `--mmproj` / `--mmproj-offload-cpu`) и `GET /admin/status` (`launch_plan`).
+  - В `doctor` добавлены проверки флагов `--mmproj` / `--no-mmproj-offload` и существования `mmproj_path`.
+- **Быстрые пресеты контекста и режима (`src/config.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`, `src/tray.rs`)**:
+  - Секция `[[presets]]` с 3 встроенными пресетами (`max_speed`, `balanced`, `long_ctx`) и виртуальным `"default"`.
+  - `POST /admin/preset`, поля `active_preset` / `available_presets` в `GET /admin/status` и подменю **«Пресет режима»** в системном трее (локальный вызов в обход HTTP-авторизации, отображение активного пресета в tooltip).
+- **Тесты (`tests/stage5_v040.rs`)**: 7 новых тестов для авторизации, `mmproj`, пресетов, `doctor` и tooltip трея.
+
 ## [0.3.1] - 2026-12-24
 
 ### Fixed

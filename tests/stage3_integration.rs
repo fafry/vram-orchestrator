@@ -281,6 +281,8 @@ async fn setup_stage3(
         path: PathBuf::from("qwen.gguf"),
         backend: Some("llama_cpp".into()),
         draft_path: None,
+        mmproj_path: None,
+        mmproj_offload_cpu: false,
         target_context: Some(4096),
         min_context: Some(4096),
         strict_gpu: Some(true),

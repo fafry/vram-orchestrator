@@ -1,6 +1,6 @@
 [package]
 name = "vram-orchestrator"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "VRAM-aware local LLM orchestrator and llama-server supervisor for 6-12 GB NVIDIA GPUs"
 license = "MIT"
@@ -40,6 +40,7 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.14"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

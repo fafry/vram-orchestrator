@@ -9,12 +9,12 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use vram_orchestrator::config::{AppConfig, KvCacheType};
+use vram_orchestrator::config::{is_loopback_host, AppConfig, KvCacheType};
 use vram_orchestrator::doctor::{collect_doctor_report, format_doctor_text, probe_backend_binary};
-use vram_orchestrator::gguf::GgufModelInfo;
-use vram_orchestrator::host::RealHostTelemetry;
+use vram_orchestrator::gguf::{estimate_mmproj_bytes, GgufModelInfo};
+use vram_orchestrator::host::{HostTelemetry, RealHostTelemetry};
 use vram_orchestrator::proxy::{build_router, ProxyState};
-use vram_orchestrator::solver::{format_command, solve, OffloadStrategy, MIB};
+use vram_orchestrator::solver::{format_command, solve_with_options, MmprojSpec, OffloadStrategy, MIB};
 use vram_orchestrator::supervisor::{LlamaServerRunner, Supervisor, SystemProcessInspector};
 use vram_orchestrator::tray::{TrayConfigRuntime, TrayHandle};
 use vram_orchestrator::vram::{select_gpu_index, MockVramProvider, NvmlProvider, VramProvider};
@@ -72,6 +72,14 @@ enum Commands {
         /// Optional draft model .gguf path for speculative decoding (-md).
         #[arg(long)]
         draft: Option<PathBuf>,
+
+        /// Optional multimodal projector .gguf path (--mmproj).
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+
+        /// Keep multimodal projector on CPU (--no-mmproj-offload).
+        #[arg(long)]
+        mmproj_offload_cpu: bool,
 
         /// Override llama-server executable path in the printed command.
         #[arg(long)]
@@ -207,6 +215,8 @@ async fn main() -> Result<()> {
             min_ctx,
             strict_gpu,
             draft,
+            mmproj,
+            mmproj_offload_cpu,
             llama_server,
             kv,
         } => {
@@ -241,6 +251,14 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(GgufModelInfo::parse)
                 .transpose()?;
+            let mmproj_spec = match mmproj {
+                Some(mp) => Some(MmprojSpec {
+                    bytes: estimate_mmproj_bytes(&mp)?,
+                    path: mp,
+                    offload_cpu: mmproj_offload_cpu,
+                }),
+                None => None,
+            };
 
             let (vram, gpu_procs) = match mock_vram_mb {
                 Some(free_mb) => {
@@ -260,7 +278,15 @@ async fn main() -> Result<()> {
                 }
             };
 
-            let res = solve(&model, draft_info.as_ref(), &vram, &cfg.solver);
+            let host = RealHostTelemetry.query_host();
+            let res = solve_with_options(
+                &model,
+                draft_info.as_ref(),
+                mmproj_spec.as_ref(),
+                &vram,
+                &host,
+                &cfg.solver,
+            );
 
             println!("=== MODEL ===");
             println!(
@@ -433,6 +459,16 @@ async fn main() -> Result<()> {
                     res.draft_ngl.unwrap_or(0)
                 );
             }
+            if res.mmproj_enabled {
+                if res.mmproj_offload_cpu {
+                    println!("  Multimodal:       CPU offload (--no-mmproj-offload)");
+                } else {
+                    println!(
+                        "  Multimodal:       GPU ({:.1} MiB incl. 256 MiB vision reserve)",
+                        res.mmproj_vram_mb
+                    );
+                }
+            }
 
             let m = &res.memory;
             println!("\n=== MEMORY BUDGET ===");
@@ -449,6 +485,9 @@ async fn main() -> Result<()> {
             println!("  - Compute buffer: {}", fmt_mib(m.compute_buffer_bytes));
             if m.draft_model_bytes > 0 {
                 println!("  - Draft model:    {}", fmt_mib(m.draft_model_bytes));
+            }
+            if m.mmproj_vram_bytes > 0 {
+                println!("  - MMProj + vis:   {}", fmt_mib(m.mmproj_vram_bytes));
             }
             println!("  = Usable budget:  {}", fmt_mib(m.usable_for_model_bytes));
             println!("  Weights (GPU):    {}", fmt_mib(m.weights_gpu_bytes));
@@ -519,7 +558,22 @@ async fn main() -> Result<()> {
                 );
             }
 
-            info!(addr = %bind_addr, model_count = models.len(), tray = tray_enabled, "starting vram-orchestrator (lazy loading enabled)");
+            let auth = cfg.server.resolve_auth()?;
+            if !is_loopback_host(&cfg.server.host) && auth.api_key.is_none() {
+                warn!(
+                    host = %cfg.server.host,
+                    "server.host is non-loopback without server.api_key; /v1/* endpoints are exposed without authentication"
+                );
+            }
+            info!(
+                addr = %bind_addr,
+                model_count = models.len(),
+                tray = tray_enabled,
+                auth_enabled = auth.api_key.is_some(),
+                admin_auth_enabled = auth.admin_api_key.is_some() || auth.api_key.is_some(),
+                admin_localhost_only = auth.admin_localhost_only,
+                "starting vram-orchestrator (lazy loading enabled)"
+            );
             for m in &models {
                 info!(id = %m.id, path = %m.path.display(), backend = ?m.backend, "registered model");
             }
@@ -557,7 +611,7 @@ async fn main() -> Result<()> {
                 None
             };
 
-            let proxy_state = ProxyState::new(Arc::clone(&supervisor))?;
+            let proxy_state = ProxyState::with_auth(Arc::clone(&supervisor), auth)?;
             let app = build_router(proxy_state);
             let listener = TcpListener::bind(bind_addr)
                 .await
@@ -567,7 +621,10 @@ async fn main() -> Result<()> {
 
             let mut shutdown_wait_rx = shutdown_rx;
             let supervisor_shutdown = Arc::clone(&supervisor);
-            axum::serve(listener, app)
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
                 .with_graceful_shutdown(async move {
                     tokio::select! {
                         _ = wait_for_shutdown_signal() => {
