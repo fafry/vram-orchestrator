@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::benchmark::metrics::{
-    build_deterministic_prompt, median, min_max, tps_spread_ratio, BenchmarkEnvironment,
-    BenchmarkFailure, BenchmarkResult, BenchmarkSpec, SingleRunSample,
+    build_deterministic_prompt, median, min_max, tps_spread_ratio, BenchProgressStage,
+    BenchmarkEnvironment, BenchmarkFailure, BenchmarkResult, BenchmarkSpec, SingleRunSample,
     TPS_SPREAD_WARNING_THRESHOLD, WARMUP_MAX_GEN_TOKENS, WARMUP_MIN_PROMPT_TOKENS,
 };
 use crate::benchmark::runner::{
@@ -81,6 +81,21 @@ impl BenchmarkEngine {
 
     /// Executes warmup + measured benchmark series with guaranteed backend cleanup.
     pub async fn run(&self, req: BenchmarkRequest) -> BenchmarkResult {
+        self.run_with_progress(req, None).await
+    }
+
+    /// Executes warmup + measured benchmark series while optionally emitting [`BenchProgressStage`]
+    /// updates at each lifecycle step.
+    pub async fn run_with_progress(
+        &self,
+        req: BenchmarkRequest,
+        progress: Option<Arc<dyn Fn(BenchProgressStage) + Send + Sync>>,
+    ) -> BenchmarkResult {
+        let emit = |stage: BenchProgressStage| {
+            if let Some(cb) = progress.as_ref() {
+                cb(stage);
+            }
+        };
         let BenchmarkRequest {
             spec,
             launch_spec,
@@ -132,6 +147,7 @@ impl BenchmarkEngine {
         );
 
         // 3. Spawn backend with cancellable startup and measure startup time.
+        emit(BenchProgressStage::StartingBackend);
         let start_t0 = Instant::now();
         let mut backend = match self
             .runner
@@ -173,6 +189,9 @@ impl BenchmarkEngine {
         let mut samples = Vec::with_capacity(spec.measured_runs as usize);
 
         let warmup_prompt_tokens = spec.prompt_tokens_target.max(WARMUP_MIN_PROMPT_TOKENS);
+        if spec.warmup_runs > 0 {
+            emit(BenchProgressStage::Warmup);
+        }
         for w in 0..spec.warmup_runs {
             let prompt =
                 build_deterministic_prompt(warmup_prompt_tokens, Some(&format!("warmup-{w}")));
@@ -194,6 +213,10 @@ impl BenchmarkEngine {
 
         if failure.is_none() {
             for r in 0..spec.measured_runs {
+                emit(BenchProgressStage::MeasuringRun {
+                    run: r + 1,
+                    total: spec.measured_runs,
+                });
                 let prompt = build_deterministic_prompt(
                     spec.prompt_tokens_target,
                     Some(&format!("run-{r}")),
@@ -219,6 +242,7 @@ impl BenchmarkEngine {
         }
 
         // 5. Guaranteed backend termination and monitor shutdown (no zombie processes).
+        emit(BenchProgressStage::StoppingBackend);
         let _ = backend.stop().await;
         let _ = mon_stop_tx.send(true);
         let peak = mon_handle.await.unwrap_or_default();

@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::benchmark::BenchmarkResult;
+use crate::benchmark::{BenchProgressStage, BenchmarkResult};
 use crate::config::{EnableMtpMode, FlashAttnMode, KvCacheType, MoeStrategy, SolverConfig};
 use crate::gguf::GgufModelInfo;
 use crate::host::HostInfo;
@@ -547,6 +547,34 @@ pub enum CandidatePhase {
     Baseline,
     Phase1Coarse,
     Phase2Fine,
+}
+
+/// Alias matching progress-event naming (`TuningPhase` == `CandidatePhase`).
+pub type TuningPhase = CandidatePhase;
+
+/// Live progress event emitted by [`crate::tuner::AutoTuner::optimize_with_progress`].
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum OptimizeProgressEvent {
+    Planned {
+        total_trials: usize,
+        extra_args_warnings: Vec<String>,
+    },
+    TrialStarted {
+        trial_index: usize,
+        phase: TuningPhase,
+        label: String,
+    },
+    TrialStage {
+        trial_index: usize,
+        stage: BenchProgressStage,
+    },
+    TrialFinished {
+        trial: TrialRecord,
+        current_best_index: Option<usize>,
+        current_best_decode_tps: Option<f64>,
+    },
 }
 
 /// Summary of `PerformanceModel` accuracy across evaluated benchmark trials.

@@ -42,6 +42,28 @@ impl Default for BenchmarkSpec {
     }
 }
 
+/// Real-time execution stage reported by [`crate::benchmark::BenchmarkEngine::run_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum BenchProgressStage {
+    StartingBackend,
+    Warmup,
+    MeasuringRun { run: u32, total: u32 },
+    StoppingBackend,
+}
+
+impl BenchProgressStage {
+    /// Human-readable label suitable for Web UI and status summaries.
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::StartingBackend => "Starting backend".to_string(),
+            Self::Warmup => "Warmup".to_string(),
+            Self::MeasuringRun { run, total } => format!("Run {run}/{total}"),
+            Self::StoppingBackend => "Stopping backend".to_string(),
+        }
+    }
+}
+
 /// Failure category recorded when a benchmark does not complete cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -174,6 +174,18 @@
       border-color: var(--purple-border);
     }
 
+    .state-pill.optimizing {
+      color: #fde68a;
+      background: linear-gradient(90deg, rgba(245, 158, 11, 0.2), rgba(168, 85, 247, 0.22));
+      border-color: rgba(192, 132, 252, 0.55);
+    }
+
+    .state-pill.optimizing .dot {
+      background: linear-gradient(135deg, var(--amber), var(--purple));
+      box-shadow: 0 0 9px rgba(192, 132, 252, 0.85);
+      animation: pulse 0.95s ease-in-out infinite;
+    }
+
     .state-pill.error {
       color: var(--red);
       background: var(--red-soft);
@@ -1223,6 +1235,185 @@
       cursor: pointer;
     }
 
+    /* Auto-Tuner / Benchmark Live Panel & Modal */
+    .opt-panel {
+      background: linear-gradient(180deg, rgba(245, 158, 11, 0.05), rgba(18, 24, 38, 0.98) 28%);
+      border: 1px solid rgba(192, 132, 252, 0.38);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .opt-panel.completed {
+      border-color: var(--green-border);
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.06), rgba(18, 24, 38, 0.98) 28%);
+    }
+
+    .opt-panel.failed, .opt-panel.cancelled {
+      border-color: var(--amber-border);
+    }
+
+    .opt-panel.hidden {
+      display: none;
+    }
+
+    .opt-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .opt-head-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .opt-progress-bar {
+      height: 10px;
+      background: #1a2335;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    .opt-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--amber), var(--purple));
+      border-radius: 999px;
+      transition: width 0.3s ease;
+    }
+
+    .opt-progress-fill.done {
+      background: linear-gradient(90deg, #059669, var(--green));
+    }
+
+    .opt-summary-banner {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+    }
+
+    .opt-summary-banner.ok {
+      background: var(--green-soft);
+      border: 1px solid var(--green-border);
+      color: #6ee7b7;
+    }
+
+    .opt-summary-banner.warn {
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      color: #fcd34d;
+    }
+
+    .opt-summary-banner.err {
+      background: var(--red-soft);
+      border: 1px solid var(--red-border);
+      color: #fca5a5;
+    }
+
+    .opt-summary-banner.purple {
+      background: var(--purple-soft);
+      border: 1px solid var(--purple-border);
+      color: #e9d5ff;
+    }
+
+    .trials-table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--card-inner);
+    }
+
+    .trials-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+
+    .trials-table th {
+      text-align: left;
+      padding: 8px 10px;
+      color: var(--text-dim);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      background: rgba(15, 21, 34, 0.85);
+    }
+
+    .trials-table td {
+      padding: 7px 10px;
+      border-bottom: 1px solid rgba(30, 41, 59, 0.55);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    .trials-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .trials-table tr.winner-row {
+      background: rgba(16, 185, 129, 0.11);
+    }
+
+    .trials-table tr.running-row {
+      background: rgba(168, 85, 247, 0.11);
+    }
+
+    .form-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .form-field label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+    }
+
+    .form-grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .btn-opt-outline {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(168, 85, 247, 0.16));
+      border-color: rgba(192, 132, 252, 0.45);
+      color: #fde68a;
+    }
+
+    .btn-opt-outline:hover:not(:disabled) {
+      background: linear-gradient(135deg, rgba(245, 158, 11, 0.24), rgba(168, 85, 247, 0.26));
+      border-color: rgba(192, 132, 252, 0.72);
+    }
+
     @media (max-width: 1080px) {
       .grid-3 {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1389,6 +1580,52 @@
       </article>
     </section>
 
+    <!-- Live Auto-Tuner / Benchmark Panel -->
+    <section class="opt-panel hidden" id="opt-live-panel" aria-live="polite">
+      <div class="opt-head">
+        <div class="opt-head-meta">
+          <h2 class="card-title" style="color:#f8fafc;">Auto-Tuner / Benchmark</h2>
+          <span class="badge accent mono" id="opt-model-badge">—</span>
+          <span class="badge mono" id="opt-mode-badge">—</span>
+          <span class="badge" id="opt-stage-badge">—</span>
+        </div>
+        <div class="opt-head-meta">
+          <span class="badge mono" id="opt-elapsed-badge">Elapsed: 0s</span>
+          <span class="badge mono" id="opt-eta-badge">ETA: —</span>
+          <button class="btn btn-danger-outline btn-sm" id="opt-cancel-btn" type="button" style="display:none;">Cancel Optimization</button>
+          <button class="btn btn-ghost btn-sm" id="opt-dismiss-btn" type="button" style="display:none;">Dismiss</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <div class="opt-progress-bar" style="flex:1;">
+          <div class="opt-progress-fill" id="opt-progress-fill"></div>
+        </div>
+        <span class="mono" style="font-size:12px;color:var(--text-muted);" id="opt-progress-text">0 / 0</span>
+      </div>
+      <div class="ram-warning" id="opt-warnings-banner" style="display:none;"></div>
+      <div class="opt-summary-banner ok" id="opt-summary-banner" style="display:none;"></div>
+      <div class="trials-table-wrap">
+        <table class="trials-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Phase</th>
+              <th>Diff vs Baseline</th>
+              <th>Decode tok/s</th>
+              <th>Prefill tok/s</th>
+              <th>TTFT ms</th>
+              <th>Peak VRAM</th>
+              <th>Status</th>
+              <th>Score</th>
+            </tr>
+          </thead>
+          <tbody id="opt-trials-tbody">
+            <tr><td colspan="9" class="empty-state" style="padding:10px 12px;">Waiting for first trial...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
     <!-- Row 2: AVAILABLE MODELS -->
     <section class="card">
       <div class="card-header">
@@ -1517,6 +1754,60 @@
     </footer>
   </div>
 
+  <!-- Optimize / Benchmark Modal -->
+  <div class="modal-backdrop" id="optimize-modal" role="dialog" aria-modal="true" aria-labelledby="optimize-modal-title">
+    <form class="modal" id="optimize-form" style="max-width:470px;">
+      <h2 id="optimize-modal-title">Optimize / Benchmark Model</h2>
+      <p>Run coordinate Auto-Tuner or a single Benchmark directly inside the service for <span class="mono" style="color:#f8fafc;font-weight:700;" id="opt-modal-model-name">—</span>.</p>
+      <div class="form-field">
+        <label for="opt-mode-select">Mode</label>
+        <select class="select-ctrl" id="opt-mode-select">
+          <option value="optimize">Auto-Tuner (Optimize)</option>
+          <option value="bench">Single Benchmark (Bench)</option>
+        </select>
+      </div>
+      <div class="form-grid-2" id="opt-tune-fields">
+        <div class="form-field">
+          <label for="opt-budget-select">Budget</label>
+          <select class="select-ctrl" id="opt-budget-select">
+            <option value="quick">Quick (6 trials)</option>
+            <option value="deep">Deep (14 trials)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="opt-goal-select">Goal</label>
+          <select class="select-ctrl" id="opt-goal-select">
+            <option value="balanced">Balanced</option>
+            <option value="max_decode">Max Decode</option>
+            <option value="max_prefill">Max Prefill</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-field" id="opt-bench-fields" style="display:none;">
+        <label for="opt-runs-select">Measured Runs</label>
+        <select class="select-ctrl" id="opt-runs-select">
+          <option value="2">2 runs (256 prompt / 64 gen)</option>
+          <option value="3">3 runs (256 prompt / 64 gen)</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="opt-preset-select">Preset</label>
+        <select class="select-ctrl" id="opt-preset-select">
+          <option value="default">Default</option>
+        </select>
+      </div>
+      <div id="opt-checkbox-fields" style="display:flex;flex-direction:column;gap:8px;padding:4px 0;">
+        <label class="check-row"><input type="checkbox" id="opt-model-prune-cb" checked> Model-Guided Pruning</label>
+        <label class="check-row"><input type="checkbox" id="opt-apply-cb" checked> Auto-Apply Winner</label>
+      </div>
+      <div class="modal-error" id="opt-modal-error"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost btn-sm" id="opt-modal-cancel-btn" type="button">Cancel</button>
+        <button class="btn btn-accent btn-sm" id="opt-modal-start-btn" type="submit">Start</button>
+      </div>
+    </form>
+  </div>
+
   <!-- Auth Modal -->
   <div class="modal-backdrop" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
     <form class="modal" id="auth-form">
@@ -1536,10 +1827,16 @@
   <script>
     (() => {
       const POLL_INTERVAL_MS = 2500;
+      const FAST_POLL_INTERVAL_MS = 1200;
       const STORAGE_KEY = "vram_orchestrator_api_key";
       const DONUT_CIRC = 2 * Math.PI * 48; // 301.59289
 
       let lastStatus = null;
+      let lastOptSnapshot = null;
+      let currentPollIntervalMs = POLL_INTERVAL_MS;
+      let wasOptimizing = false;
+      let dismissedOptJobId = null;
+      let optimizeModalModel = null;
       let pollTimer = null;
       let countdownTimer = null;
       let lastPollAtMs = 0;
@@ -1706,6 +2003,8 @@
 
         const lock = status.game_lock || { locked: false, mode: "none", reasons: [] };
         const state = status.state || "idle";
+        const optSummary = status.optimization || null;
+        const isOptimizing = Boolean(state === "optimizing" || (optSummary && optSummary.running));
         const active = status.active_model || null;
         const plan = status.launch_plan || null;
         const gpu = status.gpu || null;
@@ -1735,6 +2034,12 @@
         if (lock.locked) {
           pill.classList.add("locked");
           pillText.textContent = lock.mode === "manual" ? "LOCKED (MANUAL)" : "LOCKED";
+        } else if (isOptimizing) {
+          pill.classList.add("optimizing");
+          const oModel = optSummary?.model || "model";
+          const oDone = optSummary?.completed_trials ?? 0;
+          const oTotal = optSummary?.total_planned_trials ?? 0;
+          pillText.textContent = `OPTIMIZING: ${oModel} (${oDone}/${oTotal})`;
         } else if (state === "loading" || pendingLoadModel) {
           pill.classList.add("loading");
           pillText.textContent = pendingLoadModel ? `LOADING: ${pendingLoadModel}` : "LOADING";
@@ -1842,6 +2147,10 @@
           if (active.yield_pending) parts.push("yielding");
           el("active-model-sub").textContent = parts.join(" · ");
           el("active-unload-btn").style.display = "inline-flex";
+        } else if (isOptimizing) {
+          el("active-model-name").textContent = `Optimizing: ${optSummary?.model || "model"}`;
+          el("active-model-sub").textContent = optSummary?.current_stage || "Running trials";
+          el("active-unload-btn").style.display = "none";
         } else if (state === "loading" || pendingLoadModel) {
           el("active-model-name").textContent = pendingLoadModel ? `${pendingLoadModel} (loading...)` : "Loading model...";
           el("active-model-sub").textContent = "Starting backend process";
@@ -1867,12 +2176,15 @@
             select.value = active.id;
           }
         }
-        el("quick-load-btn").disabled = modelIds.length === 0 || lock.locked || busyAction;
+        const optDisabledTitle = isOptimizing ? "Disabled while optimization is running" : "";
+        el("quick-load-btn").disabled = modelIds.length === 0 || lock.locked || busyAction || isOptimizing;
+        el("quick-load-btn").title = optDisabledTitle;
 
         // Preset buttons
         el("preset-buttons").innerHTML = presets.map((p) => {
           const isAct = p.id === activePreset;
-          return `<button type="button" class="preset-btn ${isAct ? "active" : ""}" data-preset="${escapeHtml(p.id)}" ${busyAction ? "disabled" : ""}>${escapeHtml(p.label)}</button>`;
+          const dis = busyAction || isOptimizing;
+          return `<button type="button" class="preset-btn ${isAct ? "active" : ""}" data-preset="${escapeHtml(p.id)}" ${dis ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>${escapeHtml(p.label)}</button>`;
         }).join("");
 
         // HOST TELEMETRY
@@ -1957,6 +2269,7 @@
             if (isActive) {
               actionHtml = `
                 <span class="badge green">ACTIVE</span>
+                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || busyAction ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
                 <button class="btn btn-danger-outline btn-sm" type="button" data-action="unload" ${busyAction ? "disabled" : ""}>UNLOAD</button>
               `;
             } else if (isLoading) {
@@ -1967,7 +2280,8 @@
               `;
             } else {
               actionHtml = `
-                <button class="btn btn-accent btn-sm" type="button" data-action="load" data-model="${escapeHtml(m.id)}" ${lock.locked || busyAction ? "disabled" : ""}>LOAD MODEL</button>
+                <button class="btn btn-opt-outline btn-sm" type="button" data-action="optimize" data-model="${escapeHtml(m.id)}" ${isOptimizing || lock.locked || busyAction ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>Optimize</button>
+                <button class="btn btn-accent btn-sm" type="button" data-action="load" data-model="${escapeHtml(m.id)}" ${lock.locked || busyAction || isOptimizing ? "disabled" : ""} ${isOptimizing ? `title="${escapeHtml(optDisabledTitle)}"` : ""}>LOAD MODEL</button>
               `;
             }
 
@@ -2158,6 +2472,29 @@
           const data = await resp.json();
           lastPollAtMs = Date.now();
           render(data);
+
+          const runningNow = Boolean(data.optimization?.running || data.state === "optimizing");
+          if (runningNow || wasOptimizing || (data.optimization && data.optimization.job_id && data.optimization.job_id !== dismissedOptJobId)) {
+            await fetchOptimizeStatus();
+          }
+
+          if (wasOptimizing && !runningNow) {
+            setPollInterval(POLL_INTERVAL_MS);
+            if (lastOptSnapshot) {
+              if (lastOptSnapshot.status === "completed") {
+                toast(`Optimization completed for ${lastOptSnapshot.model}`, "success");
+              } else if (lastOptSnapshot.status === "cancelled_by_game_lock") {
+                toast(`Optimization cancelled by Game Lock`, "warn");
+              } else if (lastOptSnapshot.status === "cancelled_by_user") {
+                toast(`Optimization cancelled`, "warn");
+              } else if (lastOptSnapshot.status === "failed") {
+                toast(`Optimization failed: ${lastOptSnapshot.error || "unknown error"}`, "error");
+              }
+            }
+          } else if (runningNow && !wasOptimizing) {
+            setPollInterval(FAST_POLL_INTERVAL_MS);
+          }
+          wasOptimizing = runningNow;
         } catch (err) {
           const pill = el("state-pill");
           pill.className = "state-pill error";
@@ -2331,13 +2668,298 @@
         }
       }
 
+      function setPollInterval(ms) {
+        if (currentPollIntervalMs === ms && pollTimer) return;
+        currentPollIntervalMs = ms;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = setInterval(() => {
+            if (document.visibilityState === "visible") {
+              fetchStatus(false);
+            }
+          }, currentPollIntervalMs);
+        }
+      }
+
+      function formatPhaseLabel(phase) {
+        if (phase === "baseline") return "Baseline";
+        if (phase === "phase1_coarse") return "Phase 1";
+        if (phase === "phase2_fine") return "Phase 2";
+        return phase || "—";
+      }
+
+      function formatTrialStatusBadge(status) {
+        const map = {
+          ok: ["OK", "green"],
+          pruned_unsafe_memory: ["PRUNED(mem)", "amber"],
+          pruned_watermark: ["PRUNED(oom)", "amber"],
+          pruned_by_model: ["PRUNED(model)", "accent"],
+          pruned_unpromising_branch: ["PRUNED(slow)", "amber"],
+          failed: ["FAILED", "red"],
+          cancelled: ["CANCELLED", "purple"],
+        };
+        const [label, cls] = map[status] || [String(status || "—"), ""];
+        return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+      }
+
+      function renderOptimizePanel(snap) {
+        const panel = el("opt-live-panel");
+        if (!snap || snap.status === "idle" || !snap.job_id || (snap.status !== "running" && snap.job_id === dismissedOptJobId)) {
+          panel.className = "opt-panel hidden";
+          return;
+        }
+        const isRunning = snap.status === "running";
+        panel.className = "opt-panel" + (
+          snap.status === "completed" ? " completed" :
+          snap.status === "failed" ? " failed" :
+          (snap.status === "cancelled_by_user" || snap.status === "cancelled_by_game_lock") ? " cancelled" :
+          ""
+        );
+
+        el("opt-model-badge").textContent = snap.model || "—";
+        const modeParts = [snap.mode === "bench" ? "Bench" : "Auto-Tuner"];
+        if (snap.budget) modeParts.push(snap.budget);
+        if (snap.goal) modeParts.push(snap.goal);
+        if (snap.preset) modeParts.push(`preset:${snap.preset}`);
+        el("opt-mode-badge").textContent = modeParts.join(" · ");
+
+        const stageBadge = el("opt-stage-badge");
+        if (isRunning) {
+          stageBadge.textContent = snap.current_stage || "Running";
+          stageBadge.className = "badge purple";
+        } else if (snap.status === "completed") {
+          stageBadge.textContent = "COMPLETED";
+          stageBadge.className = "badge green";
+        } else if (snap.status === "cancelled_by_game_lock") {
+          stageBadge.textContent = "CANCELLED (GAME LOCK)";
+          stageBadge.className = "badge purple";
+        } else if (snap.status === "cancelled_by_user") {
+          stageBadge.textContent = "CANCELLED";
+          stageBadge.className = "badge amber";
+        } else {
+          stageBadge.textContent = "FAILED";
+          stageBadge.className = "badge red";
+        }
+
+        el("opt-elapsed-badge").textContent = `Elapsed: ${fmtDurationSec(snap.elapsed_sec || 0)}`;
+        el("opt-eta-badge").textContent = isRunning && typeof snap.eta_sec === "number"
+          ? `ETA: ${fmtDurationSec(snap.eta_sec)}`
+          : "ETA: —";
+        el("opt-cancel-btn").style.display = isRunning ? "inline-flex" : "none";
+        el("opt-dismiss-btn").style.display = isRunning ? "none" : "inline-flex";
+
+        const trials = Array.isArray(snap.trials) ? snap.trials : [];
+        const total = Math.max(snap.total_planned_trials || 0, trials.length, 1);
+        const pct = Math.min(100, Math.round((trials.length / total) * 100));
+        const fill = el("opt-progress-fill");
+        fill.style.width = `${snap.status === "completed" ? 100 : pct}%`;
+        fill.className = "opt-progress-fill" + (snap.status === "completed" ? " done" : "");
+        el("opt-progress-text").textContent = `${trials.length} / ${snap.total_planned_trials || total}`;
+
+        const warnEl = el("opt-warnings-banner");
+        const warns = Array.isArray(snap.extra_args_warnings) ? snap.extra_args_warnings : [];
+        if (warns.length > 0) {
+          warnEl.style.display = "block";
+          warnEl.textContent = `Warning: model extra_args override managed flags: ${warns.join(", ")}`;
+        } else {
+          warnEl.style.display = "none";
+        }
+
+        const sumEl = el("opt-summary-banner");
+        if (snap.status === "completed") {
+          const bits = [];
+          if (typeof snap.winner_trial_index === "number") {
+            bits.push(`Winner #${snap.winner_trial_index}`);
+          }
+          if (typeof snap.speedup_decode_pct === "number") {
+            bits.push(`${snap.speedup_decode_pct >= 0 ? "+" : ""}${snap.speedup_decode_pct.toFixed(1)}% Decode`);
+          }
+          if (typeof snap.speedup_prefill_pct === "number") {
+            bits.push(`${snap.speedup_prefill_pct >= 0 ? "+" : ""}${snap.speedup_prefill_pct.toFixed(1)}% Prefill`);
+          }
+          if (snap.prediction_accuracy) {
+            const pa = snap.prediction_accuracy;
+            let acc = `Pred vs Actual MAPE: dec ${pa.decode_mape_pct.toFixed(1)}% / pre ${pa.prefill_mape_pct.toFixed(1)}%`;
+            if (typeof pa.vram_mae_mb === "number") acc += ` · VRAM MAE ${pa.vram_mae_mb.toFixed(0)} MiB`;
+            bits.push(acc);
+          }
+          const right = snap.saved_profile_id ? `<span class="mono">Profile: ${escapeHtml(snap.saved_profile_id)}</span>` : "";
+          sumEl.className = "opt-summary-banner ok";
+          sumEl.innerHTML = `<span>${escapeHtml(bits.length ? bits.join(" · ") : "Benchmark completed")}</span>${right}`;
+          sumEl.style.display = "flex";
+        } else if (snap.status === "cancelled_by_game_lock") {
+          sumEl.className = "opt-summary-banner purple";
+          sumEl.textContent = "Preempted by Game Lock / Auto-Yield. Completed trials were saved to history.";
+          sumEl.style.display = "flex";
+        } else if (snap.status === "cancelled_by_user") {
+          sumEl.className = "opt-summary-banner warn";
+          sumEl.textContent = "Cancelled by user. Completed trials were saved to history.";
+          sumEl.style.display = "flex";
+        } else if (snap.status === "failed") {
+          sumEl.className = "opt-summary-banner err";
+          sumEl.textContent = `Optimization failed: ${snap.error || "see logs for details"}`;
+          sumEl.style.display = "flex";
+        } else {
+          sumEl.style.display = "none";
+        }
+
+        const tbody = el("opt-trials-tbody");
+        const rows = trials.map((t) => {
+          const isWinner = typeof snap.winner_trial_index === "number" && t.index === snap.winner_trial_index;
+          const b = t.benchmark || null;
+          const dec = b && typeof b.decode_tps_median === "number" ? b.decode_tps_median.toFixed(1) : "—";
+          const pre = b && typeof b.prefill_tps_median === "number" ? b.prefill_tps_median.toFixed(1) : "—";
+          const ttft = b && typeof b.ttft_ms_median === "number" ? b.ttft_ms_median.toFixed(1) : "—";
+          const vram = b && typeof b.peak_vram_mb === "number" ? `${Math.round(b.peak_vram_mb)} MiB` : `${Math.round(t.predicted_vram_mb || 0)} est`;
+          const score = typeof t.score === "number" ? t.score.toFixed(3) : "—";
+          const title = t.status_detail ? ` title="${escapeHtml(t.status_detail)}"` : "";
+          return `
+            <tr class="${isWinner ? "winner-row" : ""}"${title}>
+              <td class="mono">${escapeHtml(t.index)}${isWinner ? " *" : ""}</td>
+              <td>${escapeHtml(formatPhaseLabel(t.phase))}</td>
+              <td class="mono">${escapeHtml(t.diff || t.label || "—")}</td>
+              <td class="mono">${escapeHtml(dec)}</td>
+              <td class="mono">${escapeHtml(pre)}</td>
+              <td class="mono">${escapeHtml(ttft)}</td>
+              <td class="mono">${escapeHtml(vram)}</td>
+              <td>${formatTrialStatusBadge(t.status)}</td>
+              <td class="mono">${escapeHtml(score)}</td>
+            </tr>
+          `;
+        });
+        if (isRunning && typeof snap.current_trial_index === "number") {
+          const alreadyFinished = trials.some((t) => t.index === snap.current_trial_index);
+          if (!alreadyFinished) {
+            rows.push(`
+              <tr class="running-row">
+                <td class="mono">${escapeHtml(snap.current_trial_index)}</td>
+                <td>${escapeHtml(formatPhaseLabel(snap.current_phase))}</td>
+                <td class="mono">${escapeHtml(snap.current_label || "running...")}</td>
+                <td class="mono">—</td>
+                <td class="mono">—</td>
+                <td class="mono">—</td>
+                <td class="mono">—</td>
+                <td><span class="badge purple"><span class="spinner" style="width:10px;height:10px;border-width:1.5px;"></span>${escapeHtml(snap.current_stage || "Running")}</span></td>
+                <td class="mono">—</td>
+              </tr>
+            `);
+          }
+        }
+        tbody.innerHTML = rows.length
+          ? rows.join("")
+          : `<tr><td colspan="9" class="empty-state" style="padding:10px 12px;">Preparing trials...</td></tr>`;
+      }
+
+      async function fetchOptimizeStatus() {
+        if (authModalOpen) return;
+        try {
+          const resp = await apiFetch("/admin/optimize/status");
+          if (resp.status === 401 || !resp.ok) return;
+          const snap = await resp.json();
+          lastOptSnapshot = snap;
+          renderOptimizePanel(snap);
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+
+      function syncOptimizeModalMode() {
+        const isBench = el("opt-mode-select").value === "bench";
+        el("opt-tune-fields").style.display = isBench ? "none" : "grid";
+        el("opt-checkbox-fields").style.display = isBench ? "none" : "flex";
+        el("opt-bench-fields").style.display = isBench ? "flex" : "none";
+      }
+
+      function openOptimizeModal(modelId) {
+        optimizeModalModel = modelId;
+        el("opt-modal-model-name").textContent = modelId;
+        el("opt-modal-error").textContent = "";
+        const presetSel = el("opt-preset-select");
+        const presets = Array.isArray(lastStatus?.available_presets) ? lastStatus.available_presets : [{ id: "default", label: "Default" }];
+        presetSel.innerHTML = presets.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`).join("");
+        presetSel.value = lastStatus?.active_preset || "default";
+        syncOptimizeModalMode();
+        el("optimize-modal").classList.add("open");
+      }
+
+      function closeOptimizeModal() {
+        optimizeModalModel = null;
+        el("optimize-modal").classList.remove("open");
+      }
+
+      async function submitOptimizeStart(e) {
+        e.preventDefault();
+        if (!optimizeModalModel) return;
+        const mode = el("opt-mode-select").value;
+        const presetVal = el("opt-preset-select").value;
+        const payload = {
+          model: optimizeModalModel,
+          mode,
+          preset: presetVal && presetVal !== "default" ? presetVal : null,
+        };
+        if (mode === "optimize") {
+          payload.budget = el("opt-budget-select").value;
+          payload.goal = el("opt-goal-select").value;
+          payload.no_model_prune = !el("opt-model-prune-cb").checked;
+          payload.apply = el("opt-apply-cb").checked;
+        } else {
+          payload.runs = parseInt(el("opt-runs-select").value, 10) || 2;
+        }
+        el("opt-modal-start-btn").disabled = true;
+        try {
+          const resp = await apiFetch("/admin/optimize/start", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          if (resp.status === 401) {
+            closeOptimizeModal();
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            el("opt-modal-error").textContent = await readErrorMessage(resp);
+            return;
+          }
+          const data = await resp.json();
+          dismissedOptJobId = null;
+          wasOptimizing = true;
+          closeOptimizeModal();
+          setPollInterval(FAST_POLL_INTERVAL_MS);
+          toast(`Started ${mode} for ${data.model}`, "success");
+          await fetchStatus(false);
+          await fetchOptimizeStatus();
+        } catch (err) {
+          el("opt-modal-error").textContent = `Request failed: ${err.message}`;
+        } finally {
+          el("opt-modal-start-btn").disabled = false;
+        }
+      }
+
+      async function triggerCancelOptimization() {
+        try {
+          const resp = await apiFetch("/admin/optimize/cancel", { method: "POST" });
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          if (!resp.ok) {
+            toast(`Cancel failed: ${await readErrorMessage(resp)}`, "error");
+            return;
+          }
+          toast("Cancellation requested...", "warn");
+          await fetchOptimizeStatus();
+        } catch (err) {
+          toast(`Cancel error: ${err.message}`, "error");
+        }
+      }
+
       function startPolling() {
         stopPolling();
         pollTimer = setInterval(() => {
           if (document.visibilityState === "visible") {
             fetchStatus(false);
           }
-        }, POLL_INTERVAL_MS);
+        }, currentPollIntervalMs);
         countdownTimer = setInterval(() => {
           if (document.visibilityState === "visible") {
             renderLockTimersOnly();
@@ -2870,9 +3492,22 @@
           triggerLoad(btn.getAttribute("data-model"));
         } else if (action === "unload") {
           triggerUnload();
+        } else if (action === "optimize") {
+          openOptimizeModal(btn.getAttribute("data-model"));
         } else if (action === "reset-profile") {
           triggerResetProfile(btn.getAttribute("data-model"));
         }
+      });
+
+      el("opt-mode-select").addEventListener("change", syncOptimizeModalMode);
+      el("opt-modal-cancel-btn").addEventListener("click", closeOptimizeModal);
+      el("optimize-form").addEventListener("submit", submitOptimizeStart);
+      el("opt-cancel-btn").addEventListener("click", triggerCancelOptimization);
+      el("opt-dismiss-btn").addEventListener("click", () => {
+        if (lastOptSnapshot && lastOptSnapshot.job_id) {
+          dismissedOptJobId = lastOptSnapshot.job_id;
+        }
+        el("opt-live-panel").className = "opt-panel hidden";
       });
 
       el("reset-cal-btn").addEventListener("click", () => triggerResetCalibration());

@@ -13,8 +13,8 @@ pub use engine::{
 };
 pub use metrics::{
     build_deterministic_prompt, classify_failure_from_stderr, median, min_max, tps_spread_ratio,
-    BenchmarkEnvironment, BenchmarkFailure, BenchmarkResult, BenchmarkSpec, SingleRunSample,
-    TPS_SPREAD_WARNING_THRESHOLD, WARMUP_MAX_GEN_TOKENS,
+    BenchProgressStage, BenchmarkEnvironment, BenchmarkFailure, BenchmarkResult, BenchmarkSpec,
+    SingleRunSample, TPS_SPREAD_WARNING_THRESHOLD, WARMUP_MAX_GEN_TOKENS,
 };
 pub use runner::{
     classify_supervisor_error, extract_first_delta_text_present, run_sse_request, SseRunOutput,

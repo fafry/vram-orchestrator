@@ -13,5 +13,6 @@ pub use search_space::{
 pub use tier_policy::{detect_windows_wddm, TierTuningPolicy};
 pub use types::{
     detect_extra_args_conflicts, CandidatePhase, CandidatePlan, KvQuant, OptimizationResult,
-    PredictionAccuracySummary, TrialRecord, TrialStatus, TuningBudget, TuningConfig, TuningGoal,
+    OptimizeProgressEvent, PredictionAccuracySummary, TrialRecord, TrialStatus, TuningBudget,
+    TuningConfig, TuningGoal, TuningPhase,
 };

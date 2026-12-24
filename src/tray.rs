@@ -18,6 +18,7 @@ pub enum TrayVisualState {
     Idle,
     Loading,
     Unloading,
+    Optimizing,
     Ready,
     Locked,
     Warning,
@@ -41,6 +42,7 @@ impl TrayVisualState {
         match status.state {
             RuntimePhase::Loading => Self::Loading,
             RuntimePhase::Unloading => Self::Unloading,
+            RuntimePhase::Optimizing => Self::Optimizing,
             RuntimePhase::Ready => Self::Ready,
             RuntimePhase::Idle => {
                 if status.auto_yield.last_triggered_at.is_some() {
@@ -57,6 +59,7 @@ impl TrayVisualState {
             Self::Idle => [120, 130, 145, 255],      // Slate gray
             Self::Loading => [245, 180, 35, 255],    // Amber / yellow
             Self::Unloading => [56, 189, 248, 255],  // Sky blue
+            Self::Optimizing => [217, 70, 239, 255], // Fuchsia / amber-violet
             Self::Ready => [16, 185, 129, 255],      // Emerald green
             Self::Locked => [147, 51, 234, 255],     // Purple (Game Lock)
             Self::Warning => [249, 115, 22, 255],    // Orange (Auto-Yield / WDDM)
@@ -68,6 +71,7 @@ impl TrayVisualState {
             Self::Idle => "Idle",
             Self::Loading => "Loading",
             Self::Unloading => "Unloading",
+            Self::Optimizing => "Optimizing",
             Self::Ready => "Ready",
             Self::Locked => "Locked",
             Self::Warning => "Warning",
@@ -147,6 +151,13 @@ pub fn format_tooltip(status: &AdminStatus) -> String {
             (RuntimePhase::Loading, _) => "Loading...".to_string(),
             (RuntimePhase::Unloading, Some(m)) => format!("Unloading {}", m.id),
             (RuntimePhase::Unloading, None) => "Unloading...".to_string(),
+            (RuntimePhase::Optimizing, _) => match status.optimization.as_ref() {
+                Some(opt) => format!(
+                    "Optimizing {} ({}/{})",
+                    opt.model, opt.completed_trials, opt.total_planned_trials
+                ),
+                None => "Optimizing...".to_string(),
+            },
             (RuntimePhase::Ready, Some(m)) => {
                 if status.wddm_guard.spillover_suspected_on_current {
                     format!("Ready {} [WDDM!]", m.id)
@@ -230,6 +241,7 @@ pub fn format_menu_headers(status: &AdminStatus) -> (String, String) {
                 let phase = match status.state {
                     RuntimePhase::Loading => "Loading",
                     RuntimePhase::Unloading => "Unloading",
+                    RuntimePhase::Optimizing => "Optimizing",
                     RuntimePhase::Ready => "Ready",
                     RuntimePhase::Idle => "Idle",
                 };
@@ -238,6 +250,10 @@ pub fn format_menu_headers(status: &AdminStatus) -> (String, String) {
             None => match status.state {
                 RuntimePhase::Loading => "Status: Loading...".to_string(),
                 RuntimePhase::Unloading => "Status: Unloading...".to_string(),
+                RuntimePhase::Optimizing => match status.optimization.as_ref() {
+                    Some(opt) => format!("Status: Optimizing — {}", opt.model),
+                    None => "Status: Optimizing...".to_string(),
+                },
                 _ => "Status: Idle".to_string(),
             },
         }
@@ -921,6 +937,7 @@ mod tests {
                 download_dir_configured: false,
                 active_downloads: 0,
             },
+            optimization: None,
         }
     }
 
@@ -930,6 +947,7 @@ mod tests {
             TrayVisualState::Idle,
             TrayVisualState::Loading,
             TrayVisualState::Unloading,
+            TrayVisualState::Optimizing,
             TrayVisualState::Ready,
             TrayVisualState::Locked,
             TrayVisualState::Warning,

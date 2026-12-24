@@ -2,6 +2,38 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.9.0] - 2026-12-24
+
+### Added
+- **Live Progress Hooks (`src/benchmark/`, `src/tuner/`)**:
+  - Added `BenchProgressStage` (`StartingBackend`, `Warmup`, `MeasuringRun { run, total }`, `StoppingBackend`) with `display_label()` and `BenchmarkEngine::run_with_progress(...)`, preserving existing `run(...)` signatures.
+  - Added `TuningPhase` (alias for `CandidatePhase`), `OptimizeProgressEvent` (`Planned`, `TrialStarted`, `TrialStage`, `TrialFinished`), `AutoTuner::with_shared_store(..., Arc<ProfileStore>)`, and `AutoTuner::optimize_with_progress(...)`, persisting completed trials via `save_async()` even on cancellation.
+- **`Optimizing` State & `OptimizeJobManager` in `Supervisor` (`src/supervisor/process.rs`, `src/supervisor/mod.rs`, `src/tray.rs`)**:
+  - Added `RuntimePhase::Optimizing` (`"optimizing"`), `OptimizeJobMode` (`Optimize` | `Bench`), `OptimizeJobStatus` (`Idle` | `Running` | `Completed` | `CancelledByUser` | `CancelledByGameLock` | `Failed`), `OptimizeJobSnapshot`, and compact `AdminOptimizationSummary` in `GET /admin/status`.
+  - Runs directly over the supervisor's shared `Arc<ProfileStore>`, gracefully unloads an idle `Ready` model before starting, rejects `404` (unknown model) / `503` + `Retry-After` (`Game Lock`) / `409` (active optimization, active inference leases, or `Loading`/`Unloading`).
+  - Blocks `/v1/chat/completions` and `/v1/completions` with `503 Service Unavailable` + `Retry-After: 15`, and blocks `POST /admin/load`, `POST /admin/preset`, and duplicate `POST /admin/optimize/start` with `409 Conflict` while optimizing.
+  - Preempts immediately on manual `POST /admin/lock` or `Auto-Yield` (`CancelledByGameLock`), waits for the test backend to exit, enters `Locked`, and skips false `Auto-Yield` self-conflicts from the backend binary during `Optimizing`.
+  - Always restores state to `Idle`/`Locked` via RAII guard and runs `spawn_prediction_warmup()` so `TUNED` badges and `PerformanceModel` forecasts update live with zero restart.
+  - Updated native Windows tray icon/tooltip/menu headers and `sample_status` helper for `RuntimePhase::Optimizing`.
+- **Admin API Routes (`src/proxy/routes.rs`)**:
+  - Added `POST /admin/optimize/start` (`202 Accepted`), `GET /admin/optimize/status` (`200 OK`), and `POST /admin/optimize/cancel` (`202 Accepted` / `409 Conflict`) under `auth_middleware` and fail-closed `admin_localhost_only`.
+- **Embedded Offline Web UI (`src/assets/dashboard.html`)**:
+  - Added pulsing amber-violet `OPTIMIZING: <model> (done/total)` status pill and disabled `Load`/`Preset` controls while running.
+  - Added `Optimize` button on model cards and configuration modal (`Optimize`/`Bench`, `Quick`/`Deep` or `Runs: 2/3`, `Goal`, `Preset`, `Model-Guided Pruning`, `Auto-Apply Winner`, `Start`/`Cancel`).
+  - Added live `Auto-Tuner / Benchmark` panel with `Elapsed`/`ETA`, progress bar, `extra_args_warnings`, real-time `Trials` table, winner/cancel/error summary banner, `Cancel Optimization`, and `Dismiss`.
+  - Adaptive polling: `1.2 s` while running (paused when tab is hidden), returning to `2.5 s` with completion toast and refreshed `TUNED` cards. Zero external `http://`/`https://` links.
+- **Tests (`tests/stage11_webui_tuner.rs`)**:
+  - Added 6 integration tests on local mock backends covering full `Optimize` lifecycle + live `TUNED` visibility, active-lease rejection (`409`), `Bench` mode preserving existing `TunedProfile`, manual cancel preserving partial history on disk, manual `Game Lock` & `Auto-Yield` preemption, auth (`401`) / fail-closed localhost-only (`403`) / validation (`404`/`503`), and offline `dashboard.html` verification.
+
+### Русский (v0.9.0)
+
+#### Добавлено
+- **Хуки живого прогресса (`src/benchmark/`, `src/tuner/`)**: добавлены `BenchProgressStage` (`StartingBackend`, `Warmup`, `MeasuringRun`, `StoppingBackend`), `BenchmarkEngine::run_with_progress(...)`, `OptimizeProgressEvent` (`Planned`, `TrialStarted`, `TrialStage`, `TrialFinished`), `AutoTuner::with_shared_store(..., Arc<ProfileStore>)` и `AutoTuner::optimize_with_progress(...)` без поломки существующих сигнатур CLI и тестов; завершённые до отмены попытки сохраняются через `save_async()`.
+- **Состояние `Optimizing` и `OptimizeJobManager` (`src/supervisor/`, `src/tray.rs`)**: добавлены `RuntimePhase::Optimizing`, режимы `Optimize` и `Bench`, `OptimizeJobSnapshot`, компактное поле `optimization` в `GET /admin/status`, взаимное исключение (`404`/`503`/`409`), мягкая выгрузка простаивающей `Ready`-модели, блокировка инференса (`503` + `Retry-After: 15`), мгновенное вытеснение по `Game Lock` / `Auto-Yield` (`CancelledByGameLock`) и обновление прогнозов через `spawn_prediction_warmup()` поверх общего `Arc<ProfileStore>` без перезапуска службы. Обновлён системный трей Windows.
+- **Новые Admin API маршруты (`src/proxy/routes.rs`)**: `POST /admin/optimize/start`, `GET /admin/optimize/status`, `POST /admin/optimize/cancel` под `auth_middleware` и fail-closed `admin_localhost_only`.
+- **Офлайн Web UI (`src/assets/dashboard.html`)**: верхний индикатор `OPTIMIZING`, блокировка `Load`/`Preset`, кнопка `Optimize` и модалка настроек (`Optimize`/`Bench`, `Quick`/`Deep`/`Runs`, `Goal`, `Preset`, `Model-Guided Pruning`, `Auto-Apply Winner`), живая панель `Auto-Tuner / Benchmark` (`Elapsed`/`ETA`, прогресс-бар, `extra_args_warnings`, таблица `Trials`, `Cancel`/`Dismiss`), адаптивный поллинг `1.2 s` → `2.5 s` с toast и мгновенным появлением `TUNED`.
+- **Тесты (`tests/stage11_webui_tuner.rs`)**: 6 интеграционных тестов по полному циклу `Optimize`, `Bench`, отмене, вытеснению `Game Lock`/`Auto-Yield`, безопасности `401`/`403` и офлайн-проверке `dashboard.html`.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added

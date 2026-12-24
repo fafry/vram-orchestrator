@@ -20,7 +20,9 @@ use serde_json::json;
 use tracing::{debug, warn};
 
 use crate::config::ResolvedAuth;
-use crate::supervisor::{ModelLease, Supervisor, SupervisorError, TimingsSample};
+use crate::supervisor::{
+    ModelLease, OptimizeStartParams, Supervisor, SupervisorError, TimingsSample,
+};
 
 #[derive(Clone)]
 pub struct ProxyState {
@@ -72,6 +74,9 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/downloads", get(admin_downloads_handler))
         .route("/admin/downloads/start", post(admin_downloads_start_handler))
         .route("/admin/downloads/cancel", post(admin_downloads_cancel_handler))
+        .route("/admin/optimize/start", post(admin_optimize_start_handler))
+        .route("/admin/optimize/status", get(admin_optimize_status_handler))
+        .route("/admin/optimize/cancel", post(admin_optimize_cancel_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/chat/completions", post(proxy_completion_handler))
         .route("/v1/completions", post(proxy_completion_handler))
@@ -519,6 +524,53 @@ async fn admin_downloads_cancel_handler(
             "not_found",
             format!("{e:#}"),
         ),
+    }
+}
+
+async fn admin_optimize_start_handler(
+    State(state): State<ProxyState>,
+    body: Bytes,
+) -> Response {
+    let params: OptimizeStartParams = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                format!("invalid JSON body for /admin/optimize/start: {e}"),
+            );
+        }
+    };
+    if params.model.trim().is_empty() {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "field 'model' must not be empty".to_string(),
+        );
+    }
+    match state.supervisor.start_optimization(params).await {
+        Ok(report) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()}))),
+        )
+            .into_response(),
+        Err(err) => map_supervisor_error(err),
+    }
+}
+
+async fn admin_optimize_status_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
+    let snap = state.supervisor.optimization_status();
+    Json(serde_json::to_value(snap).unwrap_or_else(|e| json!({"error": e.to_string()})))
+}
+
+async fn admin_optimize_cancel_handler(State(state): State<ProxyState>) -> Response {
+    match state.supervisor.cancel_optimization() {
+        Ok(report) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()}))),
+        )
+            .into_response(),
+        Err(err) => map_supervisor_error(err),
     }
 }
 
@@ -1246,6 +1298,25 @@ fn map_supervisor_error(err: SupervisorError) -> Response {
                 resp.headers_mut().insert(RETRY_AFTER, val);
             }
             resp
+        }
+        SupervisorError::OptimizingInProgress { model_id } => {
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": format!("Model optimization in progress for '{model_id}'"),
+                        "type": "optimizing_in_progress",
+                        "code": "optimizing_in_progress",
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("15"));
+            resp
+        }
+        SupervisorError::Busy { reason } => {
+            openai_error(StatusCode::CONFLICT, "conflict", reason)
         }
         SupervisorError::Cancelled { .. } => {
             openai_error(StatusCode::SERVICE_UNAVAILABLE, "backend_unavailable", err.to_string())

@@ -10,7 +10,8 @@ use chrono::Utc;
 use tokio::sync::{watch, Mutex};
 
 use crate::benchmark::{
-    BenchmarkEngine, BenchmarkEnvironment, BenchmarkFailure, BenchmarkRequest, BenchmarkSpec,
+    BenchProgressStage, BenchmarkEngine, BenchmarkEnvironment, BenchmarkFailure, BenchmarkRequest,
+    BenchmarkSpec,
 };
 use crate::config::{AutoYieldConfig, KvCacheType, SolverConfig};
 use crate::gguf::GgufModelInfo;
@@ -28,8 +29,9 @@ use crate::tuner::search_space::{
 };
 use crate::tuner::tier_policy::detect_windows_wddm;
 use crate::tuner::types::{
-    bytes_to_mb, CandidatePhase, CandidatePlan, OptimizationResult, PredictionAccuracySummary,
-    TrialRecord, TrialStatus, TuningBudget, TuningConfig, TuningGoal,
+    bytes_to_mb, detect_extra_args_conflicts, CandidatePhase, CandidatePlan, OptimizationResult,
+    OptimizeProgressEvent, PredictionAccuracySummary, TrialRecord, TrialStatus, TuningBudget,
+    TuningConfig, TuningGoal,
 };
 use crate::vram::{select_gpu_index, VramInfo, VramProvider};
 
@@ -70,7 +72,7 @@ pub struct AutoTuner {
     bench: BenchmarkEngine,
     vram: Arc<dyn VramProvider>,
     host: Arc<dyn HostTelemetry>,
-    store: ProfileStore,
+    store: Arc<ProfileStore>,
     perf_model: PerformanceModel,
     gpu_mutex: Arc<Mutex<()>>,
 }
@@ -83,6 +85,24 @@ impl AutoTuner {
         inspector: Arc<dyn ProcessInspector>,
         auto_yield_cfg: AutoYieldConfig,
         store: ProfileStore,
+    ) -> anyhow::Result<Self> {
+        Self::with_shared_store(
+            runner,
+            vram,
+            host,
+            inspector,
+            auto_yield_cfg,
+            Arc::new(store),
+        )
+    }
+
+    pub fn with_shared_store(
+        runner: Arc<dyn BackendRunner>,
+        vram: Arc<dyn VramProvider>,
+        host: Arc<dyn HostTelemetry>,
+        inspector: Arc<dyn ProcessInspector>,
+        auto_yield_cfg: AutoYieldConfig,
+        store: Arc<ProfileStore>,
     ) -> anyhow::Result<Self> {
         let bench = BenchmarkEngine::new(
             runner,
@@ -102,7 +122,11 @@ impl AutoTuner {
     }
 
     pub fn store(&self) -> &ProfileStore {
-        &self.store
+        self.store.as_ref()
+    }
+
+    pub fn store_arc(&self) -> Arc<ProfileStore> {
+        Arc::clone(&self.store)
     }
 
     /// Scores a predicted `(decode, prefill)` relative to a baseline `(base_decode, base_prefill)`.
@@ -246,6 +270,22 @@ impl AutoTuner {
 
     /// Executes coordinate optimization (or returns a ranked dry plan without launching `llama-server`).
     pub async fn optimize(&self, req: OptimizeRequest) -> OptimizationResult {
+        self.optimize_with_progress(req, None).await
+    }
+
+    /// Executes coordinate optimization while emitting [`OptimizeProgressEvent`] updates
+    /// at planning, trial start, backend stage, and trial completion boundaries.
+    pub async fn optimize_with_progress(
+        &self,
+        req: OptimizeRequest,
+        progress: Option<Arc<dyn Fn(OptimizeProgressEvent) + Send + Sync>>,
+    ) -> OptimizationResult {
+        let emit = |event: OptimizeProgressEvent| {
+            if let Some(cb) = progress.as_ref() {
+                cb(event);
+            }
+        };
+
         // Prevent overlapping heavy tuning runs on the same GPU.
         let _gpu_guard = self.gpu_mutex.lock().await;
 
@@ -374,6 +414,11 @@ impl AutoTuner {
 
         // Execute Phase 1 candidates, reserving at least 2 slots for Phase 2 when max_trials >= 4.
         let p1_cap = phase1_trial_cap(max_trials);
+        let extra_args_warnings = detect_extra_args_conflicts(&req.extra_args);
+        emit(OptimizeProgressEvent::Planned {
+            total_trials: max_trials,
+            extra_args_warnings: extra_args_warnings.clone(),
+        });
         let mut executed_count = 0usize;
         for cand in phase1 {
             if executed_count >= p1_cap {
@@ -387,6 +432,24 @@ impl AutoTuner {
                 .as_ref()
                 .map(|b| cand.tuning.diff_summary(b))
                 .unwrap_or_else(|| "baseline".to_string());
+
+            emit(OptimizeProgressEvent::TrialStarted {
+                trial_index: cand.index,
+                phase: cand.phase,
+                label: cand.label.clone(),
+            });
+
+            let stage_cb: Option<Arc<dyn Fn(BenchProgressStage) + Send + Sync>> =
+                progress.as_ref().map(|cb| {
+                    let cb = Arc::clone(cb);
+                    let tidx = cand.index;
+                    Arc::new(move |stage: BenchProgressStage| {
+                        cb(OptimizeProgressEvent::TrialStage {
+                            trial_index: tidx,
+                            stage,
+                        });
+                    }) as Arc<dyn Fn(BenchProgressStage) + Send + Sync>
+                });
 
             let record = self
                 .run_single_candidate(
@@ -403,11 +466,17 @@ impl AutoTuner {
                     &mut base_prefill,
                     &mut base_ttft,
                     best_valid.as_ref().map(|b| (b.1, b.2)),
+                    stage_cb,
                 )
                 .await;
 
             if record.status == TrialStatus::Cancelled {
                 cancelled = true;
+                emit(OptimizeProgressEvent::TrialFinished {
+                    trial: record.clone(),
+                    current_best_index: best_valid.as_ref().map(|b| b.0),
+                    current_best_decode_tps: best_valid.as_ref().map(|b| b.2),
+                });
                 trials.push(record);
                 break;
             }
@@ -422,6 +491,11 @@ impl AutoTuner {
             ) {
                 executed_count += 1;
             }
+            emit(OptimizeProgressEvent::TrialFinished {
+                trial: record.clone(),
+                current_best_index: best_valid.as_ref().map(|b| b.0),
+                current_best_decode_tps: best_valid.as_ref().map(|b| b.2),
+            });
             trials.push(record);
         }
 
@@ -470,6 +544,24 @@ impl AutoTuner {
                         .map(|b| cand.tuning.diff_summary(b))
                         .unwrap_or_else(|| cand.label.clone());
 
+                    emit(OptimizeProgressEvent::TrialStarted {
+                        trial_index: cand.index,
+                        phase: cand.phase,
+                        label: cand.label.clone(),
+                    });
+
+                    let stage_cb: Option<Arc<dyn Fn(BenchProgressStage) + Send + Sync>> =
+                        progress.as_ref().map(|cb| {
+                            let cb = Arc::clone(cb);
+                            let tidx = cand.index;
+                            Arc::new(move |stage: BenchProgressStage| {
+                                cb(OptimizeProgressEvent::TrialStage {
+                                    trial_index: tidx,
+                                    stage,
+                                });
+                            }) as Arc<dyn Fn(BenchProgressStage) + Send + Sync>
+                        });
+
                     let record = self
                         .run_single_candidate(
                             &req,
@@ -485,11 +577,17 @@ impl AutoTuner {
                             &mut base_prefill,
                             &mut base_ttft,
                             best_valid.as_ref().map(|b| (b.1, b.2)),
+                            stage_cb,
                         )
                         .await;
 
                     if record.status == TrialStatus::Cancelled {
                         cancelled = true;
+                        emit(OptimizeProgressEvent::TrialFinished {
+                            trial: record.clone(),
+                            current_best_index: best_valid.as_ref().map(|b| b.0),
+                            current_best_decode_tps: best_valid.as_ref().map(|b| b.2),
+                        });
                         trials.push(record);
                         break;
                     }
@@ -504,6 +602,11 @@ impl AutoTuner {
                     ) {
                         executed_count += 1;
                     }
+                    emit(OptimizeProgressEvent::TrialFinished {
+                        trial: record.clone(),
+                        current_best_index: best_valid.as_ref().map(|b| b.0),
+                        current_best_decode_tps: best_valid.as_ref().map(|b| b.2),
+                    });
                     trials.push(record);
                 }
             }
@@ -605,6 +708,7 @@ impl AutoTuner {
         base_prefill: &mut f64,
         base_ttft: &mut f64,
         leader: Option<(f64, f64)>, // (best_score, best_decode)
+        stage_progress: Option<Arc<dyn Fn(BenchProgressStage) + Send + Sync>>,
     ) -> TrialRecord {
         // 1. Live pre-flight memory check via solver.rs.
         let live_vram = self.query_live_vram(req.base_solver_cfg.gpu_index).await;
@@ -836,17 +940,20 @@ impl AutoTuner {
 
         let bench_res = self
             .bench
-            .run(BenchmarkRequest {
-                spec: bench_spec,
-                launch_spec,
-                environment,
-                gpu_index: req
-                    .base_solver_cfg
-                    .gpu_index
-                    .or(req.hardware.selected_gpu_index),
-                check_auto_yield: req.check_auto_yield,
-                cancel_rx: req.cancel_rx.clone(),
-            })
+            .run_with_progress(
+                BenchmarkRequest {
+                    spec: bench_spec,
+                    launch_spec,
+                    environment,
+                    gpu_index: req
+                        .base_solver_cfg
+                        .gpu_index
+                        .or(req.hardware.selected_gpu_index),
+                    check_auto_yield: req.check_auto_yield,
+                    cancel_rx: req.cancel_rx.clone(),
+                },
+                stage_progress,
+            )
             .await;
 
         let key = ProfileKey::build(

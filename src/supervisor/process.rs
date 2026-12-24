@@ -25,6 +25,10 @@ use tokio::sync::{watch, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::benchmark::{
+    BenchProgressStage, BenchmarkEngine, BenchmarkEnvironment, BenchmarkFailure, BenchmarkRequest,
+    BenchmarkSpec,
+};
 use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
 use crate::discovery::{
     DiscoveryStatusSummary, DownloadManager, FitVerdict, HfClient, ModelCatalog, ModelSource,
@@ -35,19 +39,27 @@ use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
 use crate::hardware::{HardwareProfile, VramTier};
 use crate::host::{HostTelemetry, RealHostTelemetry};
 use crate::performance::{
-    ConfidenceLevel, PerformanceModel, PerformancePrediction, PredictionMethod,
+    ConfidenceLevel, PerfFeatures, PerformanceModel, PerformancePrediction, PredictionMethod,
 };
 use crate::solver::{
     compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
 };
-use crate::storage::{total_shard_file_bytes, ProfileKey, ProfileStore, TunedProfile};
+use crate::storage::{
+    total_shard_file_bytes, ProfileKey, ProfileStore, StoredBenchmarkEntry, TunedProfile,
+};
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
 };
 use crate::supervisor::gamelock::{GameLockState, GameLockStatus, LockBlockInfo};
 use crate::supervisor::wddm::{check_spillover, CalibrationStore, TimingsSample};
-use crate::tuner::TuningConfig;
+use crate::tuner::tier_policy::detect_windows_wddm;
+use crate::tuner::types::bytes_to_mb;
+use crate::tuner::{
+    detect_extra_args_conflicts, AutoTuner, BackendCapabilities, CandidatePhase,
+    OptimizeProgressEvent, OptimizeRequest, PredictionAccuracySummary, TrialRecord, TrialStatus,
+    TuningBudget, TuningConfig, TuningGoal,
+};
 use crate::vram::{select_gpu_index, VramInfo, VramProvider};
 
 const STDERR_RING_CAPACITY: usize = 50;
@@ -63,6 +75,425 @@ pub enum RuntimePhase {
     Loading,
     Ready,
     Unloading,
+    Optimizing,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizeJobMode {
+    #[default]
+    Optimize,
+    Bench,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizeJobStatus {
+    Idle,
+    Running,
+    Completed,
+    CancelledByUser,
+    CancelledByGameLock,
+    Failed,
+}
+
+fn default_optimize_budget() -> Option<TuningBudget> {
+    Some(TuningBudget::Quick)
+}
+
+fn default_optimize_goal() -> Option<TuningGoal> {
+    Some(TuningGoal::Balanced)
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct OptimizeStartParams {
+    pub model: String,
+    #[serde(default)]
+    pub mode: OptimizeJobMode,
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default = "default_optimize_budget")]
+    pub budget: Option<TuningBudget>,
+    #[serde(default = "default_optimize_goal")]
+    pub goal: Option<TuningGoal>,
+    #[serde(default)]
+    pub max_trials: Option<usize>,
+    #[serde(default)]
+    pub no_model_prune: bool,
+    #[serde(default)]
+    pub runs: Option<u32>,
+    #[serde(default = "default_true_bool")]
+    pub apply: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptimizeStartReport {
+    pub job_id: String,
+    pub status: OptimizeJobStatus,
+    pub model: String,
+    pub mode: OptimizeJobMode,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptimizeCancelReport {
+    pub status: String,
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OptimizeJobSnapshot {
+    pub job_id: String,
+    pub model: String,
+    pub mode: OptimizeJobMode,
+    pub preset: Option<String>,
+    pub budget: Option<TuningBudget>,
+    pub goal: Option<TuningGoal>,
+    pub status: OptimizeJobStatus,
+    pub started_at_utc: Option<String>,
+    pub finished_at_utc: Option<String>,
+    pub elapsed_sec: u64,
+    pub eta_sec: Option<u64>,
+    pub current_phase: Option<String>,
+    pub current_trial_index: Option<usize>,
+    pub total_planned_trials: usize,
+    pub current_stage: Option<String>,
+    pub current_label: Option<String>,
+    pub extra_args_warnings: Vec<String>,
+    pub trials: Vec<TrialRecord>,
+    pub winner_trial_index: Option<usize>,
+    pub saved_profile_id: Option<String>,
+    pub speedup_decode_pct: Option<f64>,
+    pub speedup_prefill_pct: Option<f64>,
+    pub prediction_accuracy: Option<PredictionAccuracySummary>,
+    pub error: Option<String>,
+}
+
+impl OptimizeJobSnapshot {
+    pub fn idle() -> Self {
+        Self {
+            job_id: String::new(),
+            model: String::new(),
+            mode: OptimizeJobMode::Optimize,
+            preset: None,
+            budget: None,
+            goal: None,
+            status: OptimizeJobStatus::Idle,
+            started_at_utc: None,
+            finished_at_utc: None,
+            elapsed_sec: 0,
+            eta_sec: None,
+            current_phase: None,
+            current_trial_index: None,
+            total_planned_trials: 0,
+            current_stage: None,
+            current_label: None,
+            extra_args_warnings: Vec::new(),
+            trials: Vec::new(),
+            winner_trial_index: None,
+            saved_profile_id: None,
+            speedup_decode_pct: None,
+            speedup_prefill_pct: None,
+            prediction_accuracy: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminOptimizationSummary {
+    pub running: bool,
+    pub job_id: String,
+    pub model: String,
+    pub mode: OptimizeJobMode,
+    pub status: OptimizeJobStatus,
+    pub completed_trials: usize,
+    pub total_planned_trials: usize,
+    pub current_stage: Option<String>,
+    pub elapsed_sec: u64,
+    pub eta_sec: Option<u64>,
+    pub best_decode_tps: Option<f64>,
+}
+
+struct OptimizeJobManager {
+    snapshot: OptimizeJobSnapshot,
+    started_instant: Option<Instant>,
+    trial_started_at: Option<Instant>,
+    executed_durations_ms: Vec<u64>,
+    all_durations_ms: Vec<u64>,
+    cancel_tx: Option<watch::Sender<bool>>,
+    cancel_reason: Option<OptimizeJobStatus>,
+    done_tx: Option<watch::Sender<bool>>,
+    next_job_seq: u64,
+    current_best_decode_tps: Option<f64>,
+}
+
+impl OptimizeJobManager {
+    fn new() -> Self {
+        Self {
+            snapshot: OptimizeJobSnapshot::idle(),
+            started_instant: None,
+            trial_started_at: None,
+            executed_durations_ms: Vec::new(),
+            all_durations_ms: Vec::new(),
+            cancel_tx: None,
+            cancel_reason: None,
+            done_tx: None,
+            next_job_seq: 0,
+            current_best_decode_tps: None,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.snapshot.status == OptimizeJobStatus::Running
+    }
+
+    fn running_model(&self) -> Option<String> {
+        self.is_running().then(|| self.snapshot.model.clone())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_job(
+        &mut self,
+        model: String,
+        mode: OptimizeJobMode,
+        preset: Option<String>,
+        budget: Option<TuningBudget>,
+        goal: Option<TuningGoal>,
+        total_planned_trials: usize,
+        extra_args_warnings: Vec<String>,
+    ) -> (String, watch::Receiver<bool>) {
+        self.next_job_seq = self.next_job_seq.saturating_add(1);
+        let job_id = format!("opt-{}", self.next_job_seq);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (done_tx, _done_rx) = watch::channel(false);
+        self.started_instant = Some(Instant::now());
+        self.trial_started_at = None;
+        self.executed_durations_ms.clear();
+        self.all_durations_ms.clear();
+        self.cancel_tx = Some(cancel_tx);
+        self.cancel_reason = None;
+        self.done_tx = Some(done_tx);
+        self.current_best_decode_tps = None;
+        self.snapshot = OptimizeJobSnapshot {
+            job_id: job_id.clone(),
+            model,
+            mode,
+            preset,
+            budget,
+            goal,
+            status: OptimizeJobStatus::Running,
+            started_at_utc: Some(chrono::Utc::now().to_rfc3339()),
+            finished_at_utc: None,
+            elapsed_sec: 0,
+            eta_sec: None,
+            current_phase: None,
+            current_trial_index: None,
+            total_planned_trials,
+            current_stage: Some("Preparing".to_string()),
+            current_label: None,
+            extra_args_warnings,
+            trials: Vec::new(),
+            winner_trial_index: None,
+            saved_profile_id: None,
+            speedup_decode_pct: None,
+            speedup_prefill_pct: None,
+            prediction_accuracy: None,
+            error: None,
+        };
+        (job_id, cancel_rx)
+    }
+
+    fn apply_progress(&mut self, event: OptimizeProgressEvent) {
+        if !self.is_running() {
+            return;
+        }
+        match event {
+            OptimizeProgressEvent::Planned {
+                total_trials,
+                extra_args_warnings,
+            } => {
+                self.snapshot.total_planned_trials = total_trials;
+                self.snapshot.extra_args_warnings = extra_args_warnings;
+            }
+            OptimizeProgressEvent::TrialStarted {
+                trial_index,
+                phase,
+                label,
+            } => {
+                let phase_name = match phase {
+                    CandidatePhase::Baseline => "baseline",
+                    CandidatePhase::Phase1Coarse => "phase1_coarse",
+                    CandidatePhase::Phase2Fine => "phase2_fine",
+                };
+                self.snapshot.current_trial_index = Some(trial_index);
+                self.snapshot.current_phase = Some(phase_name.to_string());
+                self.snapshot.current_label = Some(label);
+                self.snapshot.current_stage = Some("Starting".to_string());
+                self.trial_started_at = Some(Instant::now());
+            }
+            OptimizeProgressEvent::TrialStage { trial_index, stage } => {
+                self.snapshot.current_trial_index = Some(trial_index);
+                self.snapshot.current_stage = Some(stage.display_label());
+            }
+            OptimizeProgressEvent::TrialFinished {
+                trial,
+                current_best_index,
+                current_best_decode_tps,
+            } => {
+                let dur_ms = self
+                    .trial_started_at
+                    .take()
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.all_durations_ms.push(dur_ms);
+                if matches!(trial.status, TrialStatus::Ok | TrialStatus::Failed) {
+                    self.executed_durations_ms.push(dur_ms);
+                }
+                self.snapshot.trials.push(trial);
+                self.snapshot.winner_trial_index = current_best_index;
+                self.current_best_decode_tps = current_best_decode_tps;
+                self.snapshot.current_stage = None;
+            }
+        }
+    }
+
+    fn request_cancel(
+        &mut self,
+        reason: OptimizeJobStatus,
+    ) -> Option<(String, watch::Receiver<bool>)> {
+        if !self.is_running() {
+            return None;
+        }
+        // Game Lock always takes precedence over manual user cancellation reason.
+        if reason == OptimizeJobStatus::CancelledByGameLock || self.cancel_reason.is_none() {
+            self.cancel_reason = Some(reason);
+        }
+        if let Some(tx) = self.cancel_tx.as_ref() {
+            let _ = tx.send(true);
+        }
+        let rx = self.done_tx.as_ref().map(|tx| tx.subscribe())?;
+        Some((self.snapshot.job_id.clone(), rx))
+    }
+
+    fn cancel_reason(&self) -> Option<OptimizeJobStatus> {
+        self.cancel_reason
+    }
+
+    fn compute_eta_sec(&self) -> Option<u64> {
+        if !self.is_running() || self.snapshot.trials.is_empty() {
+            return None;
+        }
+        let remaining = self
+            .snapshot
+            .total_planned_trials
+            .saturating_sub(self.snapshot.trials.len());
+        if remaining == 0 {
+            return Some(0);
+        }
+        let src = if !self.executed_durations_ms.is_empty() {
+            &self.executed_durations_ms
+        } else {
+            &self.all_durations_ms
+        };
+        if src.is_empty() {
+            return None;
+        }
+        let sum: u64 = src.iter().sum();
+        let avg_ms = sum as f64 / src.len() as f64;
+        Some(((avg_ms * remaining as f64) / 1000.0).ceil() as u64)
+    }
+
+    fn snapshot(&self) -> OptimizeJobSnapshot {
+        let mut snap = self.snapshot.clone();
+        if self.is_running() {
+            snap.elapsed_sec = self
+                .started_instant
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            snap.eta_sec = self.compute_eta_sec();
+        } else {
+            snap.eta_sec = None;
+        }
+        snap
+    }
+
+    fn summary(&self) -> Option<AdminOptimizationSummary> {
+        if self.snapshot.status == OptimizeJobStatus::Idle && self.snapshot.job_id.is_empty() {
+            return None;
+        }
+        let snap = self.snapshot();
+        Some(AdminOptimizationSummary {
+            running: snap.status == OptimizeJobStatus::Running,
+            job_id: snap.job_id,
+            model: snap.model,
+            mode: snap.mode,
+            status: snap.status,
+            completed_trials: snap.trials.len(),
+            total_planned_trials: snap.total_planned_trials,
+            current_stage: snap.current_stage,
+            elapsed_sec: snap.elapsed_sec,
+            eta_sec: snap.eta_sec,
+            best_decode_tps: self.current_best_decode_tps,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_job(
+        &mut self,
+        status: OptimizeJobStatus,
+        saved_profile_id: Option<String>,
+        winner_trial_index: Option<usize>,
+        speedup_decode_pct: Option<f64>,
+        speedup_prefill_pct: Option<f64>,
+        prediction_accuracy: Option<PredictionAccuracySummary>,
+        error: Option<String>,
+    ) {
+        if !self.is_running() {
+            return;
+        }
+        let final_status = match self.cancel_reason {
+            Some(OptimizeJobStatus::CancelledByGameLock) => OptimizeJobStatus::CancelledByGameLock,
+            Some(r) if matches!(status, OptimizeJobStatus::CancelledByUser | OptimizeJobStatus::Completed) => r,
+            _ => status,
+        };
+        let elapsed = self
+            .started_instant
+            .take()
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(self.snapshot.elapsed_sec);
+        self.trial_started_at = None;
+        self.cancel_tx = None;
+        self.cancel_reason = None;
+        self.snapshot.status = final_status;
+        self.snapshot.elapsed_sec = elapsed;
+        self.snapshot.eta_sec = None;
+        self.snapshot.finished_at_utc = Some(chrono::Utc::now().to_rfc3339());
+        self.snapshot.current_stage = None;
+        self.snapshot.current_label = None;
+        if winner_trial_index.is_some() {
+            self.snapshot.winner_trial_index = winner_trial_index;
+        }
+        if saved_profile_id.is_some() {
+            self.snapshot.saved_profile_id = saved_profile_id;
+        }
+        if speedup_decode_pct.is_some() {
+            self.snapshot.speedup_decode_pct = speedup_decode_pct;
+        }
+        if speedup_prefill_pct.is_some() {
+            self.snapshot.speedup_prefill_pct = speedup_prefill_pct;
+        }
+        if prediction_accuracy.is_some() {
+            self.snapshot.prediction_accuracy = prediction_accuracy;
+        }
+        self.snapshot.error = error;
+        if let Some(done_tx) = self.done_tx.take() {
+            let _ = done_tx.send(true);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -287,6 +718,8 @@ pub struct AdminStatus {
     pub available_presets: Vec<AdminPresetItem>,
     pub security: AdminSecurityStatus,
     pub discovery: DiscoveryStatusSummary,
+    #[serde(default)]
+    pub optimization: Option<AdminOptimizationSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -321,6 +754,8 @@ pub enum SupervisorError {
     ModelNotFound(String),
     InvalidPreset(String),
     GpuLocked(LockBlockInfo),
+    OptimizingInProgress { model_id: String },
+    Busy { reason: String },
     Cancelled { model_id: String, reason: String },
     InsufficientVram { model_id: String, reason: String },
     BackendStartFailed { model_id: String, reason: String },
@@ -339,6 +774,10 @@ impl std::fmt::Display for SupervisorError {
             Self::ModelNotFound(id) => write!(f, "model '{id}' not found in configuration"),
             Self::InvalidPreset(id) => write!(f, "preset '{id}' not found in configuration"),
             Self::GpuLocked(info) => write!(f, "{}", info.message()),
+            Self::OptimizingInProgress { model_id } => {
+                write!(f, "Model optimization in progress for '{model_id}'")
+            }
+            Self::Busy { reason } => write!(f, "{reason}"),
             Self::Cancelled { model_id, reason } => {
                 write!(f, "load cancelled for model '{model_id}': {reason}")
             }
@@ -1238,6 +1677,7 @@ pub struct Supervisor {
     gpu_count: usize,
     cached_driver_version: Option<String>,
     cached_backend_versions: BTreeMap<String, Option<String>>,
+    cached_backend_exe_names: Vec<String>,
     cached_models_info: StdRwLock<BTreeMap<String, AdminModelInfo>>,
     cached_model_meta: StdRwLock<BTreeMap<String, (GgufModelInfo, u64)>>,
     cached_predictions: StdRwLock<BTreeMap<String, (usize, AdminModelPrediction)>>,
@@ -1250,7 +1690,8 @@ pub struct Supervisor {
     metadata_loader: Arc<dyn ModelMetadataLoader>,
     inspector: Arc<dyn ProcessInspector>,
     opts: SupervisorOptions,
-    profile_store: ProfileStore,
+    profile_store: Arc<ProfileStore>,
+    optimize_manager: Arc<StdMutex<OptimizeJobManager>>,
     switch_lock: Mutex<()>,
     active: RwLock<Option<Arc<ActiveModelEntry>>>,
     runtime: StdRwLock<RuntimeSnapshot>,
@@ -1323,6 +1764,7 @@ impl Supervisor {
         };
         let cached_driver_version = vram.driver_version().ok().flatten();
         let mut cached_backend_versions = BTreeMap::new();
+        let mut cached_backend_exe_names = Vec::new();
         if config.backends.is_empty() {
             let ver = config
                 .server
@@ -1331,6 +1773,14 @@ impl Supervisor {
                 .then(|| probe_backend_binary("default", &config.server.llama_server_path).version)
                 .flatten();
             cached_backend_versions.insert("default".to_string(), ver);
+            if let Some(fname) = config
+                .server
+                .llama_server_path
+                .file_name()
+                .and_then(|s| s.to_str())
+            {
+                cached_backend_exe_names.push(fname.to_ascii_lowercase());
+            }
         } else {
             for (name, path) in &config.backends {
                 let ver = path
@@ -1338,6 +1788,12 @@ impl Supervisor {
                     .then(|| probe_backend_binary(name, path).version)
                     .flatten();
                 cached_backend_versions.insert(name.clone(), ver);
+                if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                    let lower = fname.to_ascii_lowercase();
+                    if !cached_backend_exe_names.contains(&lower) {
+                        cached_backend_exe_names.push(lower);
+                    }
+                }
             }
         }
         let presets = config.resolved_presets();
@@ -1365,6 +1821,7 @@ impl Supervisor {
             gpu_count,
             cached_driver_version,
             cached_backend_versions,
+            cached_backend_exe_names,
             cached_models_info: StdRwLock::new(cached_info_map),
             cached_model_meta: StdRwLock::new(BTreeMap::new()),
             cached_predictions: StdRwLock::new(BTreeMap::new()),
@@ -1377,7 +1834,8 @@ impl Supervisor {
             metadata_loader,
             inspector,
             opts,
-            profile_store,
+            profile_store: Arc::new(profile_store),
+            optimize_manager: Arc::new(StdMutex::new(OptimizeJobManager::new())),
             switch_lock: Mutex::new(()),
             active: RwLock::new(None),
             runtime: StdRwLock::new(RuntimeSnapshot {
@@ -1475,13 +1933,791 @@ impl Supervisor {
 
     /// Replaces the attached [`ProfileStore`] (useful for integration tests or custom paths).
     pub fn with_profile_store(mut self, store: ProfileStore) -> Self {
-        self.profile_store = store;
+        self.profile_store = Arc::new(store);
         self
     }
 
     /// Returns a handle to the supervisor's [`ProfileStore`].
     pub fn profile_store(&self) -> &ProfileStore {
-        &self.profile_store
+        self.profile_store.as_ref()
+    }
+
+    /// Returns the shared `Arc<ProfileStore>` handle used by `Supervisor` and `AutoTuner`.
+    pub fn profile_store_arc(&self) -> Arc<ProfileStore> {
+        Arc::clone(&self.profile_store)
+    }
+
+    /// Returns the current (or last finished) optimization/benchmark job snapshot.
+    pub fn optimization_status(&self) -> OptimizeJobSnapshot {
+        self.optimize_manager
+            .lock()
+            .map(|m| m.snapshot())
+            .unwrap_or_else(|_| OptimizeJobSnapshot::idle())
+    }
+
+    fn optimizing_model_name(&self) -> Option<String> {
+        self.optimize_manager
+            .lock()
+            .ok()
+            .and_then(|m| m.running_model())
+    }
+
+    fn cancel_active_optimization(
+        &self,
+        reason: OptimizeJobStatus,
+    ) -> Option<(String, watch::Receiver<bool>)> {
+        self.optimize_manager
+            .lock()
+            .ok()
+            .and_then(|mut m| m.request_cancel(reason))
+    }
+
+    async fn wait_for_optimization_stop(&self, mut rx: watch::Receiver<bool>) {
+        let _ = tokio::time::timeout(Duration::from_secs(30), async move {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Requests manual cancellation of the active optimization/benchmark job.
+    /// Returns `Err(SupervisorError::Busy)` when no optimization job is currently running.
+    pub fn cancel_optimization(&self) -> Result<OptimizeCancelReport, SupervisorError> {
+        let Some((job_id, _rx)) = self.cancel_active_optimization(OptimizeJobStatus::CancelledByUser)
+        else {
+            return Err(SupervisorError::Busy {
+                reason: "no active optimization job to cancel".to_string(),
+            });
+        };
+        info!(job_id = %job_id, "manual cancellation requested for optimization job");
+        Ok(OptimizeCancelReport {
+            status: "cancelling".to_string(),
+            job_id,
+        })
+    }
+
+    /// Starts an asynchronous coordinate `AutoTuner` or single `BenchmarkEngine` run inside the
+    /// supervisor on top of the shared `Arc<ProfileStore>`.
+    pub async fn start_optimization(
+        self: &Arc<Self>,
+        params: OptimizeStartParams,
+    ) -> Result<OptimizeStartReport, SupervisorError> {
+        let model_id = params.model.trim().to_string();
+        let Some(profile) = self.catalog.get_profile(&model_id) else {
+            return Err(SupervisorError::ModelNotFound(model_id));
+        };
+
+        let requested_preset = params
+            .preset
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref pid) = requested_preset {
+            if !self.presets.iter().any(|p| p.id == *pid) {
+                return Err(SupervisorError::InvalidPreset(pid.clone()));
+            }
+        }
+
+        self.reconcile_expired_lock_if_needed();
+        self.check_lock_for_acquire(false)?;
+
+        let _switch_guard = self.switch_lock.lock().await;
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(SupervisorError::Cancelled {
+                model_id,
+                reason: "orchestrator is shutting down".to_string(),
+            });
+        }
+        self.reconcile_expired_lock_if_needed();
+        self.check_lock_for_acquire(false)?;
+
+        {
+            let rt_phase = self
+                .runtime
+                .read()
+                .map(|rt| rt.phase)
+                .unwrap_or(RuntimePhase::Idle);
+            if rt_phase == RuntimePhase::Optimizing || self.optimizing_model_name().is_some() {
+                let running = self
+                    .optimizing_model_name()
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(SupervisorError::Busy {
+                    reason: format!("Model optimization already in progress for '{running}'"),
+                });
+            }
+            if matches!(rt_phase, RuntimePhase::Loading | RuntimePhase::Unloading) {
+                return Err(SupervisorError::Busy {
+                    reason: format!("Cannot start optimization while supervisor is {rt_phase:?}"),
+                });
+            }
+        }
+
+        // Check active model: reject if active inference requests exist; otherwise gently unload.
+        let idle_model_to_unload = {
+            let mut w = self.active.write().await;
+            if let Some(entry) = w.as_ref() {
+                let active_reqs = entry.active_requests.load(Ordering::Acquire);
+                if active_reqs > 0 {
+                    return Err(SupervisorError::Busy {
+                        reason: format!(
+                            "Cannot start optimization while {active_reqs} active inference request(s) are running on '{}'",
+                            entry.model_id
+                        ),
+                    });
+                }
+                entry.switching_out.store(true, Ordering::Release);
+                if entry.active_requests.load(Ordering::Acquire) > 0 {
+                    entry.switching_out.store(false, Ordering::Release);
+                    return Err(SupervisorError::Busy {
+                        reason: format!(
+                            "Cannot start optimization while active inference requests are running on '{}'",
+                            entry.model_id
+                        ),
+                    });
+                }
+                w.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(old) = idle_model_to_unload {
+            let expected_free = self.vram.query_gpu(self.gpu_index).ok().map(|v| {
+                let reclaimable = old.plan.memory.total_projected_bytes.min(v.used_bytes);
+                v.free_bytes.saturating_add(reclaimable).min(v.total_bytes)
+            });
+            {
+                let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&old));
+                info!(model = %old.model_id, "unloading idle model before starting optimization");
+                stop_entry(&old).await;
+                self.record_clean_run_for_entry(&old).await;
+            }
+            if let Some(ef) = expected_free {
+                self.wait_for_vram_settle(ef).await;
+            }
+            // Re-check Game Lock after unload in case it fired while stopping the idle model.
+            self.check_lock_for_acquire(false)?;
+        }
+
+        let budget = if params.mode == OptimizeJobMode::Optimize {
+            Some(params.budget.unwrap_or(TuningBudget::Quick))
+        } else {
+            None
+        };
+        let goal = if params.mode == OptimizeJobMode::Optimize {
+            Some(params.goal.unwrap_or(TuningGoal::Balanced))
+        } else {
+            None
+        };
+        let max_trials = match params.mode {
+            OptimizeJobMode::Optimize => params
+                .max_trials
+                .unwrap_or_else(|| budget.unwrap_or(TuningBudget::Quick).max_trials())
+                .max(1),
+            OptimizeJobMode::Bench => 1,
+        };
+        let extra_args_warnings = detect_extra_args_conflicts(&profile.extra_args);
+        let effective_preset = requested_preset.or_else(|| {
+            let cur = self.active_preset_id();
+            (cur != "default").then_some(cur)
+        });
+
+        let (job_id, cancel_rx) = {
+            let mut mgr = self
+                .optimize_manager
+                .lock()
+                .map_err(|_| SupervisorError::GpuError("optimize manager lock poisoned".into()))?;
+            mgr.begin_job(
+                model_id.clone(),
+                params.mode,
+                effective_preset.clone(),
+                budget,
+                goal,
+                max_trials,
+                extra_args_warnings.clone(),
+            )
+        };
+
+        if let Ok(mut rt) = self.runtime.write() {
+            rt.phase = RuntimePhase::Optimizing;
+            rt.active_entry = None;
+        }
+
+        let sup = Arc::clone(self);
+        let job_id_task = job_id.clone();
+        let model_id_report = model_id.clone();
+        let mode = params.mode;
+        let bench_runs = params.runs.unwrap_or(2).clamp(1, 10);
+        let apply = params.apply;
+        let model_prune = !params.no_model_prune;
+        let budget_val = budget.unwrap_or(TuningBudget::Quick);
+        let goal_val = goal.unwrap_or(TuningGoal::Balanced);
+
+        tokio::spawn(async move {
+            struct OptimizingPhaseGuard<'a> {
+                sup: &'a Supervisor,
+                finished: bool,
+            }
+            impl Drop for OptimizingPhaseGuard<'_> {
+                fn drop(&mut self) {
+                    if !self.finished {
+                        if let Ok(mut mgr) = self.sup.optimize_manager.lock() {
+                            mgr.finish_job(
+                                OptimizeJobStatus::Failed,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some("optimization task aborted unexpectedly".to_string()),
+                            );
+                        }
+                    }
+                    if let Ok(mut rt) = self.sup.runtime.write() {
+                        if rt.phase == RuntimePhase::Optimizing {
+                            rt.phase = RuntimePhase::Idle;
+                            rt.active_entry = None;
+                        }
+                    }
+                }
+            }
+            let mut phase_guard = OptimizingPhaseGuard {
+                sup: &sup,
+                finished: false,
+            };
+
+            let (backend_name, executable) = match sup.config.resolve_backend(profile.backend.as_deref()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                        mgr.finish_job(
+                            OptimizeJobStatus::Failed,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(format!("backend resolution failed: {e}")),
+                        );
+                    }
+                    phase_guard.finished = true;
+                    drop(phase_guard);
+                    return;
+                }
+            };
+
+            let mut solver_cfg = sup.config.solver.clone();
+            profile.apply_to_solver(&mut solver_cfg);
+            if let Some(ref pid) = effective_preset {
+                if let Some(preset) = sup.presets.iter().find(|p| p.id == *pid) {
+                    preset.apply_to_solver(&mut solver_cfg);
+                }
+            }
+
+            let loader = Arc::clone(&sup.metadata_loader);
+            let vram = Arc::clone(&sup.vram);
+            let model_path = profile.path.clone();
+            let draft_path = profile.draft_path.clone();
+            let mmproj_path = profile.mmproj_path.clone();
+            let mmproj_offload_cpu = profile.mmproj_offload_cpu;
+            let exec_for_probe = executable.clone();
+            let bname_for_probe = backend_name.clone();
+            let cached_bver = sup.backend_version_for(&backend_name);
+            let gpu_idx = solver_cfg.gpu_index;
+
+            let prep = tokio::task::spawn_blocking(move || {
+                let model_info = loader
+                    .load(&model_path)
+                    .map_err(|e| format!("failed to parse model metadata: {e:#}"))?;
+                let file_size_bytes = total_shard_file_bytes(&model_info);
+                let draft_info = match draft_path {
+                    Some(dp) => Some(
+                        loader
+                            .load(&dp)
+                            .map_err(|e| format!("failed to parse draft metadata: {e:#}"))?,
+                    ),
+                    None => None,
+                };
+                let mmproj_spec = match mmproj_path {
+                    Some(mp) => {
+                        let bytes = estimate_mmproj_bytes(&mp)
+                            .map_err(|e| format!("failed to inspect mmproj: {e:#}"))?;
+                        Some(MmprojSpec {
+                            path: mp,
+                            bytes,
+                            offload_cpu: mmproj_offload_cpu,
+                        })
+                    }
+                    None => None,
+                };
+                let (backend_version, backend_caps) = if exec_for_probe.exists() {
+                    let probe = probe_backend_binary(&bname_for_probe, &exec_for_probe);
+                    let caps = BackendCapabilities {
+                        supports_moe_cache: probe
+                            .supported_flags
+                            .get("--moe-cache-mib")
+                            .copied()
+                            .unwrap_or(false),
+                        supports_mtp: probe
+                            .supported_flags
+                            .get("--spec-type")
+                            .copied()
+                            .unwrap_or(false),
+                        supports_fa: probe
+                            .supported_flags
+                            .get("-fa")
+                            .copied()
+                            .unwrap_or(true),
+                    };
+                    (probe.version.or(cached_bver), caps)
+                } else {
+                    (cached_bver, BackendCapabilities::default())
+                };
+                let hw = HardwareProfile::collect(vram.as_ref(), &RealHostTelemetry, gpu_idx);
+                Ok::<_, String>((
+                    model_info,
+                    file_size_bytes,
+                    draft_info,
+                    mmproj_spec,
+                    backend_version,
+                    backend_caps,
+                    hw,
+                ))
+            })
+            .await;
+
+            let (model_info, file_size_bytes, draft_info, mmproj_spec, backend_version, backend_caps, hardware) =
+                match prep {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(msg)) => {
+                        if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                            mgr.finish_job(
+                                OptimizeJobStatus::Failed,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(msg),
+                            );
+                        }
+                        phase_guard.finished = true;
+                        drop(phase_guard);
+                        return;
+                    }
+                    Err(e) => {
+                        if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                            mgr.finish_job(
+                                OptimizeJobStatus::Failed,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(format!("preparation task panicked: {e}")),
+                            );
+                        }
+                        phase_guard.finished = true;
+                        drop(phase_guard);
+                        return;
+                    }
+                };
+
+            let mgr_cb = Arc::clone(&sup.optimize_manager);
+            let progress_cb: Arc<dyn Fn(OptimizeProgressEvent) + Send + Sync> =
+                Arc::new(move |ev: OptimizeProgressEvent| {
+                    if let Ok(mut mgr) = mgr_cb.lock() {
+                        mgr.apply_progress(ev);
+                    }
+                });
+
+            match mode {
+                OptimizeJobMode::Optimize => {
+                    let tuner = match AutoTuner::with_shared_store(
+                        Arc::clone(&sup.runner),
+                        Arc::clone(&sup.vram),
+                        Arc::new(RealHostTelemetry),
+                        Arc::clone(&sup.inspector),
+                        sup.config.auto_yield.clone(),
+                        Arc::clone(&sup.profile_store),
+                    ) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                                mgr.finish_job(
+                                    OptimizeJobStatus::Failed,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(format!("failed initializing AutoTuner: {e:#}")),
+                                );
+                            }
+                            phase_guard.finished = true;
+                            drop(phase_guard);
+                            return;
+                        }
+                    };
+
+                    let res = tuner
+                        .optimize_with_progress(
+                            OptimizeRequest {
+                                model_id: model_id.clone(),
+                                model_info,
+                                model_file_size_bytes: file_size_bytes,
+                                draft_info,
+                                mmproj_spec,
+                                base_solver_cfg: solver_cfg,
+                                extra_args: profile.extra_args.clone(),
+                                backend_name,
+                                backend_executable: executable,
+                                backend_version,
+                                backend_caps,
+                                startup_timeout: Duration::from_secs(
+                                    sup.config.server.startup_timeout_sec.max(1),
+                                ),
+                                hardware,
+                                budget: budget_val,
+                                goal: goal_val,
+                                max_trials,
+                                apply,
+                                dry_plan: false,
+                                model_prune,
+                                check_auto_yield: sup.config.auto_yield.enabled,
+                                cancel_rx: cancel_rx.clone(),
+                            },
+                            Some(progress_cb),
+                        )
+                        .await;
+
+                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                        let status = if mgr.cancel_reason() == Some(OptimizeJobStatus::CancelledByGameLock) {
+                            OptimizeJobStatus::CancelledByGameLock
+                        } else if res.cancelled || *cancel_rx.borrow() {
+                            OptimizeJobStatus::CancelledByUser
+                        } else {
+                            OptimizeJobStatus::Completed
+                        };
+                        mgr.finish_job(
+                            status,
+                            res.saved_profile_id,
+                            res.winner_index,
+                            res.decode_speedup_pct,
+                            res.prefill_speedup_pct,
+                            res.prediction_accuracy,
+                            None,
+                        );
+                    }
+                    info!(job_id = %job_id_task, model = %model_id, "optimization job finished");
+                }
+                OptimizeJobMode::Bench => {
+                    let bench_engine = match BenchmarkEngine::new(
+                        Arc::clone(&sup.runner),
+                        Arc::clone(&sup.vram),
+                        Arc::new(RealHostTelemetry),
+                        Arc::clone(&sup.inspector),
+                        sup.config.auto_yield.clone(),
+                    ) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                                mgr.finish_job(
+                                    OptimizeJobStatus::Failed,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(format!("failed initializing BenchmarkEngine: {e:#}")),
+                                );
+                            }
+                            phase_guard.finished = true;
+                            drop(phase_guard);
+                            return;
+                        }
+                    };
+
+                    let vram_for_plan = Arc::clone(&sup.vram);
+                    let cfg_gpu = solver_cfg.gpu_index;
+                    let (live_vram, live_host) = tokio::task::spawn_blocking(move || {
+                        let h = RealHostTelemetry.query_host();
+                        let v = match vram_for_plan.list_gpus() {
+                            Ok(gpus) if !gpus.is_empty() => {
+                                let idx = select_gpu_index(cfg_gpu, &gpus);
+                                gpus.into_iter().find(|g| g.index == idx)
+                            }
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| VramInfo {
+                            index: 0,
+                            vendor: "CPU".to_string(),
+                            name: "No NVIDIA GPU (CPU fallback)".to_string(),
+                            total_bytes: 0,
+                            free_bytes: 0,
+                            used_bytes: 0,
+                            compute_capability: None,
+                            source: "cpu_fallback".to_string(),
+                        });
+                        (v, h)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        (
+                            VramInfo {
+                                index: 0,
+                                vendor: "CPU".to_string(),
+                                name: "No NVIDIA GPU (CPU fallback)".to_string(),
+                                total_bytes: 0,
+                                free_bytes: 0,
+                                used_bytes: 0,
+                                compute_capability: None,
+                                source: "cpu_fallback".to_string(),
+                            },
+                            RealHostTelemetry.query_host(),
+                        )
+                    });
+
+                    let mut plan = solve_with_options(
+                        &model_info,
+                        draft_info.as_ref(),
+                        mmproj_spec.as_ref(),
+                        &live_vram,
+                        &live_host,
+                        &solver_cfg,
+                    );
+                    let mmproj_enabled = mmproj_spec.is_some();
+                    let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
+                    let key = ProfileKey::build(
+                        &hardware,
+                        backend_version.clone(),
+                        &model_id,
+                        &model_info,
+                        file_size_bytes,
+                        solver_cfg.target_context,
+                        mmproj_enabled,
+                        mmproj_bytes,
+                        profile.mmproj_offload_cpu,
+                    );
+                    if sup.config.tuner.auto_apply_profiles {
+                        if let Some(saved) = sup.profile_store.find_compatible_best(&key) {
+                            let cand_plan = saved.tuning.build_plan(
+                                &model_info,
+                                draft_info.as_ref(),
+                                mmproj_spec.as_ref(),
+                                &live_vram,
+                                &live_host,
+                                &solver_cfg,
+                            );
+                            if cand_plan.memory.headroom_after_load_bytes >= 0
+                                && (!solver_cfg.strict_gpu || cand_plan.strict_gpu_satisfied)
+                            {
+                                plan = cand_plan;
+                            }
+                        }
+                    }
+
+                    let tuning = TuningConfig::from_solve_result(&plan, &solver_cfg, &live_host);
+                    let predicted_vram_mb = bytes_to_mb(plan.memory.total_projected_bytes);
+                    let port = match pick_free_local_port() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                                mgr.finish_job(
+                                    OptimizeJobStatus::Failed,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(format!("failed allocating ephemeral port: {e}")),
+                                );
+                            }
+                            phase_guard.finished = true;
+                            drop(phase_guard);
+                            return;
+                        }
+                    };
+                    let args = TuningConfig::apply_to_launch_args(&plan, port, &profile.extra_args);
+                    let environment = BenchmarkEnvironment {
+                        fingerprint: hardware.fingerprint.clone(),
+                        gpu_name: hardware.selected_gpu().map(|g| g.name.clone()),
+                        driver_version: hardware
+                            .selected_gpu()
+                            .and_then(|g| g.driver_version.clone()),
+                        backend_version,
+                        model_id: model_id.clone(),
+                        model_file_size_bytes: file_size_bytes,
+                        launch_args: args.clone(),
+                        predicted_vram_mb,
+                        timestamp_utc: chrono::Utc::now().to_rfc3339(),
+                    };
+                    let launch_spec = BackendLaunchSpec {
+                        model_id: model_id.clone(),
+                        backend_name,
+                        executable,
+                        port,
+                        args,
+                        startup_timeout: Duration::from_secs(
+                            sup.config.server.startup_timeout_sec.max(1),
+                        ),
+                        visible_gpu_index: solver_cfg.gpu_index.or(hardware.selected_gpu_index),
+                    };
+                    let bench_spec = BenchmarkSpec {
+                        prompt_tokens_target: 256,
+                        max_gen_tokens: 64,
+                        warmup_runs: 1,
+                        measured_runs: bench_runs,
+                        ..BenchmarkSpec::default()
+                    };
+
+                    progress_cb(OptimizeProgressEvent::Planned {
+                        total_trials: 1,
+                        extra_args_warnings,
+                    });
+                    progress_cb(OptimizeProgressEvent::TrialStarted {
+                        trial_index: 0,
+                        phase: CandidatePhase::Baseline,
+                        label: "benchmark".to_string(),
+                    });
+
+                    let pcb_stage = Arc::clone(&progress_cb);
+                    let stage_cb: Arc<dyn Fn(BenchProgressStage) + Send + Sync> =
+                        Arc::new(move |stage: BenchProgressStage| {
+                            pcb_stage(OptimizeProgressEvent::TrialStage {
+                                trial_index: 0,
+                                stage,
+                            });
+                        });
+
+                    let bench_res = bench_engine
+                        .run_with_progress(
+                            BenchmarkRequest {
+                                spec: bench_spec,
+                                launch_spec,
+                                environment,
+                                gpu_index: solver_cfg.gpu_index.or(hardware.selected_gpu_index),
+                                check_auto_yield: sup.config.auto_yield.enabled,
+                                cancel_rx: cancel_rx.clone(),
+                            },
+                            Some(stage_cb),
+                        )
+                        .await;
+
+                    let history = sup.profile_store.history_snapshot();
+                    let features = PerfFeatures::extract(
+                        &hardware,
+                        &model_info,
+                        file_size_bytes,
+                        &tuning,
+                        &plan,
+                    );
+                    let prediction = PerformanceModel::new().predict(
+                        &hardware,
+                        &model_info,
+                        &model_id,
+                        file_size_bytes,
+                        &tuning,
+                        &plan,
+                        &history,
+                    );
+                    let entry = StoredBenchmarkEntry::from_benchmark(
+                        key,
+                        tuning.clone(),
+                        &bench_res,
+                        bench_res.successful.then_some(1.0),
+                    )
+                    .with_performance_context(
+                        hardware.primary_vram_tier(),
+                        bytes_to_mb(live_vram.total_bytes),
+                        bytes_to_mb(live_host.total_ram_bytes),
+                        live_host.logical_cores,
+                        detect_windows_wddm(),
+                        Some(features),
+                        Some(prediction.predicted_decode_tps),
+                        Some(prediction.predicted_prefill_tps),
+                        Some(prediction.confidence),
+                    );
+                    sup.profile_store.record_benchmark(entry);
+                    sup.profile_store.save_async().await;
+
+                    let status = if bench_res.successful {
+                        TrialStatus::Ok
+                    } else if bench_res.failure_reason == Some(BenchmarkFailure::Cancelled) {
+                        TrialStatus::Cancelled
+                    } else {
+                        TrialStatus::Failed
+                    };
+                    let decode_med = bench_res.decode_tps_median;
+                    let prefill_med = bench_res.prefill_tps_median;
+                    let decode_error_pct = decode_med.filter(|&d| d > 0.0).map(|d| {
+                        ((prediction.predicted_decode_tps - d).abs() / d) * 100.0
+                    });
+                    let prefill_error_pct = prefill_med.filter(|&p| p > 0.0).map(|p| {
+                        ((prediction.predicted_prefill_tps - p).abs() / p) * 100.0
+                    });
+                    let err_detail = bench_res.failure_detail.clone();
+                    let record = TrialRecord {
+                        index: 0,
+                        phase: CandidatePhase::Baseline,
+                        label: "benchmark".to_string(),
+                        diff: "current plan".to_string(),
+                        tuning,
+                        status,
+                        status_detail: err_detail.clone(),
+                        predicted_vram_mb,
+                        score: bench_res.successful.then_some(1.0),
+                        benchmark: Some(bench_res),
+                        prediction: Some(prediction),
+                        decode_error_pct,
+                        prefill_error_pct,
+                    };
+                    progress_cb(OptimizeProgressEvent::TrialFinished {
+                        trial: record,
+                        current_best_index: (status == TrialStatus::Ok).then_some(0),
+                        current_best_decode_tps: decode_med,
+                    });
+
+                    if let Ok(mut mgr) = sup.optimize_manager.lock() {
+                        let job_status = if mgr.cancel_reason() == Some(OptimizeJobStatus::CancelledByGameLock) {
+                            OptimizeJobStatus::CancelledByGameLock
+                        } else if status == TrialStatus::Cancelled || *cancel_rx.borrow() {
+                            OptimizeJobStatus::CancelledByUser
+                        } else if status == TrialStatus::Ok {
+                            OptimizeJobStatus::Completed
+                        } else {
+                            OptimizeJobStatus::Failed
+                        };
+                        mgr.finish_job(
+                            job_status,
+                            None,
+                            (status == TrialStatus::Ok).then_some(0),
+                            None,
+                            None,
+                            None,
+                            (job_status == OptimizeJobStatus::Failed).then_some(err_detail).flatten(),
+                        );
+                    }
+                    info!(job_id = %job_id_task, model = %model_id, "benchmark job finished");
+                }
+            }
+
+            phase_guard.finished = true;
+            drop(phase_guard);
+            drop(sup.spawn_prediction_warmup());
+        });
+
+        Ok(OptimizeStartReport {
+            job_id,
+            status: OptimizeJobStatus::Running,
+            model: model_id_report,
+            mode,
+        })
     }
 
     /// Computes a full [`PerformancePrediction`] for `model_id` without blocking Tokio workers,
@@ -1734,6 +2970,20 @@ impl Supervisor {
         id: Option<String>,
         unload_active: bool,
     ) -> Result<PresetSetReport, SupervisorError> {
+        if let Some(opt_model) = self.optimizing_model_name() {
+            return Err(SupervisorError::Busy {
+                reason: format!("Model optimization in progress for '{opt_model}'"),
+            });
+        }
+        if self
+            .runtime
+            .read()
+            .is_ok_and(|rt| rt.phase == RuntimePhase::Optimizing)
+        {
+            return Err(SupervisorError::Busy {
+                reason: "Model optimization in progress".to_string(),
+            });
+        }
         let normalized_input = id.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let normalized = match normalized_input.as_deref() {
             None | Some("") | Some("default") => None,
@@ -2510,6 +3760,7 @@ impl Supervisor {
             download_dir_configured: self.downloader.download_dir().is_some(),
             active_downloads: self.downloader.active_count(),
         };
+        let optimization = self.optimize_manager.lock().ok().and_then(|m| m.summary());
 
         AdminStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2536,6 +3787,7 @@ impl Supervisor {
                 admin_localhost_only: self.config.server.admin_localhost_only,
             },
             discovery,
+            optimization,
         }
     }
 
@@ -2548,6 +3800,14 @@ impl Supervisor {
         self.reconcile_expired_lock_if_needed();
         self.check_lock_for_acquire(false)?;
         if let Ok(rt) = self.runtime.read() {
+            if rt.phase == RuntimePhase::Optimizing {
+                let opt_model = self
+                    .optimizing_model_name()
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(SupervisorError::Busy {
+                    reason: format!("Model optimization in progress for '{opt_model}'"),
+                });
+            }
             if rt.phase == RuntimePhase::Ready {
                 if let Some(entry) = rt.active_entry.as_ref() {
                     if entry.model_id == model_id
@@ -2589,6 +3849,16 @@ impl Supervisor {
 
         self.reconcile_expired_lock_if_needed();
         self.check_lock_for_acquire(force_load)?;
+        if self
+            .runtime
+            .read()
+            .is_ok_and(|rt| rt.phase == RuntimePhase::Optimizing)
+        {
+            let opt_model = self
+                .optimizing_model_name()
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
+        }
 
         // Fast path: requested model is already active and not draining for a switch/yield.
         {
@@ -2615,6 +3885,16 @@ impl Supervisor {
 
         self.reconcile_expired_lock_if_needed();
         self.check_lock_for_acquire(force_load)?;
+        if self
+            .runtime
+            .read()
+            .is_ok_and(|rt| rt.phase == RuntimePhase::Optimizing)
+        {
+            let opt_model = self
+                .optimizing_model_name()
+                .unwrap_or_else(|| "unknown".to_string());
+            return Err(SupervisorError::OptimizingInProgress { model_id: opt_model });
+        }
 
         // Double-checked locking after acquiring switch_lock.
         let old_entry = {
@@ -3148,9 +4428,26 @@ impl Supervisor {
             .vram
             .query_graphics_processes(self.gpu_index)
             .unwrap_or_default();
+        let procs: Vec<_> = if phase == RuntimePhase::Optimizing && !self.cached_backend_exe_names.is_empty() {
+            procs
+                .into_iter()
+                .filter(|p| {
+                    let Some(name) = self.inspector.process_name(p.pid) else {
+                        return true;
+                    };
+                    let lower = name.to_ascii_lowercase();
+                    !self.cached_backend_exe_names.iter().any(|exe| exe == &lower)
+                })
+                .collect()
+        } else {
+            procs
+        };
 
-        // Suppress the free VRAM floor check while our own backend is loading/unloading weights.
-        let check_low_vram = !matches!(phase, RuntimePhase::Loading | RuntimePhase::Unloading);
+        // Suppress the free VRAM floor check while our own backend is loading/unloading/optimizing weights.
+        let check_low_vram = !matches!(
+            phase,
+            RuntimePhase::Loading | RuntimePhase::Unloading | RuntimePhase::Optimizing
+        );
         let report = evaluator.detect_conflicts_with_options(
             active_pid,
             &vram,
@@ -3191,6 +4488,11 @@ impl Supervisor {
                 }
                 evaluator.reset();
                 self.cancel_active_load();
+                if let Some((_job_id, done_rx)) =
+                    self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
+                {
+                    self.wait_for_optimization_stop(done_rx).await;
+                }
                 return self.trigger_auto_yield(reason, proc_label).await;
             }
 
@@ -3199,8 +4501,13 @@ impl Supervisor {
                     if let Ok(mut rt) = self.runtime.write() {
                         rt.game_lock.enter_auto_lock(decision.triggers);
                     }
-                    // Immediately abort any mid-flight backend load (spawn -> health ready).
+                    // Immediately abort any mid-flight backend load or active optimization.
                     self.cancel_active_load();
+                    if let Some((_job_id, done_rx)) =
+                        self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
+                    {
+                        self.wait_for_optimization_stop(done_rx).await;
+                    }
                 }
                 return self
                     .trigger_auto_yield(decision.reason, decision.triggering_process)
@@ -3228,6 +4535,15 @@ impl Supervisor {
             rt.game_lock.enter_manual_lock(minutes, reason, now);
         }
         let cancelled_load = self.cancel_active_load();
+        let cancelled_opt = if let Some((job_id, done_rx)) =
+            self.cancel_active_optimization(OptimizeJobStatus::CancelledByGameLock)
+        {
+            info!(job_id = %job_id, "Game Lock preempted active optimization job");
+            self.wait_for_optimization_stop(done_rx).await;
+            true
+        } else {
+            false
+        };
 
         // Force-unload any active model immediately (also waits cleanly for a cancelled load to drop switch_lock).
         let unload = self.manual_unload(true).await;
@@ -3236,6 +4552,7 @@ impl Supervisor {
             mode = status.mode.as_str(),
             expires_in_sec = ?status.expires_in_sec,
             cancelled_load,
+            cancelled_opt,
             unloaded_model = ?unload.unloaded_model,
             "manual Game Lock enabled"
         );
@@ -3247,7 +4564,7 @@ impl Supervisor {
             cooldown_remaining_sec: status.cooldown_remaining_sec,
             expires_in_sec: status.expires_in_sec,
             unloaded_model: unload.unloaded_model,
-            cancelled_load,
+            cancelled_load: cancelled_load || cancelled_opt,
         }
     }
 
@@ -3425,9 +4742,14 @@ impl Supervisor {
         })
     }
 
-    /// Stops any active backend process and cancels any in-flight load during graceful shutdown.
+    /// Stops any active backend process and cancels any in-flight load/optimization during graceful shutdown.
     pub async fn shutdown(&self) {
         self.request_shutdown();
+        if let Some((_job_id, done_rx)) =
+            self.cancel_active_optimization(OptimizeJobStatus::CancelledByUser)
+        {
+            self.wait_for_optimization_stop(done_rx).await;
+        }
         let _switch_guard = self.switch_lock.lock().await;
         let entry = {
             let mut w = self.active.write().await;
