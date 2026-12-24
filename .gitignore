@@ -4,6 +4,7 @@
 # Local config, runtime calibration, and reports
 config.toml
 vram_calibration.json
+vram_profiles.json
 REPORT.md
 REPORT*.md
 BENCHMARK_*.md

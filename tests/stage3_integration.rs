@@ -45,10 +45,12 @@ impl VramProvider for FakeGpu {
         let free = *self.free_bytes.lock().unwrap();
         Ok(VramInfo {
             index,
+            vendor: "NVIDIA".into(),
             name: "Mock RTX 3080 Ti".into(),
             total_bytes: self.total_bytes,
             free_bytes: free,
             used_bytes: self.total_bytes.saturating_sub(free),
+            compute_capability: Some((8, 6)),
             source: "mock".into(),
         })
     }

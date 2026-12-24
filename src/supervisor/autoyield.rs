@@ -516,10 +516,12 @@ mod tests {
     fn vram(free_mb: u64) -> VramInfo {
         VramInfo {
             index: 0,
+            vendor: "NVIDIA".into(),
             name: "Mock GPU".into(),
             total_bytes: 12288 * MIB,
             free_bytes: free_mb * MIB,
             used_bytes: (12288 - free_mb) * MIB,
+            compute_capability: None,
             source: "mock".into(),
         }
     }

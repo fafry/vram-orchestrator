@@ -24,10 +24,13 @@ pub fn map_used_gpu_memory(mem: UsedGpuMemory) -> Option<u64> {
 #[derive(Debug, Clone, Serialize)]
 pub struct VramInfo {
     pub index: u32,
+    pub vendor: String,
     pub name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub used_bytes: u64,
+    /// CUDA Compute Capability `(major, minor)` reported by NVML, if available.
+    pub compute_capability: Option<(i32, i32)>,
     pub source: String,
 }
 
@@ -87,13 +90,19 @@ impl VramProvider for NvmlProvider {
         let mem = device
             .memory_info()
             .with_context(|| format!("failed to read memory info on GPU #{index}"))?;
+        let compute_capability = device
+            .cuda_compute_capability()
+            .ok()
+            .map(|cc| (cc.major, cc.minor));
 
         Ok(VramInfo {
             index,
+            vendor: "NVIDIA".to_string(),
             name,
             total_bytes: mem.total,
             free_bytes: mem.free,
             used_bytes: mem.used,
+            compute_capability,
             source: "nvml".to_string(),
         })
     }
@@ -116,12 +125,18 @@ impl VramProvider for NvmlProvider {
             let mem = device
                 .memory_info()
                 .with_context(|| format!("failed to read memory info on GPU #{index}"))?;
+            let compute_capability = device
+                .cuda_compute_capability()
+                .ok()
+                .map(|cc| (cc.major, cc.minor));
             gpus.push(VramInfo {
                 index,
+                vendor: "NVIDIA".to_string(),
                 name,
                 total_bytes: mem.total,
                 free_bytes: mem.free,
                 used_bytes: mem.used,
+                compute_capability,
                 source: "nvml".to_string(),
             });
         }
@@ -161,6 +176,36 @@ impl VramProvider for NvmlProvider {
     }
 }
 
+/// Provider simulating missing NVML library (`nvml.dll`/`libnvidia-ml.so`) or absent NVIDIA GPU.
+#[derive(Debug, Clone)]
+pub struct UnavailableVramProvider {
+    pub reason: String,
+}
+
+impl UnavailableVramProvider {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl Default for UnavailableVramProvider {
+    fn default() -> Self {
+        Self::new("NVML library unavailable (no NVIDIA driver/GPU detected)")
+    }
+}
+
+impl VramProvider for UnavailableVramProvider {
+    fn query_gpu(&self, _index: u32) -> Result<VramInfo> {
+        anyhow::bail!("{}", self.reason)
+    }
+
+    fn list_gpus(&self) -> Result<Vec<VramInfo>> {
+        anyhow::bail!("{}", self.reason)
+    }
+}
+
 pub struct MockVramProvider {
     pub info: VramInfo,
 }
@@ -172,13 +217,20 @@ impl MockVramProvider {
         Self {
             info: VramInfo {
                 index: 0,
+                vendor: "NVIDIA".to_string(),
                 name: name.into(),
                 total_bytes,
                 free_bytes,
                 used_bytes: total_bytes.saturating_sub(free_bytes),
+                compute_capability: None,
                 source: "mock".to_string(),
             },
         }
+    }
+
+    pub fn with_compute_capability(mut self, major: i32, minor: i32) -> Self {
+        self.info.compute_capability = Some((major, minor));
+        self
     }
 }
 
@@ -220,18 +272,22 @@ mod tests {
         let gpus = vec![
             VramInfo {
                 index: 0,
+                vendor: "NVIDIA".into(),
                 name: "RTX 3060".into(),
                 total_bytes: 6144 * MIB,
                 free_bytes: 5000 * MIB,
                 used_bytes: 1144 * MIB,
+                compute_capability: Some((8, 6)),
                 source: "mock".into(),
             },
             VramInfo {
                 index: 1,
+                vendor: "NVIDIA".into(),
                 name: "RTX 3080 Ti".into(),
                 total_bytes: 12288 * MIB,
                 free_bytes: 10000 * MIB,
                 used_bytes: 2288 * MIB,
+                compute_capability: Some((8, 6)),
                 source: "mock".into(),
             },
         ];

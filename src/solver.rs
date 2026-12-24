@@ -422,7 +422,7 @@ fn should_enable_mtp(model: &GgufModelInfo, cfg: &SolverConfig, cpu_moe_layers: 
     }
 }
 
-fn build_blk_ot_rule(cpu_layer_indices: &[u32]) -> Option<String> {
+pub fn build_blk_ot_rule(cpu_layer_indices: &[u32]) -> Option<String> {
     if cpu_layer_indices.is_empty() {
         return None;
     }
@@ -1801,10 +1801,12 @@ mod tests {
         let free_exact = fixed_reserves + PARTIAL_MOE_EXTRA_BUFFER_BYTES + skeleton + 610 * MIB;
         let vram = VramInfo {
             index: 0,
+            vendor: "NVIDIA".into(),
             name: "Mock".into(),
             total_bytes: 12288 * MIB,
             used_bytes: (12288 * MIB).saturating_sub(free_exact),
             free_bytes: free_exact,
+            compute_capability: None,
             source: "mock".to_string(),
         };
         let res = solve(&m, None, &vram, &cfg);
@@ -1858,10 +1860,12 @@ mod tests {
         let free_tight = cfg.safety_margin_mb * MIB + cfg.cuda_overhead_mb * MIB + compute_base + skeleton + 100 * MIB;
         let vram = VramInfo {
             index: 0,
+            vendor: "NVIDIA".into(),
             name: "Tight".into(),
             total_bytes: 12288 * MIB,
             used_bytes: (12288 * MIB).saturating_sub(free_tight),
             free_bytes: free_tight,
+            compute_capability: None,
             source: "mock".to_string(),
         };
         let cfg_off = SolverConfig {

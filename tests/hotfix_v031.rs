@@ -37,10 +37,12 @@ impl VramProvider for StaticVram {
     fn query_gpu(&self, index: u32) -> Result<VramInfo> {
         Ok(VramInfo {
             index,
+            vendor: "NVIDIA".into(),
             name: "Mock GPU".into(),
             total_bytes: self.total_bytes,
             free_bytes: self.free_bytes,
             used_bytes: self.total_bytes.saturating_sub(self.free_bytes),
+            compute_capability: None,
             source: "mock".into(),
         })
     }

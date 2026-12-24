@@ -12,10 +12,11 @@ use serde::Serialize;
 
 use crate::config::{is_loopback_host, AppConfig};
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
+use crate::hardware::HardwareProfile;
 use crate::host::HostTelemetry;
 use crate::solver::{compute_auto_threads, solve_with_options, MmprojSpec, MIB};
 use crate::supervisor::{AutoYieldEvaluator, ProcessInspector};
-use crate::vram::{select_gpu_index, VramProvider};
+use crate::vram::{VramInfo, VramProvider};
 
 const CHECKED_FLAGS: &[&str] = &[
     "-ot",
@@ -32,6 +33,7 @@ const CHECKED_FLAGS: &[&str] = &[
 pub struct DoctorReport {
     pub gpu: DoctorGpuSection,
     pub host: DoctorHostSection,
+    pub hardware: HardwareProfile,
     pub backends: Vec<DoctorBackendSection>,
     pub config: DoctorConfigSection,
 }
@@ -39,9 +41,12 @@ pub struct DoctorReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorGpuItem {
     pub index: u32,
+    pub vendor: String,
     pub name: String,
     pub total_mb: f64,
+    pub used_mb: f64,
     pub free_mb: f64,
+    pub compute_capability: Option<(i32, i32)>,
     pub selected: bool,
 }
 
@@ -66,6 +71,9 @@ pub struct DoctorGpuSection {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorHostSection {
+    pub cpu_model: Option<String>,
+    pub base_freq_mhz: Option<u32>,
+    pub isa_features: Vec<String>,
     pub total_ram_mb: f64,
     pub available_ram_mb: f64,
     pub physical_cores: u32,
@@ -226,60 +234,77 @@ pub fn collect_doctor_report(
     inspector: &dyn ProcessInspector,
     backend_probe: impl Fn(&str, &Path) -> DoctorBackendSection,
 ) -> DoctorReport {
-    // 1. GPU / NVML
+    // 1. Unified HardwareProfile (soft fallback when NVML or NVIDIA GPUs are absent).
     let selection_mode = if cfg.solver.gpu_index.is_some() {
         "config".to_string()
     } else {
         "auto_max_vram".to_string()
     };
-    let (gpu_section, selected_vram_info) = match vram.list_gpus() {
-        Ok(gpus) => {
-            let driver_version = vram.driver_version().ok().flatten();
-            let selected = select_gpu_index(cfg.solver.gpu_index, &gpus);
-            let selected_info = gpus.iter().find(|g| g.index == selected).cloned();
-            let items: Vec<DoctorGpuItem> = gpus
-                .into_iter()
-                .map(|g| DoctorGpuItem {
-                    index: g.index,
-                    name: g.name,
-                    total_mb: g.total_bytes as f64 / MIB as f64,
-                    free_mb: g.free_bytes as f64 / MIB as f64,
-                    selected: g.index == selected,
-                })
-                .collect();
-            let eval = AutoYieldEvaluator::new(&cfg.auto_yield);
-            let procs = vram
-                .query_graphics_processes(selected)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| {
-                    let name = inspector.process_name(p.pid);
-                    let ignored = name.as_deref().is_some_and(|n| eval.is_ignored(n));
-                    DoctorGpuProcess {
-                        pid: p.pid,
-                        name,
-                        used_vram_mb: p.used_memory_bytes.map(|b| b as f64 / MIB as f64),
-                        ignored,
-                    }
-                })
-                .collect();
-            (
-                DoctorGpuSection {
-                    nvml_ok: true,
-                    error: None,
-                    driver_version,
-                    selected_gpu_index: Some(selected),
-                    selection_mode,
-                    gpus: items,
-                    active_processes: procs,
-                },
-                selected_info,
-            )
-        }
-        Err(e) => (
+    let hardware = HardwareProfile::collect(vram, host_tel, cfg.solver.gpu_index);
+    let host = host_tel.query_host();
+
+    let (gpu_section, selected_vram_info) = if hardware.nvml_available {
+        let selected = hardware.selected_gpu_index.unwrap_or(0);
+        let driver_version = hardware
+            .selected_gpu()
+            .and_then(|g| g.driver_version.clone());
+        let selected_info = hardware.selected_gpu().map(|g| VramInfo {
+            index: g.index,
+            vendor: g.vendor.clone(),
+            name: g.name.clone(),
+            total_bytes: g.total_bytes,
+            free_bytes: g.free_bytes,
+            used_bytes: g.used_bytes,
+            compute_capability: g.compute_capability,
+            source: g.source.clone(),
+        });
+        let items: Vec<DoctorGpuItem> = hardware
+            .gpus
+            .iter()
+            .map(|g| DoctorGpuItem {
+                index: g.index,
+                vendor: g.vendor.clone(),
+                name: g.name.clone(),
+                total_mb: g.total_bytes as f64 / MIB as f64,
+                used_mb: g.used_bytes as f64 / MIB as f64,
+                free_mb: g.free_bytes as f64 / MIB as f64,
+                compute_capability: g.compute_capability,
+                selected: g.selected,
+            })
+            .collect();
+        let eval = AutoYieldEvaluator::new(&cfg.auto_yield);
+        let procs = vram
+            .query_graphics_processes(selected)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let name = inspector.process_name(p.pid);
+                let ignored = name.as_deref().is_some_and(|n| eval.is_ignored(n));
+                DoctorGpuProcess {
+                    pid: p.pid,
+                    name,
+                    used_vram_mb: p.used_memory_bytes.map(|b| b as f64 / MIB as f64),
+                    ignored,
+                }
+            })
+            .collect();
+        (
+            DoctorGpuSection {
+                nvml_ok: true,
+                error: None,
+                driver_version,
+                selected_gpu_index: Some(selected),
+                selection_mode,
+                gpus: items,
+                active_processes: procs,
+            },
+            selected_info,
+        )
+    } else {
+        (
             DoctorGpuSection {
                 nvml_ok: false,
-                error: Some(format!("{e:#}")),
+                error: hardware.nvml_error.clone(),
                 driver_version: None,
                 selected_gpu_index: None,
                 selection_mode,
@@ -287,11 +312,10 @@ pub fn collect_doctor_report(
                 active_processes: Vec::new(),
             },
             None,
-        ),
+        )
     };
 
     // 2. Host telemetry & thread formula
-    let host = host_tel.query_host();
     let (rec_t, rec_tb) = compute_auto_threads(&host);
     let smt = host.logical_cores.saturating_sub(host.physical_cores);
     let thread_formula = format!(
@@ -304,6 +328,9 @@ pub fn collect_doctor_report(
         rec_t
     );
     let host_section = DoctorHostSection {
+        cpu_model: hardware.cpu.model.clone(),
+        base_freq_mhz: hardware.cpu.base_freq_mhz,
+        isa_features: hardware.cpu.isa_features.clone(),
         total_ram_mb: host.total_ram_bytes as f64 / MIB as f64,
         available_ram_mb: host.available_ram_bytes as f64 / MIB as f64,
         physical_cores: host.physical_cores,
@@ -446,6 +473,7 @@ pub fn collect_doctor_report(
     DoctorReport {
         gpu: gpu_section,
         host: host_section,
+        hardware,
         backends,
         config: DoctorConfigSection {
             config_path: config_path.map(|p| p.to_string_lossy().into_owned()),
@@ -521,9 +549,13 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
         ));
         for g in &report.gpu.gpus {
             let mark = if g.selected { " [selected]" } else { "" };
+            let cc = g
+                .compute_capability
+                .map(|(maj, min)| format!(" | CUDA CC {maj}.{min}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "  GPU [{}]:          {} — {:.0} MiB total, {:.0} MiB free{}",
-                g.index, g.name, g.total_mb, g.free_mb, mark
+                "  GPU [{}]:          [{}] {} — {:.0} MiB total, {:.0} MiB used, {:.0} MiB free{}{}",
+                g.index, g.vendor, g.name, g.total_mb, g.used_mb, g.free_mb, cc, mark
             ));
         }
         if report.gpu.active_processes.is_empty() {
@@ -554,6 +586,21 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
     // Host
     lines.push("\n[Host]".to_string());
     lines.push(format!(
+        "  CPU model:        {}",
+        report.host.cpu_model.as_deref().unwrap_or("unknown")
+    ));
+    if let Some(mhz) = report.host.base_freq_mhz {
+        lines.push(format!("  CPU base clock:   {} MHz", mhz));
+    }
+    lines.push(format!(
+        "  CPU ISA flags:    {}",
+        if report.host.isa_features.is_empty() {
+            "none detected".to_string()
+        } else {
+            report.host.isa_features.join(", ")
+        }
+    ));
+    lines.push(format!(
         "  RAM:              {:.0} MiB total, {:.0} MiB free",
         report.host.total_ram_mb, report.host.available_ram_mb
     ));
@@ -564,6 +611,10 @@ pub fn format_doctor_text(report: &DoctorReport) -> String {
     lines.push(format!(
         "  Threads formula:  {}",
         report.host.thread_formula
+    ));
+    lines.push(format!(
+        "  Fingerprint:      {}",
+        report.hardware.fingerprint.hash
     ));
 
     // Backends
@@ -686,14 +737,20 @@ mod tests {
         let vram = MockVramProvider {
             info: VramInfo {
                 index: 0,
+                vendor: "NVIDIA".into(),
                 name: "Mock GPU".into(),
                 total_bytes: 12288 * MIB,
                 free_bytes: 10000 * MIB,
                 used_bytes: 2288 * MIB,
+                compute_capability: Some((8, 6)),
                 source: "mock".into(),
             },
         };
-        let host = MockHostTelemetry::from_mb(16384, 12000, 6, 12);
+        let host = MockHostTelemetry::from_mb(16384, 12000, 6, 12).with_cpu_details(
+            Some("Mock CPU".into()),
+            Some(3600),
+            vec!["AVX2".into(), "FMA".into()],
+        );
         let insp = DummyInspector(HashMap::new());
         let report = collect_doctor_report(&cfg, None, &vram, &host, &insp, |name, path| {
             let mut flags = BTreeMap::new();
@@ -711,8 +768,14 @@ mod tests {
         assert_eq!(json["gpu"]["nvml_ok"], true);
         assert_eq!(json["gpu"]["selected_gpu_index"], 0);
         assert_eq!(json["gpu"]["selection_mode"], "auto_max_vram");
+        assert_eq!(json["gpu"]["gpus"][0]["vendor"], "NVIDIA");
+        assert_eq!(json["gpu"]["gpus"][0]["compute_capability"], serde_json::json!([8, 6]));
+        assert_eq!(json["host"]["cpu_model"], "Mock CPU");
+        assert_eq!(json["host"]["base_freq_mhz"], 3600);
+        assert_eq!(json["host"]["isa_features"], serde_json::json!(["AVX2", "FMA"]));
         assert_eq!(json["host"]["recommended_threads"], 8);
         assert_eq!(json["host"]["recommended_threads_batch"], 10);
+        assert!(json["hardware"]["fingerprint"]["hash"].is_string());
         assert_eq!(json["backends"][0]["version"], "1.0-mock");
         assert_eq!(json["backends"][0]["supported_flags"]["-fa"], true);
         assert!(json["config"].is_object());
@@ -728,10 +791,12 @@ mod tests {
         let vram = MockVramProvider {
             info: VramInfo {
                 index: 0,
+                vendor: "NVIDIA".into(),
                 name: "Mock GPU".into(),
                 total_bytes: 12288 * MIB,
                 free_bytes: 10000 * MIB,
                 used_bytes: 2288 * MIB,
+                compute_capability: None,
                 source: "mock".into(),
             },
         };

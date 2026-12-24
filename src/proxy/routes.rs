@@ -59,6 +59,8 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/admin/load", post(admin_load_handler))
         .route("/admin/unload", post(admin_unload_handler))
         .route("/admin/calibration/reset", post(admin_calibration_reset_handler))
+        .route("/admin/profiles", get(admin_profiles_handler))
+        .route("/admin/profiles/reset", post(admin_profiles_reset_handler))
         .route("/admin/lock", post(admin_lock_handler))
         .route("/admin/unlock", post(admin_unlock_handler))
         .route("/admin/preset", post(admin_preset_handler))
@@ -200,6 +202,12 @@ struct UnloadQuery {
 
 #[derive(Debug, Default, Deserialize)]
 struct CalibrationResetQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProfileResetQuery {
     #[serde(default)]
     model: Option<String>,
 }
@@ -412,6 +420,68 @@ async fn admin_calibration_reset_handler(
         .filter(|s| !s.is_empty());
     let report = state.supervisor.reset_calibration(target).await;
     Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+}
+
+async fn admin_profiles_handler(State(state): State<ProxyState>) -> Json<serde_json::Value> {
+    let profiles = state.supervisor.list_profiles_status();
+    Json(json!({
+        "profiles": profiles,
+    }))
+}
+
+async fn admin_profiles_reset_handler(
+    State(state): State<ProxyState>,
+    Query(query): Query<ProfileResetQuery>,
+    body: Bytes,
+) -> Response {
+    let trimmed = body.trim_ascii();
+    let mut model_id: Option<String> = None;
+    if !trimmed.is_empty() {
+        let val: serde_json::Value = match serde_json::from_slice(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    format!("invalid JSON body for /admin/profiles/reset: {e}"),
+                );
+            }
+        };
+        let Some(obj) = val.as_object() else {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "JSON body for /admin/profiles/reset must be an object".to_string(),
+            );
+        };
+        if let Some(m) = obj.get("model") {
+            if m.is_null() {
+                model_id = None;
+            } else if let Some(s) = m.as_str() {
+                let s = s.trim();
+                if !s.is_empty() {
+                    model_id = Some(s.to_string());
+                }
+            } else {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "field 'model' must be a string or null".to_string(),
+                );
+            }
+        }
+    }
+    if model_id.is_none() {
+        model_id = query
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+    }
+    let report = state.supervisor.reset_profiles(model_id.as_deref()).await;
+    Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
+        .into_response()
 }
 
 async fn admin_lock_handler(
@@ -646,6 +716,15 @@ pub fn extract_timings_from_value(v: &serde_json::Value) -> Option<TimingsSample
     let t = v.get("timings")?;
     let prompt_per_second = t.get("prompt_per_second").and_then(|x| x.as_f64());
     let predicted_per_second = t.get("predicted_per_second").and_then(|x| x.as_f64());
+    let prompt_n = t
+        .get("prompt_n")
+        .and_then(|x| x.as_u64())
+        .or_else(|| {
+            v.get("usage")
+                .and_then(|u| u.get("prompt_tokens"))
+                .and_then(|x| x.as_u64())
+        })
+        .and_then(|n| u32::try_from(n).ok());
     let predicted_n = t
         .get("predicted_n")
         .and_then(|x| x.as_u64())
@@ -655,12 +734,17 @@ pub fn extract_timings_from_value(v: &serde_json::Value) -> Option<TimingsSample
                 .and_then(|x| x.as_u64())
         })
         .and_then(|n| u32::try_from(n).ok());
-    if prompt_per_second.is_none() && predicted_per_second.is_none() && predicted_n.is_none() {
+    if prompt_per_second.is_none()
+        && predicted_per_second.is_none()
+        && prompt_n.is_none()
+        && predicted_n.is_none()
+    {
         return None;
     }
     Some(TimingsSample {
         prompt_per_second,
         predicted_per_second,
+        prompt_n,
         predicted_n,
     })
 }

@@ -71,6 +71,7 @@ pub const BASELINE_EMA_ALPHA: f64 = 0.2;
 pub struct TimingsSample {
     pub prompt_per_second: Option<f64>,
     pub predicted_per_second: Option<f64>,
+    pub prompt_n: Option<u32>,
     pub predicted_n: Option<u32>,
 }
 

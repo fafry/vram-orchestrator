@@ -1,9 +1,13 @@
+pub mod benchmark;
 pub mod config;
 pub mod doctor;
 pub mod gguf;
+pub mod hardware;
 pub mod host;
 pub mod proxy;
 pub mod solver;
+pub mod storage;
 pub mod supervisor;
 pub mod tray;
+pub mod tuner;
 pub mod vram;

@@ -26,17 +26,21 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{AppConfig, ModelProfile, PresetProfile, ResolvedAuth};
+use crate::doctor::probe_backend_binary;
 use crate::gguf::{estimate_mmproj_bytes, GgufModelInfo};
+use crate::hardware::HardwareProfile;
 use crate::host::{HostTelemetry, RealHostTelemetry};
 use crate::solver::{
     compute_auto_threads, solve_with_options, MmprojSpec, OffloadStrategy, SolveResult, MIB,
 };
+use crate::storage::{total_shard_file_bytes, ProfileKey, ProfileStore, TunedProfile};
 use crate::supervisor::autoyield::{
     unix_timestamp_now, AutoYieldEvaluator, AutoYieldEvent, AutoYieldStatus, ProcessInspector,
     SystemProcessInspector,
 };
 use crate::supervisor::gamelock::{GameLockState, GameLockStatus, LockBlockInfo};
 use crate::supervisor::wddm::{check_spillover, CalibrationStore, TimingsSample};
+use crate::tuner::TuningConfig;
 use crate::vram::{select_gpu_index, VramInfo, VramProvider};
 
 const STDERR_RING_CAPACITY: usize = 50;
@@ -109,6 +113,9 @@ pub struct AdminLaunchPlan {
     pub actual_vram_mb: Option<f64>,
     pub base_reserve_mb: u64,
     pub calibrated_extra_reserve_mb: u64,
+    pub tuned_applied: bool,
+    pub tuned_profile_id: Option<String>,
+    pub tuned_speedup_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,12 +149,38 @@ pub struct AdminHostStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AdminTunedSummary {
+    pub profile_id: String,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub ttft_ms: f64,
+    pub speedup_pct: f64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminModelInfo {
     pub id: String,
     pub backend: String,
     pub desired_ctx: u32,
     pub mmproj_enabled: bool,
     pub file_size_gb: Option<f64>,
+    pub tuned: bool,
+    pub tuned_summary: Option<AdminTunedSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminProfileItem {
+    pub compatible: bool,
+    #[serde(flatten)]
+    pub profile: TunedProfile,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileResetReport {
+    pub scope: String,
+    pub model: Option<String>,
+    pub removed_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -874,6 +907,8 @@ struct ActiveModelEntry {
     plan: SolveResult,
     base_reserve_mb: u64,
     calibrated_extra_reserve_mb: u64,
+    tuned_profile_id: Option<String>,
+    tuned_speedup_pct: Option<f64>,
     free_before_bytes: u64,
     actual_vram_bytes: Arc<AtomicU64>,
     has_actual_vram: Arc<AtomicBool>,
@@ -971,6 +1006,9 @@ impl ActiveModelEntry {
             actual_vram_mb: actual_mb,
             base_reserve_mb: self.base_reserve_mb,
             calibrated_extra_reserve_mb: self.calibrated_extra_reserve_mb,
+            tuned_applied: self.tuned_profile_id.is_some(),
+            tuned_profile_id: self.tuned_profile_id.clone(),
+            tuned_speedup_pct: self.tuned_speedup_pct,
         }
     }
 }
@@ -1149,6 +1187,7 @@ pub struct Supervisor {
     gpu_index: u32,
     gpu_count: usize,
     cached_driver_version: Option<String>,
+    cached_backend_versions: BTreeMap<String, Option<String>>,
     cached_models_info: Vec<AdminModelInfo>,
     models: BTreeMap<String, ModelProfile>,
     presets: Vec<PresetProfile>,
@@ -1157,6 +1196,7 @@ pub struct Supervisor {
     metadata_loader: Arc<dyn ModelMetadataLoader>,
     inspector: Arc<dyn ProcessInspector>,
     opts: SupervisorOptions,
+    profile_store: ProfileStore,
     switch_lock: Mutex<()>,
     active: RwLock<Option<Arc<ActiveModelEntry>>>,
     runtime: StdRwLock<RuntimeSnapshot>,
@@ -1218,6 +1258,7 @@ impl Supervisor {
         opts: SupervisorOptions,
     ) -> Self {
         let calibration = CalibrationStore::load(config.wddm_guard.calibration_file.as_deref());
+        let profile_store = ProfileStore::load_or_default(Some(config.tuner.profile_store_path.clone()));
         let auto_yield = AutoYieldStatus::from_config(&config.auto_yield);
         let (gpu_index, gpu_count) = match vram.list_gpus() {
             Ok(gpus) => (
@@ -1227,6 +1268,24 @@ impl Supervisor {
             Err(_) => (config.solver.gpu_index.unwrap_or(0), 1),
         };
         let cached_driver_version = vram.driver_version().ok().flatten();
+        let mut cached_backend_versions = BTreeMap::new();
+        if config.backends.is_empty() {
+            let ver = config
+                .server
+                .llama_server_path
+                .exists()
+                .then(|| probe_backend_binary("default", &config.server.llama_server_path).version)
+                .flatten();
+            cached_backend_versions.insert("default".to_string(), ver);
+        } else {
+            for (name, path) in &config.backends {
+                let ver = path
+                    .exists()
+                    .then(|| probe_backend_binary(name, path).version)
+                    .flatten();
+                cached_backend_versions.insert(name.clone(), ver);
+            }
+        }
         let presets = config.resolved_presets();
         let map: BTreeMap<String, ModelProfile> =
             models.into_iter().map(|m| (m.id.clone(), m)).collect();
@@ -1239,6 +1298,7 @@ impl Supervisor {
             gpu_index,
             gpu_count,
             cached_driver_version,
+            cached_backend_versions,
             cached_models_info,
             models: map,
             presets,
@@ -1247,6 +1307,7 @@ impl Supervisor {
             metadata_loader,
             inspector,
             opts,
+            profile_store,
             switch_lock: Mutex::new(()),
             active: RwLock::new(None),
             runtime: StdRwLock::new(RuntimeSnapshot {
@@ -1273,6 +1334,69 @@ impl Supervisor {
 
     pub fn model_profiles(&self) -> Vec<&ModelProfile> {
         self.models.values().collect()
+    }
+
+    /// Replaces the attached [`ProfileStore`] (useful for integration tests or custom paths).
+    pub fn with_profile_store(mut self, store: ProfileStore) -> Self {
+        self.profile_store = store;
+        self
+    }
+
+    /// Returns a handle to the supervisor's [`ProfileStore`].
+    pub fn profile_store(&self) -> &ProfileStore {
+        &self.profile_store
+    }
+
+    /// Lists all saved profiles annotated with compatibility against the current hardware/backend.
+    pub fn list_profiles_status(&self) -> Vec<AdminProfileItem> {
+        let hw = HardwareProfile::collect(
+            self.vram.as_ref(),
+            &RealHostTelemetry,
+            self.config.solver.gpu_index,
+        );
+        self.profile_store
+            .list_profiles()
+            .into_iter()
+            .map(|profile| {
+                let backend_ver = self
+                    .models
+                    .get(&profile.key.model_id)
+                    .and_then(|m| self.config.resolve_backend(m.backend.as_deref()).ok())
+                    .and_then(|(bname, _)| self.cached_backend_versions.get(&bname).cloned().flatten());
+                let compatible = profile
+                    .key
+                    .matches_hardware(&hw, backend_ver.as_deref());
+                AdminProfileItem { compatible, profile }
+            })
+            .collect()
+    }
+
+    /// Removes tuned profiles for `model_id` (or all profiles when `None`) and persists asynchronously.
+    pub async fn reset_profiles(&self, model_id: Option<&str>) -> ProfileResetReport {
+        let removed_count = self.profile_store.remove_by_model(model_id);
+        self.profile_store.save_async().await;
+        info!(
+            scope = if model_id.is_some() { "model" } else { "all" },
+            model = ?model_id,
+            removed_count,
+            "reset tuned profiles"
+        );
+        ProfileResetReport {
+            scope: if model_id.is_some() {
+                "model".to_string()
+            } else {
+                "all".to_string()
+            },
+            model: model_id.map(String::from),
+            removed_count,
+        }
+    }
+
+    fn backend_version_for(&self, backend_name: &str) -> Option<String> {
+        self.cached_backend_versions
+            .get(backend_name)
+            .cloned()
+            .flatten()
     }
 
     pub fn has_model(&self, model_id: &str) -> bool {
@@ -1656,17 +1780,29 @@ impl Supervisor {
     /// Records inference timings from `llama-server` and runs WDDM Guard 2.0 speed-drop detection.
     /// Any disk persistence is offloaded to `tokio::task::spawn_blocking` (safe to call from `Drop`).
     pub fn record_timings(&self, model_id: &str, sample: TimingsSample) {
-        for snap in self.apply_timings(model_id, sample) {
+        let (snaps, profile_disabled) = self.apply_timings(model_id, sample);
+        for snap in snaps {
             let _ = self.spawn_calibration_write(snap);
+        }
+        if profile_disabled {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let store = self.profile_store.clone();
+                handle.spawn(async move {
+                    store.save_async().await;
+                });
+            }
         }
     }
 
     /// Async variant of [`Self::record_timings`] that awaits background disk persistence
     /// on `tokio::task::spawn_blocking` without stalling async worker threads.
     pub async fn record_timings_async(&self, model_id: &str, sample: TimingsSample) {
-        let snaps = self.apply_timings(model_id, sample);
+        let (snaps, profile_disabled) = self.apply_timings(model_id, sample);
         if let Some(last) = snaps.into_iter().last() {
             self.persist_calibration_async(Some(last)).await;
+        }
+        if profile_disabled {
+            self.profile_store.save_async().await;
         }
     }
 
@@ -1674,8 +1810,9 @@ impl Supervisor {
         &self,
         model_id: &str,
         sample: TimingsSample,
-    ) -> Vec<(PathBuf, String, u64)> {
+    ) -> (Vec<(PathBuf, String, u64)>, bool) {
         let mut pending_saves = Vec::new();
+        let mut profile_disabled = false;
         let prompt_tps = sample
             .prompt_per_second
             .filter(|v| v.is_finite() && *v > 0.0);
@@ -1789,9 +1926,22 @@ impl Supervisor {
                     new_extra_reserve_mb = new_extra,
                     "WDDM Guard 2.0 triggered by speed_drop — calibrated extra VRAM reserve"
                 );
+                if let Some(pid) = active_entry
+                    .as_ref()
+                    .and_then(|e| e.tuned_profile_id.as_deref())
+                {
+                    if self.profile_store.disable_profile(pid) {
+                        profile_disabled = true;
+                        warn!(
+                            model = %model_id,
+                            profile_id = %pid,
+                            "auto-disabled tuned profile after WDDM speed_drop spillover"
+                        );
+                    }
+                }
             }
         }
-        pending_saves
+        (pending_saves, profile_disabled)
     }
 
     /// Background preload helper used by `server.preload_model`.
@@ -2007,6 +2157,26 @@ impl Supervisor {
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty());
 
+        let models: Vec<AdminModelInfo> = self
+            .cached_models_info
+            .iter()
+            .map(|m| {
+                let mut item = m.clone();
+                if let Some(best) = self.profile_store.find_best_for_model(&m.id) {
+                    item.tuned = true;
+                    item.tuned_summary = Some(AdminTunedSummary {
+                        profile_id: best.id,
+                        decode_tps: best.metrics.decode_tps_median,
+                        prefill_tps: best.metrics.prefill_tps_median,
+                        ttft_ms: best.metrics.ttft_ms_median,
+                        speedup_pct: best.speedup_pct,
+                        updated_at: best.updated_at_utc.to_rfc3339(),
+                    });
+                }
+                item
+            })
+            .collect();
+
         AdminStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             state: phase,
@@ -2014,7 +2184,7 @@ impl Supervisor {
             launch_plan,
             gpu,
             host,
-            models: self.cached_models_info.clone(),
+            models,
             auto_yield,
             wddm_guard: AdminWddmStatus {
                 spillover_suspected_on_current: spillover,
@@ -2258,7 +2428,7 @@ impl Supervisor {
         solver_cfg.reclaimable_vram_bytes = 0;
         let fresh_vram = self.query_vram()?;
         let free_before_bytes = fresh_vram.free_bytes;
-        let final_plan = solve_with_options(
+        let mut final_plan = solve_with_options(
             &model_info,
             draft_info.as_ref(),
             mmproj_spec.as_ref(),
@@ -2266,6 +2436,72 @@ impl Supervisor {
             &host_info,
             &solver_cfg,
         );
+
+        // 4. Resolve backend binary, check compatible TunedProfile auto-apply, allocate port, assemble args.
+        let (backend_name, executable) = self
+            .config
+            .resolve_backend(profile.backend.as_deref())
+            .map_err(|e| SupervisorError::BackendStartFailed {
+                model_id: model_id.to_string(),
+                reason: e.to_string(),
+            })?;
+
+        let mut tuned_profile_id: Option<String> = None;
+        let mut tuned_speedup_pct: Option<f64> = None;
+        if self.config.tuner.auto_apply_profiles {
+            let hw = HardwareProfile::collect(
+                self.vram.as_ref(),
+                &RealHostTelemetry,
+                self.config.solver.gpu_index,
+            );
+            let backend_ver = self.backend_version_for(&backend_name);
+            let file_size_bytes = total_shard_file_bytes(&model_info);
+            let mmproj_bytes = mmproj_spec.as_ref().map(|m| m.bytes).unwrap_or(0);
+            let key = ProfileKey::build(
+                &hw,
+                backend_ver,
+                model_id,
+                &model_info,
+                file_size_bytes,
+                solver_cfg.target_context,
+                mmproj_spec.is_some(),
+                mmproj_bytes,
+                profile.mmproj_offload_cpu,
+            );
+            if let Some(saved) = self.profile_store.find_compatible_best(&key) {
+                let candidate_plan = saved.tuning.build_plan(
+                    &model_info,
+                    draft_info.as_ref(),
+                    mmproj_spec.as_ref(),
+                    &fresh_vram,
+                    &host_info,
+                    &solver_cfg,
+                );
+                let fits_live = candidate_plan.memory.headroom_after_load_bytes >= 0
+                    && (!solver_cfg.strict_gpu || candidate_plan.strict_gpu_satisfied);
+                if fits_live {
+                    info!(
+                        model = %model_id,
+                        profile_id = %saved.id,
+                        speedup_pct = saved.speedup_pct,
+                        "applying compatible tuned profile"
+                    );
+                    final_plan = candidate_plan;
+                    tuned_profile_id = Some(saved.id);
+                    tuned_speedup_pct = Some(saved.speedup_pct);
+                } else {
+                    warn!(
+                        model = %model_id,
+                        profile_id = %saved.id,
+                        projected_vram_mb = candidate_plan.memory.total_projected_bytes as f64 / MIB as f64,
+                        free_vram_mb = fresh_vram.free_bytes as f64 / MIB as f64,
+                        headroom_mb = candidate_plan.memory.headroom_after_load_bytes as f64 / MIB as f64,
+                        "saved tuned profile does not fit current live VRAM; falling back to dynamic solver plan"
+                    );
+                }
+            }
+        }
+
         if solver_cfg.strict_gpu
             && (!final_plan.strict_gpu_satisfied
                 || final_plan.memory.headroom_after_load_bytes < 0)
@@ -2279,25 +2515,12 @@ impl Supervisor {
             });
         }
 
-        // 4. Resolve backend binary, allocate port, assemble args, start process (expose Loading phase).
-        let (backend_name, executable) = self
-            .config
-            .resolve_backend(profile.backend.as_deref())
-            .map_err(|e| SupervisorError::BackendStartFailed {
-                model_id: model_id.to_string(),
-                reason: e.to_string(),
-            })?;
         let port = pick_free_local_port().map_err(|e| SupervisorError::BackendStartFailed {
             model_id: model_id.to_string(),
             reason: e.to_string(),
         })?;
 
-        let mut args = final_plan.args.clone();
-        args.push("--host".to_string());
-        args.push("127.0.0.1".to_string());
-        args.push("--port".to_string());
-        args.push(port.to_string());
-        args.extend(profile.extra_args.iter().cloned());
+        let args = TuningConfig::apply_to_launch_args(&final_plan, port, &profile.extra_args);
 
         let spec = BackendLaunchSpec {
             model_id: model_id.to_string(),
@@ -2382,6 +2605,8 @@ impl Supervisor {
             plan: final_plan,
             base_reserve_mb,
             calibrated_extra_reserve_mb: extra_reserve_mb,
+            tuned_profile_id,
+            tuned_speedup_pct,
             free_before_bytes,
             actual_vram_bytes: Arc::new(AtomicU64::new(0)),
             has_actual_vram: Arc::new(AtomicBool::new(false)),
@@ -2462,6 +2687,16 @@ impl Supervisor {
                     reasons = %reasons.join("; "),
                     "WDDM guard triggered — calibrated extra VRAM reserve"
                 );
+                if let Some(pid) = entry.tuned_profile_id.as_deref() {
+                    if self.profile_store.disable_profile(pid) {
+                        self.profile_store.save_async().await;
+                        warn!(
+                            model = %entry.model_id,
+                            profile_id = %pid,
+                            "auto-disabled tuned profile after WDDM VRAM spillover"
+                        );
+                    }
+                }
             }
         }
     }
@@ -2969,6 +3204,8 @@ fn build_model_info(config: &AppConfig, m: &ModelProfile) -> AdminModelInfo {
         desired_ctx: m.target_context.unwrap_or(config.solver.target_context),
         mmproj_enabled: m.mmproj_path.is_some(),
         file_size_gb: compute_model_file_size_gb(&m.path),
+        tuned: false,
+        tuned_summary: None,
     }
 }
 

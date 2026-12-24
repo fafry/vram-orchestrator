@@ -23,6 +23,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub wddm_guard: WddmGuardConfig,
     #[serde(default)]
+    pub tuner: TunerConfig,
+    #[serde(default)]
     pub tray: TrayConfig,
     /// Optional quick context/mode presets. When empty, 3 built-in presets are used.
     #[serde(default)]
@@ -40,6 +42,7 @@ impl Default for AppConfig {
             models_dir: None,
             auto_yield: AutoYieldConfig::default(),
             wddm_guard: WddmGuardConfig::default(),
+            tuner: TunerConfig::default(),
             tray: TrayConfig::default(),
             presets: Vec::new(),
             models: Vec::new(),
@@ -113,6 +116,29 @@ pub fn default_presets() -> Vec<PresetProfile> {
 pub struct TrayConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunerConfig {
+    /// Automatically apply compatible saved tuning profiles when launching models in `serve`.
+    #[serde(default = "default_true")]
+    pub auto_apply_profiles: bool,
+    /// Path to the pure-Rust versioned JSON Profile Store (relative paths resolved like `calibration_file`).
+    #[serde(default = "default_profile_store_path")]
+    pub profile_store_path: PathBuf,
+}
+
+impl Default for TunerConfig {
+    fn default() -> Self {
+        Self {
+            auto_apply_profiles: true,
+            profile_store_path: default_profile_store_path(),
+        }
+    }
+}
+
+fn default_profile_store_path() -> PathBuf {
+    PathBuf::from("vram_profiles.json")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,7 +562,7 @@ impl ModelProfile {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MoeStrategy {
     Auto,
@@ -571,7 +597,7 @@ impl FlashAttnMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvCacheType {
     F16,

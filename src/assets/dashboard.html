@@ -1616,6 +1616,23 @@
             if (m.mmproj_enabled) {
               badges.push(`<span class="badge accent">Vision / MMProj</span>`);
             }
+            if (m.tuned && m.tuned_summary) {
+              badges.push(`<span class="badge green" title="Auto-tuned profile saved">TUNED</span>`);
+            }
+
+            let tunedMetaHtml = "";
+            if (m.tuned && m.tuned_summary) {
+              const ts = m.tuned_summary;
+              const spd = typeof ts.speedup_pct === "number"
+                ? `${ts.speedup_pct >= 0 ? "+" : ""}${ts.speedup_pct.toFixed(1)}%`
+                : "0.0%";
+              tunedMetaHtml = `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding:6px 8px;border-radius:8px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.25);font-size:12px;">
+                  <span class="mono" style="color:#6ee7b7;">Tuned: ${Number(ts.decode_tps).toFixed(1)} tok/s decode · ${escapeHtml(spd)}</span>
+                  <button class="btn btn-danger-outline btn-sm" type="button" data-action="reset-profile" data-model="${escapeHtml(m.id)}" style="padding:2px 8px;font-size:11px;" ${busyAction ? "disabled" : ""}>Reset</button>
+                </div>
+              `;
+            }
 
             let actionHtml = "";
             if (isActive) {
@@ -1653,6 +1670,7 @@
                 ? `-t ${plan.threads} / -tb ${plan.threads_batch}`
                 : "auto";
               planHtml = `
+                ${plan.tuned_applied ? `<div style="margin-bottom:8px;padding:4px 8px;border-radius:6px;background:rgba(16,185,129,0.12);border:1px solid rgba(16,185,129,0.35);color:#6ee7b7;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:6px;">Tuned Profile Applied${typeof plan.tuned_speedup_pct === "number" ? ` (${plan.tuned_speedup_pct >= 0 ? "+" : ""}${plan.tuned_speedup_pct.toFixed(1)}%)` : ""}</div>` : ""}
                 <div class="plan-grid">
                   <div class="plan-item"><span class="plan-k">Strategy</span><span class="plan-v" title="${escapeHtml(stratLabel)}">${escapeHtml(stratLabel)}</span></div>
                   <div class="plan-item"><span class="plan-k">Context</span><span class="plan-v">${escapeHtml(fmtCtx(plan.context_size))} (${escapeHtml(plan.context_size)})</span></div>
@@ -1674,6 +1692,7 @@
                   <div class="model-actions">${actionHtml}</div>
                 </div>
                 <div class="badge-row">${badges.join("")}</div>
+                ${tunedMetaHtml}
                 ${planHtml}
               </div>
             `;
@@ -2016,6 +2035,29 @@
         }
       }
 
+      async function triggerResetProfile(modelId) {
+        if (!confirm(`Reset saved tuned profile for "${modelId}"?`)) return;
+        busyAction = true;
+        try {
+          const resp = await apiFetch(`/admin/profiles/reset?model=${encodeURIComponent(modelId)}`, { method: "POST" });
+          if (resp.status === 401) {
+            openAuthModal("Authentication required.");
+            return;
+          }
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            toast(data?.error?.message || `Failed resetting profile (${resp.status})`, "error");
+            return;
+          }
+          toast(`Reset tuned profile for ${modelId} (${data.removed_count ?? 0} removed)`, "success");
+          await fetchStatus(true);
+        } catch (err) {
+          toast(`Network error: ${err}`, "error");
+        } finally {
+          busyAction = false;
+        }
+      }
+
       // Event bindings
       el("refresh-btn").addEventListener("click", () => fetchStatus(true));
 
@@ -2062,6 +2104,8 @@
           triggerLoad(btn.getAttribute("data-model"));
         } else if (action === "unload") {
           triggerUnload();
+        } else if (action === "reset-profile") {
+          triggerResetProfile(btn.getAttribute("data-model"));
         }
       });
 

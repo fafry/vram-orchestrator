@@ -629,10 +629,12 @@ fn doctor_warns_on_non_loopback_without_api_key_and_missing_mmproj() {
     let vram = MockVramProvider {
         info: VramInfo {
             index: 0,
+            vendor: "NVIDIA".into(),
             name: "Mock GPU".into(),
             total_bytes: 12288 * MIB,
             free_bytes: 10000 * MIB,
             used_bytes: 2288 * MIB,
+            compute_capability: None,
             source: "mock".into(),
         },
     };

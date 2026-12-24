@@ -103,6 +103,11 @@ speed_drop_consecutive = 2
 decay_after_clean_runs = 5
 decay_step_mb = 128
 
+[tuner]
+# Automatically apply compatible tuned profiles stored by `vram-orchestrator optimize`.
+auto_apply_profiles = true
+profile_store_path = "vram_profiles.json"
+
 [tray]
 # Enable native Windows system tray icon in `serve` mode (override via --tray / --no-tray).
 enabled = false

@@ -339,10 +339,12 @@ async fn setup_stage4(configured_gpu: Option<u32>, gpus: Vec<VramInfo>) -> Stage
 fn single_gpu() -> Vec<VramInfo> {
     vec![VramInfo {
         index: 0,
+        vendor: "NVIDIA".into(),
         name: "Mock RTX 3080 Ti".into(),
         total_bytes: 12288 * MIB,
         free_bytes: 10000 * MIB,
         used_bytes: 2288 * MIB,
+        compute_capability: Some((8, 6)),
         source: "mock".into(),
     }]
 }
@@ -481,18 +483,22 @@ async fn auto_selects_largest_vram_gpu_and_propagates_to_status_and_backend() {
     let gpus = vec![
         VramInfo {
             index: 0,
+            vendor: "NVIDIA".into(),
             name: "RTX 3060 6GB".into(),
             total_bytes: 6144 * MIB,
             free_bytes: 5500 * MIB,
             used_bytes: 644 * MIB,
+            compute_capability: Some((8, 6)),
             source: "mock".into(),
         },
         VramInfo {
             index: 1,
+            vendor: "NVIDIA".into(),
             name: "RTX 3080 Ti 12GB".into(),
             total_bytes: 12288 * MIB,
             free_bytes: 11000 * MIB,
             used_bytes: 1288 * MIB,
+            compute_capability: Some((8, 6)),
             source: "mock".into(),
         },
     ];

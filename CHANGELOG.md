@@ -2,6 +2,41 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.6.0] - 2026-12-24
+
+### Added
+- **Extended Hardware Profiler (`src/vram.rs`, `src/host.rs`, `src/hardware.rs`, `src/doctor.rs`)**:
+  - Added NVIDIA CUDA Compute Capability (`compute_capability: Option<(i32, i32)>` via NVML `cuda_compute_capability()`), `vendor`, and `used_bytes` to `VramInfo`, plus `UnavailableVramProvider` for graceful degradation.
+  - Added native CPU detection in `src/host.rs` without external subprocesses: `cpu_model` (Windows registry `HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString` via `windows-sys` `Win32_System_Registry`; Linux `/proc/cpuinfo`), `base_freq_mhz`, and runtime `isa_features` (`AVX2`, `FMA`, `AVX512F`).
+  - Added thin aggregator `src/hardware.rs` (`HardwareProfile`, `GpuProfile`, `CpuProfile`, `MemoryProfile`, `BackendProfile`, `HardwareFingerprint`) with soft CPU-only fallback when NVML or NVIDIA GPUs are absent.
+  - Integrated `HardwareProfile` into `doctor` (text and `--json` outputs).
+- **Empirical Benchmark Engine & `bench` CLI (`src/benchmark/`, `src/main.rs`)**:
+  - Added modular `src/benchmark/{mod.rs, metrics.rs, runner.rs, engine.rs}` with deterministic prompt generation, `cache_prompt: false` + short `nonce` prefix, exact SSE TTFT tracking (until first non-empty `delta.content` or `delta.reasoning_content`), `SseTimingsInspector` reuse (extended with `prompt_n`), `spawn_blocking` background VRAM/RAM/conflict polling, stderr OOM classification, and guaranteed child cleanup on cancellation/errors.
+  - Added `vram-orchestrator bench --model <id> [--preset <id>] [--runs 3] [--prompt-tokens 512] [--gen-tokens 128] [--no-warmup] [--json]`.
+  - Tuned warmup (`prompt_tokens.max(128)`, `48` generated tokens) for CPU-offloaded MoE `mmap` stability and distinguished strict cold→warm `mmap` ramps on 2-run clean benchmarks (`cold_mmap_warmup_detected`) from real `background_load_warning` penalties.
+- **Pure-Rust Versioned Profile Store (`src/storage/`)**:
+  - Added `src/storage/{mod.rs, schema.rs, store.rs}` using pure-Rust versioned JSON (`vram_profiles.json`, `schema_version = 1`, zero C dependencies/`rusqlite`), safe read-only fallback for unknown future schema versions, `migrate_v0_to_v1`, strict `ProfileKey` compatibility matching (hardware fingerprint, GPU, driver, backend version, model fingerprint, context, `mmproj`), bounded 500-entry `benchmark_history`, and atomic writes with `PermissionDenied` retry inside `tokio::task::spawn_blocking`.
+- **Coordinate 2-Phase Auto-Tuner & CLI (`src/tuner/`, `src/main.rs`)**:
+  - Added `src/tuner/{mod.rs, types.rs, search_space.rs, engine.rs}` with unified Dense/MoE `TuningConfig`, `TuningBudget` (`quick` / `deep`), `TuningGoal` (`balanced` / `max-decode` / `max-prefill`), pre-flight VRAM/RAM checks, OOM/WDDM watermark early pruning, single-GPU serialization, and cancellation-safe history persistence.
+  - Reserves at least 2 trial slots for Phase 2 (`threads` & `batch_size`) when `max_trials >= 4` (with unused Phase 1 slots carried over to Phase 2).
+  - Added CLI subcommands `vram-orchestrator optimize` (`--model`, `--preset`, `--budget`, `--goal`, `--max-trials`, `--apply`/`--no-apply`, `--dry-plan`, `--store`, `--json`) and `vram-orchestrator profiles list|clear`.
+- **Auto-Apply in `serve`, Admin API & Web UI (`src/config.rs`, `src/supervisor/process.rs`, `src/proxy/routes.rs`, `src/assets/dashboard.html`)**:
+  - Added optional `[tuner]` config section (`auto_apply_profiles = true`, `profile_store_path = "vram_profiles.json"`).
+  - `Supervisor` automatically applies compatible saved `TunedProfile` plans when live VRAM/RAM headroom permits, safely falls back to `solver.rs` when VRAM is tighter, and auto-disables profiles if `WddmGuard` detects spillover (`vram_check` or `speed_drop`).
+  - Added `GET /admin/profiles`, `POST /admin/profiles/reset`, `models[].tuned` / `tuned_summary`, and `launch_plan.tuned_applied` / `tuned_profile_id` / `tuned_speedup_pct` (protected by existing `auth_middleware` and fail-closed `admin_localhost_only`).
+  - Updated embedded `dashboard.html` with `TUNED` badge, measured speed summary, profile reset button, and `Tuned Profile Applied` banner.
+- **Tests (`tests/stage7_benchmark.rs`, `tests/stage8_tuner.rs`)**: added integration tests covering CPU-only fallback, medians/cold-mmap ramp vs background load warning, OOM classification, mock SSE benchmarking/cancellation, `ProfileStore`, `SearchSpace` Phase 2 slot reservation, `AutoTuner` goal selection/OOM pruning/cancellation, `Supervisor` auto-apply/fallback/spillover-disable, and Admin API auth.
+
+### Русский (v0.6.0)
+
+#### Добавлено
+- **Расширенный `HardwareProfile` (`src/vram.rs`, `src/host.rs`, `src/hardware.rs`, `src/doctor.rs`)**: сбор CUDA Compute Capability (`cuda_compute_capability()`), `vendor`, `used_bytes`, определение модели CPU (реестр Windows через `windows-sys` / Linux `/proc/cpuinfo`), базовой частоты и ISA-флагов (`AVX2`, `FMA`, `AVX512F`), стабильный `HardwareFingerprint` и мягкий фолбэк в CPU-профиль при отсутствии NVML/NVIDIA GPU; всё отображается в `doctor` (текст и `--json`).
+- **Эмпирический `Benchmark Engine` и CLI `bench` (`src/benchmark/`, `src/main.rs`)**: детерминированный промпт + `cache_prompt: false` + `nonce`, точный замер TTFT по `delta.content` / `delta.reasoning_content`, переиспользование `SseTimingsInspector` (`prompt_n`), фоновый поллер через `spawn_blocking`, классификация OOM, гарантированная очистка `llama-server`. Увеличен прогрев для MoE/`mmap` (`>= 128` prompt, `48` gen tokens), а чистый холодный→тёплый `mmap`-разгон на 2 прогонах без чужих GPU-процессов помечается отдельным полем `cold_mmap_warmup_detected` без штрафа `* 0.97`.
+- **Pure-Rust `Profile Store` (`src/storage/`)**: версионированный JSON (`vram_profiles.json`, `schema_version = 1`, без `rusqlite`/C-зависимостей), безопасный read-only фолбэк для будущих версий схемы, `migrate_v0_to_v1`, строгий `ProfileKey`, кольцевой буфер `benchmark_history` (500 записей), атомарная запись с retry `PermissionDenied` в `tokio::task::spawn_blocking`.
+- **Координатный 2-фазный `Auto-Tuner` и CLI `optimize` / `profiles` (`src/tuner/`, `src/main.rs`)**: единый `TuningConfig` для Dense и MoE, бюджеты `quick`/`deep`, цели `balanced`/`max-decode`/`max-prefill`, резервирование минимум 2 слотов под Фазу 2 при `max_trials >= 4`, предпроверка VRAM/RAM, раннее отсечение по OOM/WDDM watermark, сохранение истории при отмене, `--dry-plan`, `profiles list|clear`.
+- **Автоприменение в `serve`, Admin API и Web UI**: секция `[tuner]` в конфиге, автоприменение совместимых профилей в `Supervisor` (с безопасным откатом на `solver.rs` при нехватке живой VRAM и автоотключением при WDDM spillover), маршруты `GET /admin/profiles` и `POST /admin/profiles/reset` под `auth_middleware` + fail-closed `admin_localhost_only`, бейдж `TUNED`, кнопка сброса профиля и плашка `Tuned Profile Applied` в `dashboard.html`.
+- **Тесты (`tests/stage7_benchmark.rs`, `tests/stage8_tuner.rs`)**: покрытие фолбэка без NVML, медиан/cold-mmap/warning, OOM, SSE/cancel, `ProfileStore`, резервирования Фазы 2, `AutoTuner`, автоприменения/отката/автоотключения и авторизации Admin API.
+
 ## [0.5.0] - 2026-12-24
 
 ### Added

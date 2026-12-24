@@ -9,9 +9,10 @@ pub use autoyield::{
 };
 pub use gamelock::{GameLockMode, GameLockState, GameLockStatus, LockBlockInfo};
 pub use process::{
-    ActiveModelState, AdminHostStatus, AdminModelInfo, AdminPresetItem, AdminSecurityStatus,
-    AdminStatus, AdminTelemetry, BackendLaunchSpec, BackendRunner, CalibrationResetReport,
-    LlamaServerRunner, ManualLockReport, ModelLease, ModelMetadataLoader, PresetSetReport,
-    RunningBackend, RuntimePhase, Supervisor, SupervisorError, SupervisorOptions, UnloadReport,
+    pick_free_local_port, ActiveModelState, AdminHostStatus, AdminModelInfo, AdminPresetItem,
+    AdminProfileItem, AdminSecurityStatus, AdminStatus, AdminTelemetry, AdminTunedSummary,
+    BackendLaunchSpec, BackendRunner, CalibrationResetReport, LlamaServerRunner, ManualLockReport,
+    ModelLease, ModelMetadataLoader, PresetSetReport, ProfileResetReport, RunningBackend,
+    RuntimePhase, Supervisor, SupervisorError, SupervisorOptions, UnloadReport,
 };
 pub use wddm::{check_spillover, CalibrationStore, SpilloverReport, TimingsSample};

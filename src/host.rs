@@ -1,18 +1,25 @@
-//! Host system telemetry (physical/available RAM and CPU core counts).
+//! Host system telemetry (physical/available RAM, CPU topology, model, frequency, and ISA).
 //!
-//! Uses only OS-native APIs (`GlobalMemoryStatusEx` and `GetLogicalProcessorInformationEx`
-//! on Windows; `/proc/meminfo` and sysfs topology on Unix) with zero extra DLL dependencies.
+//! Uses only OS-native APIs (`GlobalMemoryStatusEx`, `GetLogicalProcessorInformationEx`, and
+//! `RegQueryValueExW` on Windows; `/proc/meminfo`, `/proc/cpuinfo`, and sysfs topology on Unix)
+//! with zero extra DLL dependencies and no subprocess spawning.
 
 use serde::Serialize;
 
 pub const MIB: u64 = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HostInfo {
     pub total_ram_bytes: u64,
     pub available_ram_bytes: u64,
     pub physical_cores: u32,
     pub logical_cores: u32,
+    /// Detected CPU model string (Windows registry `ProcessorNameString` / Linux `/proc/cpuinfo`).
+    pub cpu_model: Option<String>,
+    /// Detected base CPU clock in MHz, when exposed by the OS.
+    pub base_freq_mhz: Option<u32>,
+    /// Runtime-detected x86/x86_64 SIMD instruction sets (`AVX2`, `FMA`, `AVX512F`).
+    pub isa_features: Vec<String>,
 }
 
 pub trait HostTelemetry: Send + Sync {
@@ -30,16 +37,21 @@ impl HostTelemetry for RealHostTelemetry {
             .max(1);
         let physical_cores = detect_physical_cores(logical_cores);
         let (total_ram_bytes, available_ram_bytes) = detect_ram_bytes();
+        let (cpu_model, base_freq_mhz) = detect_cpu_identity();
+        let isa_features = detect_isa_features();
         HostInfo {
             total_ram_bytes,
             available_ram_bytes,
             physical_cores,
             logical_cores,
+            cpu_model,
+            base_freq_mhz,
+            isa_features,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct MockHostTelemetry {
     info: HostInfo,
 }
@@ -52,15 +64,47 @@ impl MockHostTelemetry {
                 available_ram_bytes: available_mb.saturating_mul(MIB),
                 physical_cores: physical_cores.max(1),
                 logical_cores: logical_cores.max(1),
+                cpu_model: None,
+                base_freq_mhz: None,
+                isa_features: Vec::new(),
             },
         }
+    }
+
+    pub fn with_cpu_details(
+        mut self,
+        cpu_model: Option<String>,
+        base_freq_mhz: Option<u32>,
+        isa_features: Vec<String>,
+    ) -> Self {
+        self.info.cpu_model = cpu_model;
+        self.info.base_freq_mhz = base_freq_mhz;
+        self.info.isa_features = isa_features;
+        self
     }
 }
 
 impl HostTelemetry for MockHostTelemetry {
     fn query_host(&self) -> HostInfo {
-        self.info
+        self.info.clone()
     }
+}
+
+fn detect_isa_features() -> Vec<String> {
+    let mut features = Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            features.push("AVX2".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            features.push("FMA".to_string());
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            features.push("AVX512F".to_string());
+        }
+    }
+    features
 }
 
 #[cfg(windows)]
@@ -185,6 +229,137 @@ fn detect_physical_cores(logical_fallback: u32) -> u32 {
     }
 }
 
+#[cfg(windows)]
+fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+        REG_DWORD, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0"
+        .encode_utf16()
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: read-only registry open on well-known HKLM CPU key.
+    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if status != 0 || hkey.is_null() {
+        return (None, None);
+    }
+
+    // Read ProcessorNameString (REG_SZ).
+    let name_val: Vec<u16> = "ProcessorNameString\0".encode_utf16().collect();
+    let mut value_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    let mut cpu_model = None;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_val.as_ptr(),
+            std::ptr::null(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if q1 == 0 && value_type == REG_SZ && byte_len > 0 && byte_len <= 4096 {
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        let q2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_val.as_ptr(),
+                std::ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if q2 == 0 && value_type == REG_SZ {
+            let u16_len = (actual_len as usize) / 2;
+            let slice = &buf[..u16_len.min(buf.len())];
+            let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let trimmed = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+            if !trimmed.is_empty() {
+                cpu_model = Some(trimmed);
+            }
+        }
+    }
+
+    // Read ~MHz (REG_DWORD).
+    let mhz_val: Vec<u16> = "~MHz\0".encode_utf16().collect();
+    let mut mhz_type: u32 = 0;
+    let mut mhz_raw: u32 = 0;
+    let mut mhz_len: u32 = std::mem::size_of::<u32>() as u32;
+    let q_mhz = unsafe {
+        RegQueryValueExW(
+            hkey,
+            mhz_val.as_ptr(),
+            std::ptr::null(),
+            &mut mhz_type,
+            (&mut mhz_raw as *mut u32).cast::<u8>(),
+            &mut mhz_len,
+        )
+    };
+    let base_freq_mhz = if q_mhz == 0 && mhz_type == REG_DWORD && mhz_raw > 0 {
+        Some(mhz_raw)
+    } else {
+        None
+    };
+
+    // SAFETY: closes the opened registry handle unconditionally.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    (cpu_model, base_freq_mhz)
+}
+
+#[cfg(unix)]
+fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
+    let mut cpu_model = None;
+    let mut base_freq_mhz = None;
+
+    if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
+        for line in content.lines() {
+            if cpu_model.is_none() {
+                if let Some(rest) = line.strip_prefix("model name") {
+                    if let Some((_, val)) = rest.split_once(':') {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            cpu_model = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            if base_freq_mhz.is_none() {
+                if let Some(rest) = line.strip_prefix("cpu MHz") {
+                    if let Some((_, val)) = rest.split_once(':') {
+                        if let Ok(mhz) = val.trim().parse::<f64>() {
+                            if mhz.is_finite() && mhz > 0.0 {
+                                base_freq_mhz = Some(mhz.round() as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            if cpu_model.is_some() && base_freq_mhz.is_some() {
+                break;
+            }
+        }
+    }
+
+    if base_freq_mhz.is_none() {
+        if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency") {
+            if let Ok(khz) = raw.trim().parse::<u64>() {
+                if khz > 0 {
+                    base_freq_mhz = Some((khz / 1000) as u32);
+                }
+            }
+        }
+    }
+
+    (cpu_model, base_freq_mhz)
+}
+
 #[cfg(not(any(windows, unix)))]
 fn detect_ram_bytes() -> (u64, u64) {
     (0, 0)
@@ -193,6 +368,11 @@ fn detect_ram_bytes() -> (u64, u64) {
 #[cfg(not(any(windows, unix)))]
 fn detect_physical_cores(logical_fallback: u32) -> u32 {
     (logical_fallback / 2).max(1)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn detect_cpu_identity() -> (Option<String>, Option<u32>) {
+    (None, None)
 }
 
 #[cfg(test)]
