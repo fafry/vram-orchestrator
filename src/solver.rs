@@ -1328,13 +1328,24 @@ pub fn solve_with_options(
         "quantized KV cache requires -fa on"
     );
 
+    // In PartialLayers, llama.cpp counts the GPU-resident output layer (`output.weight`)
+    // toward `-ngl`, while `plan.ngl` and `OffloadStrategy::PartialLayers::gpu_layers`
+    // continue reporting the number of offloaded transformer blocks (`fit_ngl`).
+    let cli_ngl = match plan.strategy {
+        OffloadStrategy::PartialLayers { gpu_layers, .. } if gpu_layers > 0 => {
+            gpu_layers.saturating_add(1)
+        }
+        OffloadStrategy::PartialLayers { .. } => 0,
+        _ => plan.ngl,
+    };
+
     let mut args = vec![
         "-m".to_string(),
         model.path.to_string_lossy().into_owned(),
         "-c".to_string(),
         plan.ctx_size.to_string(),
         "-ngl".to_string(),
-        plan.ngl.to_string(),
+        cli_ngl.to_string(),
         "-fa".to_string(),
         final_fa.as_cli_value().to_string(),
         "-ctk".to_string(),
@@ -2320,5 +2331,45 @@ mod tests {
             if gpu_moe_layers > 0 && gpu_moe_layers < 16
         ));
         assert!(res.memory.headroom_after_load_bytes >= 0);
+    }
+
+    #[test]
+    fn partial_layers_cli_ngl_adds_output_layer_offset_when_nonzero() {
+        let m = make_llama_8b();
+        let cfg = SolverConfig {
+            target_context: 4096,
+            min_context: 4096,
+            strict_gpu: false,
+            safety_margin_mb: 256,
+            cuda_overhead_mb: 256,
+            ..Default::default()
+        };
+
+        // Case 1: fit_ngl > 0 -> report/plan keep fit_ngl, CLI flag emits fit_ngl + 1.
+        let vram_partial = MockVramProvider::from_mb("RTX 2060", 6144, 3000)
+            .query_gpu(0)
+            .unwrap();
+        let res_partial = solve(&m, None, &vram_partial, &cfg);
+        assert!(matches!(
+            res_partial.strategy,
+            OffloadStrategy::PartialLayers { gpu_layers, total_layers: 32 } if gpu_layers == res_partial.ngl && gpu_layers > 0
+        ));
+        let expected_cli_ngl = (res_partial.ngl + 1).to_string();
+        assert_eq!(arg_value(&res_partial.args, "-ngl"), Some(expected_cli_ngl.as_str()));
+
+        // Case 2: fit_ngl == 0 -> report/plan and CLI flag both remain 0.
+        let vram_tiny = MockVramProvider::from_mb("Tiny GPU", 1024, 512)
+            .query_gpu(0)
+            .unwrap();
+        let res_zero = solve(&m, None, &vram_tiny, &cfg);
+        assert_eq!(
+            res_zero.strategy,
+            OffloadStrategy::PartialLayers {
+                gpu_layers: 0,
+                total_layers: 32,
+            }
+        );
+        assert_eq!(res_zero.ngl, 0);
+        assert_eq!(arg_value(&res_zero.args, "-ngl"), Some("0"));
     }
 }

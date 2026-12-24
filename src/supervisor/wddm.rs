@@ -212,22 +212,23 @@ impl CalibrationStore {
         (removed_overrides, removed_baselines)
     }
 
-    /// Atomically persists calibration JSON via a temporary file + rename.
-    /// Retries `PermissionDenied` up to 3 attempts (50 ms pause) for transient Windows AV/indexer locks.
-    /// Errors are logged only.
-    pub fn save_atomic(&self, path: Option<&Path>) {
-        let Some(p) = path else {
-            return;
-        };
-        let tmp = p.with_extension("json.tmp");
-        let serialized = match serde_json::to_string_pretty(self) {
-            Ok(s) => s,
+    /// Serializes calibration state to pretty JSON for disk persistence.
+    pub fn serialize_pretty(&self, path: &Path) -> Option<String> {
+        match serde_json::to_string_pretty(self) {
+            Ok(s) => Some(s),
             Err(e) => {
-                warn!(path = %p.display(), error = %e, "failed to serialize VRAM calibration");
-                return;
+                warn!(path = %path.display(), error = %e, "failed to serialize VRAM calibration");
+                None
             }
-        };
-        if let Some(parent) = p.parent() {
+        }
+    }
+
+    /// Writes already-serialized calibration JSON atomically via a temporary file + rename.
+    /// Retries `PermissionDenied` up to 3 attempts (50 ms pause) for transient Windows AV/indexer locks.
+    /// Call from a blocking thread (`tokio::task::spawn_blocking`) or synchronous unit tests.
+    pub fn write_serialized_atomic(path: &Path, serialized: &str) {
+        let tmp = path.with_extension("json.tmp");
+        if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
                     warn!(dir = %parent.display(), error = %e, "failed to create calibration directory");
@@ -241,7 +242,7 @@ impl CalibrationStore {
         }
         let mut last_err = None;
         for attempt in 0..3 {
-            match std::fs::rename(&tmp, p) {
+            match std::fs::rename(&tmp, path) {
                 Ok(()) => {
                     last_err = None;
                     break;
@@ -249,7 +250,7 @@ impl CalibrationStore {
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 2 => {
                     warn!(
                         tmp = %tmp.display(),
-                        dst = %p.display(),
+                        dst = %path.display(),
                         attempt = attempt + 1,
                         error = %e,
                         "calibration rename hit PermissionDenied; retrying after 50ms"
@@ -264,9 +265,35 @@ impl CalibrationStore {
             }
         }
         if let Some(e) = last_err {
-            warn!(tmp = %tmp.display(), dst = %p.display(), error = %e, "failed to atomically rename calibration file");
+            warn!(tmp = %tmp.display(), dst = %path.display(), error = %e, "failed to atomically rename calibration file");
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+
+    /// Atomically persists calibration JSON synchronously (for unit tests and blocking threads).
+    /// Errors are logged only.
+    pub fn save_atomic(&self, path: Option<&Path>) {
+        let Some(p) = path else {
+            return;
+        };
+        if let Some(serialized) = self.serialize_pretty(p) {
+            Self::write_serialized_atomic(p, &serialized);
+        }
+    }
+
+    /// Atomically persists calibration JSON without blocking Tokio worker threads.
+    pub async fn save_async(&self, path: Option<&Path>) {
+        let Some(p) = path else {
+            return;
+        };
+        let Some(serialized) = self.serialize_pretty(p) else {
+            return;
+        };
+        let path_buf = p.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::write_serialized_atomic(&path_buf, &serialized);
+        })
+        .await;
     }
 }
 
@@ -414,5 +441,29 @@ mod tests {
 
         // Further clean runs at 0 are no-ops.
         assert_eq!(store.record_clean_run("qwen4exp", &cfg), (false, None));
+    }
+
+    #[tokio::test]
+    async fn save_async_persists_atomically_via_blocking_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("vram_calibration.json");
+        let tmp = file.with_extension("json.tmp");
+        let cfg = WddmGuardConfig {
+            calibration_step_mb: 256,
+            max_extra_reserve_mb: 1024,
+            calibration_file: Some(file.clone()),
+            ..Default::default()
+        };
+
+        let mut store = CalibrationStore::default();
+        store.bump("qwen4exp", &cfg);
+        store.update_baseline("qwen4", 55.5);
+        store.save_async(Some(&file)).await;
+
+        assert!(file.exists());
+        assert!(!tmp.exists());
+        let reloaded = CalibrationStore::load(Some(&file));
+        assert_eq!(reloaded.extra_reserve_mb("qwen4exp"), 256);
+        assert!((reloaded.baseline_gen_tok_s("qwen4").unwrap() - 55.5).abs() < 1e-6);
     }
 }

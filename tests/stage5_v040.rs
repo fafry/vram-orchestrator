@@ -218,6 +218,12 @@ fn make_supervisor(
     (sup, runner, tmp)
 }
 
+fn with_loopback(mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+    req
+}
+
 async fn read_json(resp: axum::response::Response) -> (StatusCode, Value) {
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
@@ -327,12 +333,12 @@ async fn auth_middleware_enforces_keys_public_health_and_admin_localhost_only() 
     // 4. /admin/status rejects v1 api_key when separate admin_api_key is configured.
     let (st, body) = read_json(
         app.clone()
-            .oneshot(
+            .oneshot(with_loopback(
                 Request::get("/admin/status")
                     .header("Authorization", "Bearer v1-secret")
                     .body(Body::empty())
                     .unwrap(),
-            )
+            ))
             .await
             .unwrap(),
     )
@@ -363,6 +369,25 @@ async fn auth_middleware_enforces_keys_public_health_and_admin_localhost_only() 
         .extensions_mut()
         .insert(ConnectInfo("192.168.1.42:54321".parse::<SocketAddr>().unwrap()));
     let (st, body) = read_json(app.oneshot(req_remote).await.unwrap()).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["type"], "permission_error");
+}
+
+#[tokio::test]
+async fn admin_localhost_only_fails_closed_without_connect_info() {
+    let server_cfg = ServerConfig {
+        admin_localhost_only: true,
+        ..Default::default()
+    };
+    let (sup, _runner, _tmp) = make_supervisor(server_cfg, vec![], None, false);
+    let app = build_router(ProxyState::new(sup).unwrap());
+
+    let (st, body) = read_json(
+        app.oneshot(Request::get("/admin/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["type"], "permission_error");
 }
@@ -453,7 +478,9 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
     // GET /admin/status shows default preset, 3 built-ins + default, and mmproj metadata.
     let (st, status) = read_json(
         app.clone()
-            .oneshot(Request::get("/admin/status").body(Body::empty()).unwrap())
+            .oneshot(with_loopback(
+                Request::get("/admin/status").body(Body::empty()).unwrap(),
+            ))
             .await
             .unwrap(),
     )
@@ -468,12 +495,12 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
     // POST /admin/preset unknown -> 400 Bad Request.
     let (st, body) = read_json(
         app.clone()
-            .oneshot(
+            .oneshot(with_loopback(
                 Request::post("/admin/preset")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"preset":"does_not_exist"}"#))
                     .unwrap(),
-            )
+            ))
             .await
             .unwrap(),
     )
@@ -484,12 +511,12 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
     // POST /admin/preset long_ctx with unload_active=true unloads active model and switches preset.
     let (st, body) = read_json(
         app.clone()
-            .oneshot(
+            .oneshot(with_loopback(
                 Request::post("/admin/preset")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"preset":"long_ctx","unload_active":true}"#))
                     .unwrap(),
-            )
+            ))
             .await
             .unwrap(),
     )
@@ -512,11 +539,59 @@ async fn presets_switch_unload_apply_to_next_launch_and_reject_unknown_id() {
 
     // Reset via query ?preset=default.
     let (st, body) = read_json(
-        app.oneshot(
+        app.oneshot(with_loopback(
             Request::post("/admin/preset?preset=default")
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["active_preset"], "default");
+}
+
+#[tokio::test]
+async fn preset_switching_is_case_insensitive_via_supervisor_and_http() {
+    let presets = vec![PresetProfile {
+        id: "Gaming".into(),
+        label: "Gaming (8k)".into(),
+        desired_ctx: Some(8192),
+        kv_cache_preferences: Some(vec![KvCacheType::Q8_0]),
+        moe_strategy: None,
+    }];
+    let (sup, _runner, _tmp) = make_supervisor(ServerConfig::default(), presets, None, false);
+    let app = build_router(ProxyState::new(Arc::clone(&sup)).unwrap());
+
+    let rep = sup
+        .set_preset(Some("  GAMING ".into()), false)
+        .await
+        .unwrap();
+    assert_eq!(rep.active_preset, "gaming");
+    assert_eq!(sup.active_preset_id(), "gaming");
+
+    let (st, body) = read_json(
+        app.clone()
+            .oneshot(with_loopback(
+                Request::post("/admin/preset")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"GaMiNg","unload_active":false}"#))
+                    .unwrap(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["active_preset"], "gaming");
+
+    let (st, body) = read_json(
+        app.oneshot(with_loopback(
+            Request::post("/admin/preset?preset=DeFaUlT")
+                .body(Body::empty())
+                .unwrap(),
+        ))
         .await
         .unwrap(),
     )

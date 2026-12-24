@@ -2,6 +2,22 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.4.1] - 2026-12-24
+
+### Fixed
+- **`PartialLayers` `-ngl` output layer offset (`src/solver.rs`)**: kept `output.weight` (`output_bytes`) in the mandatory `fixed_non_layer` GPU budget and preserved `gpu_layers: fit_ngl` / `plan.ngl` for reports, while emitting `-ngl <fit_ngl + 1>` when `fit_ngl > 0` (`0` when `fit_ngl == 0`) to match `llama.cpp` counting the GPU-resident output layer in `-ngl`. Added unit test coverage for both `fit_ngl > 0` and `fit_ngl == 0`.
+- **Fail-closed `admin_localhost_only` without `ConnectInfo` (`src/proxy/routes.rs`, `tests/stage5_v040.rs`)**: rejected `/admin/*` requests with `403 Forbidden` (`type: "permission_error"`) when `admin_localhost_only = true` and `ConnectInfo<SocketAddr>` is absent from request extensions. Updated direct `oneshot` admin tests to attach loopback `ConnectInfo` and added a regression test.
+- **Preset ID case normalization (`src/config.rs`, `src/supervisor/process.rs`, `tests/stage5_v040.rs`)**: normalized `[[presets]]` IDs via `trim().to_ascii_lowercase()` during validation (rejecting case-variant duplicates such as `"Gaming"` / `"gaming"`), in `resolved_presets()`, and on preset lookup/switching in `set_preset` / `POST /admin/preset`. Added unit and integration tests.
+- **Non-blocking WDDM calibration persistence (`src/supervisor/wddm.rs`, `src/supervisor/process.rs`)**: moved temp-file write and `PermissionDenied` retry `rename` (with `50ms` sleep) off Tokio async workers into `tokio::task::spawn_blocking` using snapshot serialization under a short lock and sequence-guarded serialized writes, while keeping synchronous `save_atomic()` for unit tests and adding `save_async()`.
+
+### Русский (v0.4.1)
+
+#### Исправлено
+- **Учёт выходного слоя в `-ngl` для `PartialLayers` (`src/solver.rs`)**: вес `output.weight` (`output_bytes`) подтверждён в обязательном GPU-бюджете `fixed_non_layer` до цикла `fit_ngl`; в отчёте/плане сохраняется `gpu_layers: fit_ngl`, а во флаг `-ngl` передаётся `fit_ngl + 1` при `fit_ngl > 0` (`0` при `fit_ngl == 0`), как требует `llama.cpp`. Добавлен unit-тест для обоих случаев.
+- **Fail-closed проверка `admin_localhost_only` без `ConnectInfo` (`src/proxy/routes.rs`, `tests/stage5_v040.rs`)**: при отсутствии `ConnectInfo<SocketAddr>` в extensions и `admin_localhost_only = true` запросы на `/admin/*` теперь отклоняются с `403 Forbidden` (`type: "permission_error"`). Существующие `oneshot`-тесты обновлены loopback `ConnectInfo`, добавлен отдельный регрессионный тест.
+- **Нормализация регистра ID пресетов (`src/config.rs`, `src/supervisor/process.rs`, `tests/stage5_v040.rs`)**: нормализация `trim().to_ascii_lowercase()` добавлена при валидации `[[presets]]` (отклонение дубликатов вроде `"Gaming"` / `"gaming"`), в `resolved_presets()` и при переключении через `set_preset` / `POST /admin/preset`. Добавлены unit- и интеграционные тесты.
+- **Неблокирующее сохранение калибровки WDDM (`src/supervisor/wddm.rs`, `src/supervisor/process.rs`)**: синхронные `std::fs::*` и `std::thread::sleep(50ms)` убраны с воркеров Tokio — снапшот сериализуется под коротким локом, а атомарная запись во временный файл с retry `rename` выполняется в `tokio::task::spawn_blocking` (с защитой от гонок и устаревших перезаписей). Синхронный `save_atomic()` сохранён для unit-тестов, добавлен `save_async()`.
+
 ## [0.4.0] - 2026-12-24
 
 ### Added

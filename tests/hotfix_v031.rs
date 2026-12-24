@@ -359,7 +359,11 @@ async fn setup_hotfix(start_delay: Duration, wddm_cfg: Option<WddmGuardConfig>) 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
 
     HotfixHarness {
@@ -635,7 +639,11 @@ async fn calibration_reset_endpoint_clears_single_model_and_all() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
 
     // Reset only model-a (should clear arch_a override & model-a baseline, keep model-b/arch_b).

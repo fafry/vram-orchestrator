@@ -1111,6 +1111,9 @@ pub struct Supervisor {
     active: RwLock<Option<Arc<ActiveModelEntry>>>,
     runtime: StdRwLock<RuntimeSnapshot>,
     calibration: StdMutex<CalibrationStore>,
+    calibration_io_lock: Arc<StdMutex<()>>,
+    calibration_save_seq: AtomicU64,
+    calibration_written_seq: Arc<AtomicU64>,
     load_cancel_tx: StdMutex<Option<watch::Sender<bool>>>,
     shutting_down: AtomicBool,
     yield_notify: Arc<Notify>,
@@ -1199,6 +1202,9 @@ impl Supervisor {
                 active_preset: None,
             }),
             calibration: StdMutex::new(calibration),
+            calibration_io_lock: Arc::new(StdMutex::new(())),
+            calibration_save_seq: AtomicU64::new(0),
+            calibration_written_seq: Arc::new(AtomicU64::new(0)),
             load_cancel_tx: StdMutex::new(None),
             shutting_down: AtomicBool::new(false),
             yield_notify: Arc::new(Notify::new()),
@@ -1252,7 +1258,8 @@ impl Supervisor {
         id: Option<String>,
         unload_active: bool,
     ) -> Result<PresetSetReport, SupervisorError> {
-        let normalized = match id.as_deref().map(str::trim) {
+        let normalized_input = id.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let normalized = match normalized_input.as_deref() {
             None | Some("") | Some("default") => None,
             Some(pid) => {
                 if !self.presets.iter().any(|p| p.id == pid) {
@@ -1329,6 +1336,42 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    /// Serializes a calibration snapshot while the caller already holds `self.calibration` lock.
+    fn snapshot_calibration_save(&self, store: &CalibrationStore) -> Option<(PathBuf, String, u64)> {
+        let path = self.config.wddm_guard.calibration_file.as_deref()?;
+        let serialized = store.serialize_pretty(path)?;
+        let seq = self.calibration_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Some((path.to_path_buf(), serialized, seq))
+    }
+
+    fn spawn_calibration_write(&self, snap: (PathBuf, String, u64)) -> Option<JoinHandle<()>> {
+        let (path, serialized, seq) = snap;
+        let io_lock = Arc::clone(&self.calibration_io_lock);
+        let written_seq = Arc::clone(&self.calibration_written_seq);
+        let write_fn = move || {
+            let _guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if seq <= written_seq.load(Ordering::Acquire) {
+                return;
+            }
+            CalibrationStore::write_serialized_atomic(&path, &serialized);
+            written_seq.store(seq, Ordering::Release);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            Some(handle.spawn_blocking(write_fn))
+        } else {
+            write_fn();
+            None
+        }
+    }
+
+    async fn persist_calibration_async(&self, snap: Option<(PathBuf, String, u64)>) {
+        if let Some(s) = snap {
+            if let Some(jh) = self.spawn_calibration_write(s) {
+                let _ = jh.await;
+            }
+        }
+    }
+
     /// Returns a snapshot of the currently active model and request count (never blocks on `switch_lock`).
     pub async fn active_state(&self) -> Option<ActiveModelState> {
         let entry = self
@@ -1359,19 +1402,19 @@ impl Supervisor {
 
     /// Resets WDDM calibration overrides, clean-run counters, and baseline speeds.
     /// When `model_id` is `Some(id)`, removes entries for `id` (and its architecture key if known).
-    pub fn reset_calibration(&self, model_id: Option<&str>) -> CalibrationResetReport {
-        let cfg = &self.config.wddm_guard;
+    pub async fn reset_calibration(&self, model_id: Option<&str>) -> CalibrationResetReport {
         match model_id {
             None => {
-                let (ov_count, base_count) = self
+                let (ov_count, base_count, save_snap) = self
                     .calibration
                     .lock()
                     .map(|mut store| {
                         let counts = store.reset_all();
-                        store.save_atomic(cfg.calibration_file.as_deref());
-                        counts
+                        let snap = self.snapshot_calibration_save(&store);
+                        (counts.0, counts.1, snap)
                     })
-                    .unwrap_or((0, 0));
+                    .unwrap_or((0, 0, None));
+                self.persist_calibration_async(save_snap).await;
                 if let Ok(mut rt) = self.runtime.write() {
                     rt.telemetry.baseline_gen_tok_s = None;
                     rt.telemetry.speed_drop_streak = 0;
@@ -1410,15 +1453,16 @@ impl Supervisor {
                         .and_then(|p| self.metadata_loader.load(&p.path).ok())
                         .map(|m| m.architecture)
                 });
-                let (removed_overrides_keys, removed_baseline_keys) = self
+                let (removed_overrides_keys, removed_baseline_keys, save_snap) = self
                     .calibration
                     .lock()
                     .map(|mut store| {
                         let removed = store.reset_key(id, arch_key.as_deref());
-                        store.save_atomic(cfg.calibration_file.as_deref());
-                        removed
+                        let snap = self.snapshot_calibration_save(&store);
+                        (removed.0, removed.1, snap)
                     })
                     .unwrap_or_default();
+                self.persist_calibration_async(save_snap).await;
                 if let Ok(mut rt) = self.runtime.write() {
                     if rt
                         .active_entry
@@ -1447,7 +1491,7 @@ impl Supervisor {
         }
     }
 
-    fn record_clean_run_for_entry(&self, entry: &ActiveModelEntry) {
+    async fn record_clean_run_for_entry(&self, entry: &ActiveModelEntry) {
         if !self.config.wddm_guard.enabled {
             return;
         }
@@ -1460,18 +1504,25 @@ impl Supervisor {
         let cfg = &self.config.wddm_guard;
         let outcome = self.calibration.lock().ok().map(|mut store| {
             let res = store.record_clean_run(&entry.architecture, cfg);
-            if res.0 {
-                store.save_atomic(cfg.calibration_file.as_deref());
-            }
-            res
+            let snap = if res.0 {
+                self.snapshot_calibration_save(&store)
+            } else {
+                None
+            };
+            (res, snap)
         });
-        if let Some((true, Some(new_extra))) = outcome {
-            info!(
-                model = %entry.model_id,
-                arch = %entry.architecture,
-                new_extra_reserve_mb = new_extra,
-                "WDDM calibration reserve decayed after clean sessions"
-            );
+        if let Some(((changed, decayed_to), snap)) = outcome {
+            if changed {
+                self.persist_calibration_async(snap).await;
+            }
+            if let Some(new_extra) = decayed_to {
+                info!(
+                    model = %entry.model_id,
+                    arch = %entry.architecture,
+                    new_extra_reserve_mb = new_extra,
+                    "WDDM calibration reserve decayed after clean sessions"
+                );
+            }
         }
     }
 
@@ -1545,7 +1596,28 @@ impl Supervisor {
     }
 
     /// Records inference timings from `llama-server` and runs WDDM Guard 2.0 speed-drop detection.
+    /// Any disk persistence is offloaded to `tokio::task::spawn_blocking` (safe to call from `Drop`).
     pub fn record_timings(&self, model_id: &str, sample: TimingsSample) {
+        for snap in self.apply_timings(model_id, sample) {
+            let _ = self.spawn_calibration_write(snap);
+        }
+    }
+
+    /// Async variant of [`Self::record_timings`] that awaits background disk persistence
+    /// on `tokio::task::spawn_blocking` without stalling async worker threads.
+    pub async fn record_timings_async(&self, model_id: &str, sample: TimingsSample) {
+        let snaps = self.apply_timings(model_id, sample);
+        if let Some(last) = snaps.into_iter().last() {
+            self.persist_calibration_async(Some(last)).await;
+        }
+    }
+
+    fn apply_timings(
+        &self,
+        model_id: &str,
+        sample: TimingsSample,
+    ) -> Vec<(PathBuf, String, u64)> {
+        let mut pending_saves = Vec::new();
         let prompt_tps = sample
             .prompt_per_second
             .filter(|v| v.is_finite() && *v > 0.0);
@@ -1599,7 +1671,9 @@ impl Supervisor {
                     if !already_spillover {
                         if let Ok(mut store) = self.calibration.lock() {
                             let next = store.update_baseline(model_id, tps);
-                            store.save_atomic(cfg.calibration_file.as_deref());
+                            if let Some(snap) = self.snapshot_calibration_save(&store) {
+                                pending_saves.push(snap);
+                            }
                             updated_baseline = Some(next);
                         }
                     }
@@ -1641,7 +1715,9 @@ impl Supervisor {
                     .ok()
                     .map(|mut store| {
                         let next = store.bump(&arch_key, cfg);
-                        store.save_atomic(cfg.calibration_file.as_deref());
+                        if let Some(snap) = self.snapshot_calibration_save(&store) {
+                            pending_saves.push(snap);
+                        }
                         next
                     })
                     .unwrap_or(0);
@@ -1657,6 +1733,7 @@ impl Supervisor {
                 );
             }
         }
+        pending_saves
     }
 
     /// Background preload helper used by `server.preload_model`.
@@ -2044,7 +2121,7 @@ impl Supervisor {
                 let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&old));
                 info!(model = %old.model_id, "unloading previous model before switch");
                 stop_entry(&old).await;
-                self.record_clean_run_for_entry(&old);
+                self.record_clean_run_for_entry(&old).await;
             }
 
             if let Some(expected_free) = expected_free_after_stop {
@@ -2204,7 +2281,7 @@ impl Supervisor {
         });
 
         // 5. Post-start WDDM spillover check & reserve auto-calibration.
-        self.check_and_calibrate_wddm(&entry);
+        self.check_and_calibrate_wddm(&entry).await;
 
         let lease = self.create_lease(&entry);
         {
@@ -2218,7 +2295,7 @@ impl Supervisor {
 
     /// Runs the WDDM spillover detector against current NVML `free_bytes` and updates
     /// persistent reserve calibration if spillover or reserve overrun is detected.
-    fn check_and_calibrate_wddm(&self, entry: &Arc<ActiveModelEntry>) {
+    async fn check_and_calibrate_wddm(&self, entry: &Arc<ActiveModelEntry>) {
         if !self.config.wddm_guard.enabled {
             return;
         }
@@ -2249,13 +2326,14 @@ impl Supervisor {
                 }
             }
             if !already_bumped {
-                let new_extra = if let Ok(mut store) = self.calibration.lock() {
+                let (new_extra, save_snap) = if let Ok(mut store) = self.calibration.lock() {
                     let next = store.bump(&entry.architecture, &self.config.wddm_guard);
-                    store.save_atomic(self.config.wddm_guard.calibration_file.as_deref());
-                    next
+                    let snap = self.snapshot_calibration_save(&store);
+                    (next, snap)
                 } else {
-                    0
+                    (0, None)
                 };
+                self.persist_calibration_async(save_snap).await;
                 warn!(
                     model = %entry.model_id,
                     arch = %entry.architecture,
@@ -2338,7 +2416,7 @@ impl Supervisor {
             let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&entry));
             info!(model = %entry.model_id, "Auto-Yield unloading model");
             stop_entry(&entry).await;
-            self.record_clean_run_for_entry(&entry);
+            self.record_clean_run_for_entry(&entry).await;
             return true;
         }
         false
@@ -2550,7 +2628,7 @@ impl Supervisor {
             let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&entry));
             info!(model = %model_name, force, "manual unload requested");
             stop_entry(&entry).await;
-            self.record_clean_run_for_entry(&entry);
+            self.record_clean_run_for_entry(&entry).await;
         }
         UnloadReport {
             unloaded_model: Some(model_name),
@@ -2591,7 +2669,7 @@ impl Supervisor {
                 "unloading idle model"
             );
             stop_entry(&entry).await;
-            self.record_clean_run_for_entry(&entry);
+            self.record_clean_run_for_entry(&entry).await;
             return true;
         }
         false
@@ -2647,7 +2725,7 @@ impl Supervisor {
                     _ = wddm_notify.notified() => {
                         let entry = sup.active.read().await.clone();
                         if let Some(e) = entry {
-                            sup.check_and_calibrate_wddm(&e);
+                            sup.check_and_calibrate_wddm(&e).await;
                         }
                     }
                     res = shutdown_rx.changed() => {
@@ -2672,7 +2750,7 @@ impl Supervisor {
             let _unload_guard = UnloadingToIdleGuard::arm(self, Arc::clone(&e));
             info!(model = %e.model_id, "shutting down active llama-server");
             stop_entry(&e).await;
-            self.record_clean_run_for_entry(&e);
+            self.record_clean_run_for_entry(&e).await;
         }
     }
 

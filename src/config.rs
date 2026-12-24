@@ -656,12 +656,19 @@ impl AppConfig {
         Ok(models)
     }
 
-    /// Returns configured `[[presets]]`, or the 3 built-in defaults if none are configured.
+    /// Returns configured `[[presets]]` (with normalized lowercase IDs), or the 3 built-in defaults if none are configured.
     pub fn resolved_presets(&self) -> Vec<PresetProfile> {
         if self.presets.is_empty() {
             default_presets()
         } else {
-            self.presets.clone()
+            self.presets
+                .iter()
+                .map(|p| {
+                    let mut normalized = p.clone();
+                    normalized.id = p.id.trim().to_ascii_lowercase();
+                    normalized
+                })
+                .collect()
         }
     }
 
@@ -673,14 +680,14 @@ impl AppConfig {
         let _ = self.server.resolve_auth()?;
         let mut seen_presets = std::collections::BTreeSet::new();
         for p in &self.presets {
-            let pid = p.id.trim();
+            let pid = p.id.trim().to_ascii_lowercase();
             if pid.is_empty() {
                 bail!("preset entry has an empty id");
             }
-            if pid.eq_ignore_ascii_case("default") {
+            if pid == "default" {
                 bail!("preset id 'default' is reserved for the model default configuration");
             }
-            if !seen_presets.insert(pid.to_string()) {
+            if !seen_presets.insert(pid.clone()) {
                 bail!("duplicate preset id '{pid}' in config");
             }
         }
@@ -1063,5 +1070,57 @@ mod tests {
         assert_eq!(cfg.models[0].target_context, Some(65536));
         assert_eq!(cfg.models[0].min_context, Some(32768));
         assert_eq!(cfg.models[0].draft_path, Some(PathBuf::from("draft.gguf")));
+    }
+
+    #[test]
+    fn validates_and_normalizes_preset_ids_case_insensitively() {
+        let mut cfg = AppConfig::default();
+        cfg.models.push(ModelProfile {
+            id: "m1".into(),
+            path: PathBuf::from("m1.gguf"),
+            backend: Some("llama_cpp".into()),
+            draft_path: None,
+            mmproj_path: None,
+            mmproj_offload_cpu: false,
+            target_context: None,
+            min_context: None,
+            strict_gpu: None,
+            moe_strategy: None,
+            moe_cache_cpu_share: None,
+            moe_cache_mib: None,
+            enable_mtp: None,
+            mtp_draft_n_max: None,
+            auto_threads: None,
+            threads: None,
+            threads_batch: None,
+            extra_args: vec![],
+        });
+        cfg.presets = vec![
+            PresetProfile {
+                id: "Gaming".into(),
+                label: "Gaming Upper".into(),
+                desired_ctx: Some(8192),
+                kv_cache_preferences: None,
+                moe_strategy: None,
+            },
+            PresetProfile {
+                id: "gaming".into(),
+                label: "Gaming Lower".into(),
+                desired_ctx: Some(4096),
+                kv_cache_preferences: None,
+                moe_strategy: None,
+            },
+        ];
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate preset id 'gaming'"),
+            "unexpected error: {err}"
+        );
+
+        // Single mixed-case preset validates and normalizes via resolved_presets().
+        cfg.presets.pop();
+        cfg.presets[0].id = "  Gaming  ".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.resolved_presets()[0].id, "gaming");
     }
 }

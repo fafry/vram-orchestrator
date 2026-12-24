@@ -104,15 +104,17 @@ async fn auth_middleware(State(state): State<ProxyState>, req: Request, next: Ne
 
     if is_admin {
         if state.auth.admin_localhost_only {
-            // Tests without ConnectInfo<SocketAddr> safely default to loopback.
-            if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-                if !addr.ip().to_canonical().is_loopback() {
-                    return openai_error(
-                        StatusCode::FORBIDDEN,
-                        "permission_error",
-                        "admin endpoints are restricted to loopback addresses".to_string(),
-                    );
-                }
+            // Fail closed: reject /admin/* when ConnectInfo<SocketAddr> is missing or non-loopback.
+            let is_loopback = req
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .is_some_and(|ConnectInfo(addr)| addr.ip().to_canonical().is_loopback());
+            if !is_loopback {
+                return openai_error(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "admin endpoints are restricted to loopback addresses".to_string(),
+                );
             }
         }
 
@@ -277,7 +279,7 @@ async fn admin_calibration_reset_handler(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let report = state.supervisor.reset_calibration(target);
+    let report = state.supervisor.reset_calibration(target).await;
     Json(serde_json::to_value(report).unwrap_or_else(|e| json!({"error": e.to_string()})))
 }
 
@@ -491,7 +493,7 @@ async fn proxy_completion_handler(
         }
     };
     if let Some(sample) = extract_timings_from_json_bytes(&resp_bytes) {
-        state.supervisor.record_timings(model_id, sample);
+        state.supervisor.record_timings_async(model_id, sample).await;
     }
     drop(lease);
 
