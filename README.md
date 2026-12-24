@@ -90,6 +90,56 @@ CPU thread sweep on `UD-Q3_K_XL` (`static_partial`, MTP off, `q8_0` KV): default
 - **Disabling MTP on CPU-offloaded MoE avoids multiplying CPU traffic**: verifying 3 drafted tokens runs batched matmuls through 22 CPU-offloaded layers at ~44% acceptance, slowing both prefill (`263.86 → 162.48`) and decode (`41.46 → 34.02 tok/s`).
 - Zero WDDM spillover occurred across all runs (`827–1227 MiB` free VRAM).
 
+### Real-World Auto-Tuner Benchmarks (v0.6.0)
+
+Same **RTX 3080 Ti (12 GB VRAM, driver `610.88`)** + **16 GB RAM (Ryzen 5 5600, 6C/12T CPU)**, `llama-server 1.1.1-dev (build 12995)`, `vram-orchestrator optimize --budget quick --goal balanced --apply` (no overriding `-t/-tb` flags in `extra_args`):
+
+| Model (ID & Quant) | Ctx | Baseline → Winner Strategy | Threads (`-t / -tb`) | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-q3`** (`Qwen4-35B-A3B UD-Q3_K_XL`, `28.76 GiB`) | `32k` | `static_partial` (`19 → 17` MoE GPU) | `8/10 → 10/10` | `19.47 →` **`27.74`** (`+42.5%`) | `105.13 →` **`133.54`** (`+27.0%`) | `4209.7 →` **`3363.9`** (`-20.1%`) | `11233.6 →` **`10447.2`** (`-786.5`) | `168765 → 71722` |
+| **`qwen4-q2`** (`Qwen4-35B-A3B UD-IQ2_XS`, `22.79 GiB`) | `64k` | `static_partial` (`30` MoE GPU, `#0` wins) | **`8/10`** (default) | **`47.74`** (`+0.0%`) | **`243.61`** (`+0.0%`) | **`1989.6`** | `12145.0` | `63871` |
+
+**Key takeaways:**
+- **`qwen4-q3`:** offloading 2 MoE layers (`19 → 17`) and bumping threads to `-t 10 -tb 10` freed `786.5 MiB` VRAM, boosting decode by **`+42.5%`**, prefill by **`+27.0%`**, and cutting TTFT by **`-20.1%`**. `hybrid` fell behind on prefill (`52.86 tok/s`, TTFT `7949.6 ms`).
+- **`qwen4-q2`:** with duplicate `-t/-tb` removed, Phase 2 actually swept thread counts on `static_partial (gpu_moe=30)`. The solver's default **`-t 8 -tb 10`** (`#0`, score `1.0000`) outperformed both `-t 6 -tb 10` (`39.14 / 180.99 tok/s`, score `0.8085`) and `-t 10 -tb 10` (`46.47 / 191.03 tok/s`, score `0.9174`). Candidate `#2` (`gpu_moe=28`) hit slightly higher decode (`49.43 tok/s`) with `514 MiB` more VRAM headroom (`11631.1 MiB`), while cold `mmap` warmup pulled down its prefill median (`150.18 tok/s`; warm sample `242.54 tok/s`).
+
+> **Note:** `qwen4-q2` was tested with `--spec-type draft-mtp --spec-draft-n-max 2` active in `extra_args` (explaining run-to-run variance from variable draft acceptance rates and `cold_mmap_warmup_detected` ramps). At `64k` context and `gpu_moe=30`, Peak VRAM sits close to the `12288 MiB` ceiling (`12145.0 MiB`, ~`143 MiB` headroom); lowering to `gpu_moe=28` leaves ~`657 MiB` free.
+
+<details>
+<summary>Full Auto-Tuner trials (`qwen4-q3` and `qwen4-q2`)</summary>
+
+**`qwen4-q3` (`budget=quick`, 6 of 10 executed; `d6b917b3d8efe693`)**
+
+| # | Phase | Diff vs Baseline | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) | Status | Score |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| `#0` | Baseline | `baseline` (`gpu_moe=19, t=8/10`) | `19.47` | `105.13` | `4209.7` | `11233.6` | `168765` | `OK` (`cold_mmap`) | `1.0000` |
+| `#1` | Phase 1 | `gpu_moe=18` | `26.05` | `94.25` | `4881.2` | `10832.1` | `84872` | `OK` (`cold_mmap`) | `1.2022` |
+| `#2` | Phase 1 | `gpu_moe=17` | `28.29` | `121.08` | `3912.5` | `10454.7` | `78675` | `OK` (`cold_mmap`) | `1.3551` |
+| `#3` | Phase 1 | `moe=Hybrid, gpu_moe=9, moe_cache=3712M` | `24.31` | `52.86` | `7949.6` | `11264.7` | `61771` | `OK` | `1.0273` |
+| `#4` | Phase 1 | `moe=dynamic_cache, moe_cache=7040M` | `—` | `—` | `—` | `—` | `—` | skipped (P1 cap = 4) | `—` |
+| `#5` | Phase 1 | `kv=q4_0/q4_0 (gpu_moe=20)` | `—` | `—` | `—` | `—` | `—` | skipped (P1 cap = 4) | `—` |
+| `#6` | Phase 2 | `gpu_moe=17, t=6/10` | `17.68` | `90.59` | `4957.9` | `10453.6` | `104225` | `OK` (unpromising) | `0.8930` |
+| **`#7`** | **Phase 2** | **`gpu_moe=17, t=10/10`** | **`27.74`** | **`133.54`** | **`3363.9`** | **`10447.2`** | **`71722`** | **`OK` (Winner, `cold_mmap`)** | **`1.3765`** |
+| `#8` | Phase 2 | `batch=256` | `—` | `—` | `—` | `—` | `—` | skipped (quick cap = 6) | `—` |
+| `#9` | Phase 2 | `batch=1024` | `—` | `—` | `—` | `—` | `—` | skipped (quick cap = 6) | `—` |
+
+**`qwen4-q2` (`budget=quick`, 6 of 10 executed; `246cae2196f7e50c`)**
+
+| # | Phase | Diff vs Baseline | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) | Status | Score |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| **`#0`** | **Baseline** | **`baseline` (`gpu_moe=30, t=8/10`)** | **`47.74`** | **`243.61`** | **`1989.6`** | `12145.0` | `63871` | **`OK` (Winner, `cold_mmap`)** | **`1.0000`** |
+| `#1` | Phase 1 | `gpu_moe=29` | `8.48` | `48.46` | `9992.5` | `11882.5` | `52022` | `OK` (unpromising, `cold_mmap`) | `0.1840` |
+| `#2` | Phase 1 | `gpu_moe=28` | `49.43` | `150.18` | `4670.3` | `11631.1` | `37405` | `OK` (`cold_mmap`) | `0.8907` |
+| `#3` | Phase 1 | `moe=Hybrid, gpu_moe=15, moe_cache=3648M` | `27.51` | `136.43` | `3053.6` | `12168.8` | `9964` | `OK` (unpromising; dec var `27.1%`) | `0.5631` |
+| `#4` | Phase 1 | `moe=dynamic_cache, moe_cache=7104M` | `—` | `—` | `—` | `—` | `—` | skipped (P1 cap = 4) | `—` |
+| `#5` | Phase 1 | `kv=q4_0/q4_0 (gpu_moe=31)` | `—` | `—` | `—` | `—` | `—` | skipped (P1 cap = 4) | `—` |
+| `#6` | Phase 2 | `t=6/10` | `39.14` | `180.99` | `2311.9` | `12154.3` | `12190` | `OK` (`cold_mmap`) | `0.8085` |
+| `#7` | Phase 2 | `t=10/10` | `46.47` | `191.03` | `2513.4` | `12144.8` | `9756` | `OK` (`cold_mmap`) | `0.9174` |
+| `#8` | Phase 2 | `batch=256` | `—` | `—` | `—` | `—` | `—` | skipped (quick cap = 6) | `—` |
+| `#9` | Phase 2 | `batch=1024` | `—` | `—` | `—` | `—` | `—` | skipped (quick cap = 6) | `—` |
+
+</details>
+
 ## Quick Start
 
 ### Option 1: One-Line Install from GitHub Releases (Windows, no Rust required)
@@ -188,7 +238,7 @@ Starts the OpenAI-compatible HTTP/SSE proxy with lazy loading:
 | `POST /v1/chat/completions` | Proxied chat completions (lazy load, hot-swap, streaming SSE, client-disconnect cancellation) |
 | `POST /v1/completions` | Proxied text completions |
 | `GET /admin/status` | Non-blocking JSON snapshot (`version`, `state`, `active_model`, `launch_plan` incl. `strategy` and `mmproj_*`, `gpu` with `index`, `driver_version`, `temperature_c`, `host` RAM/CPU/threads, `models` with `file_size_gb`, `auto_yield`, `wddm_guard`, `telemetry`, `game_lock`, `active_preset`, `available_presets`, `security`) |
-| `POST /admin/load` | Detached background model load (JSON `{"model": "qwen4"}` or query `?model=qwen4`); returns `202 Accepted` (`loading`), `200 OK` (`already_ready`), `404` unknown model, or `503` + `Retry-After` when locked |
+| `POST /admin/load` | Detached background model load (JSON `{"model": "qwen4-q2"}` or query `?model=qwen4-q2`); returns `202 Accepted` (`loading`), `200 OK` (`already_ready`), `404` unknown model, or `503` + `Retry-After` when locked |
 | `POST /admin/preset` | Switch runtime preset (JSON `{"preset": "long_ctx", "unload_active": true}` or query `?preset=long_ctx`; `"default"` / `null` resets; unknown ID → `400`) |
 | `POST /admin/unload[?force=true]` | Graceful unload (or immediate kill with `?force=true`, also cancels mid-load) |
 | `POST /admin/calibration/reset[?model=<id>]` | Reset WDDM calibration overrides, clean-run counters, and baseline speeds (single model or all) and save `vram_calibration.json` |
@@ -333,6 +383,56 @@ flowchart LR
 - **Отключение MTP при CPU-оффлоаде MoE убирает лишний трафик на CPU**: проверка 3 draft-токенов гоняет батчи через 22 CPU-слоя при acceptance `~44%`, замедляя и prefill (`263.86 → 162.48`), и генерацию (`41.46 → 34.02 tok/s`).
 - Ни одного срабатывания WDDM-свопа во всех прогонах (`827–1227 MiB` свободной VRAM).
 
+### Реальные замеры Auto-Tuner (v0.6.0)
+
+Тот же стенд **RTX 3080 Ti (12 ГБ VRAM, драйвер `610.88`)** + **16 ГБ RAM (Ryzen 5 5600, 6C/12T CPU)**, `llama-server 1.1.1-dev (build 12995)`, `vram-orchestrator optimize --budget quick --goal balanced --apply` (без перекрывающих флагов `-t/-tb` в `extra_args`):
+
+| Модель (ID и квант) | Ctx | Стратегия: Baseline → Winner | Потоки (`-t / -tb`) | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`qwen4-q3`** (`Qwen4-35B-A3B UD-Q3_K_XL`, `28.76 GiB`) | `32k` | `static_partial` (`19 → 17` MoE GPU) | `8/10 → 10/10` | `19.47 →` **`27.74`** (`+42.5%`) | `105.13 →` **`133.54`** (`+27.0%`) | `4209.7 →` **`3363.9`** (`-20.1%`) | `11233.6 →` **`10447.2`** (`-786.5`) | `168765 → 71722` |
+| **`qwen4-q2`** (`Qwen4-35B-A3B UD-IQ2_XS`, `22.79 GiB`) | `64k` | `static_partial` (`30` MoE GPU, `#0` лидирует) | **`8/10`** (по умолч.) | **`47.74`** (`+0.0%`) | **`243.61`** (`+0.0%`) | **`1989.6`** | `12145.0` | `63871` |
+
+**Ключевые выводы:**
+- **`qwen4-q3`:** вынос 2 MoE-слоёв в RAM (`19 → 17`) и `-t 10 -tb 10` освободили `786.5 MiB` VRAM, ускорив decode на **`+42.5%`**, prefill на **`+27.0%`** и снизив TTFT на **`-20.1%`**. Стратегия `hybrid` проиграла по prefill (`52.86 tok/s`, TTFT `7949.6 ms`).
+- **`qwen4-q2`:** после удаления дублирующих `-t/-tb` Фаза 2 реально перебрала потоки на `static_partial (gpu_moe=30)`. Значения по умолчанию солвера **`-t 8 -tb 10`** (`#0`, score `1.0000`) обогнали и `-t 6 -tb 10` (`39.14 / 180.99 tok/s`, score `0.8085`), и `-t 10 -tb 10` (`46.47 / 191.03 tok/s`, score `0.9174`). Вариант `#2` (`gpu_moe=28`) показал чуть выше decode (`49.43 tok/s`) с запасом `+514 MiB` по VRAM (`11631.1 MiB`), но холодный `mmap` занизил его медиану prefill (`150.18 tok/s`; тёплый замер `242.54 tok/s`).
+
+> **Примечание:** для `qwen4-q2` в `extra_args` активен `--spec-type draft-mtp --spec-draft-n-max 2` (что объясняет разброс скорости между сэмплами из-за переменного draft acceptance и детекции `cold_mmap_warmup_detected`). При `64k` контексте и `gpu_moe=30` Peak VRAM вплотную приближается к лимиту `12288 MiB` (`12145.0 MiB`, запас ~`143 MiB`); снижение до `gpu_moe=28` оставляет ~`657 MiB` свободными.
+
+<details>
+<summary>Полные таблицы попыток Auto-Tuner (`qwen4-q3` и `qwen4-q2`)</summary>
+
+**`qwen4-q3` (`budget=quick`, выполнено 6 из 10; `d6b917b3d8efe693`)**
+
+| # | Фаза | Diff от базы | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) | Статус | Score |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| `#0` | Baseline | `baseline` (`gpu_moe=19, t=8/10`) | `19.47` | `105.13` | `4209.7` | `11233.6` | `168765` | `OK` (`cold_mmap`) | `1.0000` |
+| `#1` | Phase 1 | `gpu_moe=18` | `26.05` | `94.25` | `4881.2` | `10832.1` | `84872` | `OK` (`cold_mmap`) | `1.2022` |
+| `#2` | Phase 1 | `gpu_moe=17` | `28.29` | `121.08` | `3912.5` | `10454.7` | `78675` | `OK` (`cold_mmap`) | `1.3551` |
+| `#3` | Phase 1 | `moe=Hybrid, gpu_moe=9, moe_cache=3712M` | `24.31` | `52.86` | `7949.6` | `11264.7` | `61771` | `OK` | `1.0273` |
+| `#4` | Phase 1 | `moe=dynamic_cache, moe_cache=7040M` | `—` | `—` | `—` | `—` | `—` | не запускался (P1 cap = 4) | `—` |
+| `#5` | Phase 1 | `kv=q4_0/q4_0 (gpu_moe=20)` | `—` | `—` | `—` | `—` | `—` | не запускался (P1 cap = 4) | `—` |
+| `#6` | Phase 2 | `gpu_moe=17, t=6/10` | `17.68` | `90.59` | `4957.9` | `10453.6` | `104225` | `OK` (unpromising) | `0.8930` |
+| **`#7`** | **Phase 2** | **`gpu_moe=17, t=10/10`** | **`27.74`** | **`133.54`** | **`3363.9`** | **`10447.2`** | **`71722`** | **`OK` (Winner, `cold_mmap`)** | **`1.3765`** |
+| `#8` | Phase 2 | `batch=256` | `—` | `—` | `—` | `—` | `—` | не запускался (quick cap = 6) | `—` |
+| `#9` | Phase 2 | `batch=1024` | `—` | `—` | `—` | `—` | `—` | не запускался (quick cap = 6) | `—` |
+
+**`qwen4-q2` (`budget=quick`, выполнено 6 из 10; `246cae2196f7e50c`)**
+
+| # | Фаза | Diff от базы | Decode (`tok/s`) | Prefill (`tok/s`) | TTFT (`ms`) | Peak VRAM (`MiB`) | Startup (`ms`) | Статус | Score |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| **`#0`** | **Baseline** | **`baseline` (`gpu_moe=30, t=8/10`)** | **`47.74`** | **`243.61`** | **`1989.6`** | `12145.0` | `63871` | **`OK` (Winner, `cold_mmap`)** | **`1.0000`** |
+| `#1` | Phase 1 | `gpu_moe=29` | `8.48` | `48.46` | `9992.5` | `11882.5` | `52022` | `OK` (unpromising, `cold_mmap`) | `0.1840` |
+| `#2` | Phase 1 | `gpu_moe=28` | `49.43` | `150.18` | `4670.3` | `11631.1` | `37405` | `OK` (`cold_mmap`) | `0.8907` |
+| `#3` | Phase 1 | `moe=Hybrid, gpu_moe=15, moe_cache=3648M` | `27.51` | `136.43` | `3053.6` | `12168.8` | `9964` | `OK` (unpromising; dec var `27.1%`) | `0.5631` |
+| `#4` | Phase 1 | `moe=dynamic_cache, moe_cache=7104M` | `—` | `—` | `—` | `—` | `—` | не запускался (P1 cap = 4) | `—` |
+| `#5` | Phase 1 | `kv=q4_0/q4_0 (gpu_moe=31)` | `—` | `—` | `—` | `—` | `—` | не запускался (P1 cap = 4) | `—` |
+| `#6` | Phase 2 | `t=6/10` | `39.14` | `180.99` | `2311.9` | `12154.3` | `12190` | `OK` (`cold_mmap`) | `0.8085` |
+| `#7` | Phase 2 | `t=10/10` | `46.47` | `191.03` | `2513.4` | `12144.8` | `9756` | `OK` (`cold_mmap`) | `0.9174` |
+| `#8` | Phase 2 | `batch=256` | `—` | `—` | `—` | `—` | `—` | не запускался (quick cap = 6) | `—` |
+| `#9` | Phase 2 | `batch=1024` | `—` | `—` | `—` | `—` | `—` | не запускался (quick cap = 6) | `—` |
+
+</details>
+
 ## Быстрый старт (Quick Start)
 
 ### Вариант 1: Установка одной командой из GitHub Releases (Windows, без Rust)
@@ -431,7 +531,7 @@ vram-orchestrator profiles clear [--model <id>] [--store <path>]
 | `POST /v1/chat/completions` | Прокси для chat completions (lazy load, hot-swap, SSE-стриминг, отмена при обрыве клиента) |
 | `POST /v1/completions` | Прокси для text completions |
 | `GET /admin/status` | Неблокирующий статус (`version`, `state`, `active_model`, `launch_plan` вкл. `strategy` и `mmproj_*`, `gpu` с `index`, `driver_version`, `temperature_c`, `host` RAM/CPU/потоки, `models` с `file_size_gb`, `auto_yield`, `wddm_guard`, `telemetry`, `game_lock`, `active_preset`, `available_presets`, `security`) |
-| `POST /admin/load` | Отвязанная фоновая загрузка модели (JSON `{"model": "qwen4"}` или query `?model=qwen4`); возвращает `202 Accepted` (`loading`), `200 OK` (`already_ready`), `404` для неизвестной модели или `503` + `Retry-After` при активном Game Lock |
+| `POST /admin/load` | Отвязанная фоновая загрузка модели (JSON `{"model": "qwen4-q2"}` или query `?model=qwen4-q2`); возвращает `202 Accepted` (`loading`), `200 OK` (`already_ready`), `404` для неизвестной модели или `503` + `Retry-After` при активном Game Lock |
 | `POST /admin/preset` | Переключение пресета (JSON `{"preset": "long_ctx", "unload_active": true}` или query `?preset=long_ctx`; `"default"` / `null` сбрасывает; неизвестный ID → `400`) |
 | `POST /admin/unload[?force=true]` | Мягкая выгрузка модели (или принудительная с `?force=true`, также отменяет загрузку mid-load) |
 | `POST /admin/calibration/reset[?model=<id>]` | Сброс калибровки WDDM, счётчиков чистых запусков и baseline скорости (для одной модели или всех) с сохранением `vram_calibration.json` |
