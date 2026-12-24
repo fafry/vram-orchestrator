@@ -2,6 +2,18 @@
 
 All notable changes to `vram-orchestrator` are documented in this file.
 
+## [0.9.1] - 2026-12-24
+
+### Fixed
+- **Case-insensitive split GGUF shard discovery on Linux/ext4 (`src/gguf.rs`)**:
+  - Added a `read_dir` fallback in `discover_shards()` matching sibling files via `parse_split_filename()` with both `prefix.eq_ignore_ascii_case(...)` and `cand_total == total` (preventing cross-model shard mixing), ordered canonically by shard index via `BTreeMap<u32, PathBuf>`.
+  - Made `shard_digit_width()` handle `-OF-` and `.GGUF` case-insensitively.
+
+### Русский (v0.9.1)
+
+#### Исправлено
+- **Регистронезависимый поиск split-шардов GGUF на Linux/ext4 (`src/gguf.rs`)**: в `discover_shards()` добавлен fallback по `read_dir` с проверкой совпадения и префикса (`eq_ignore_ascii_case`), и `total` (чтобы шарды разных моделей в одной папке не смешивались) и сортировкой по индексу через `BTreeMap<u32, PathBuf>`; `shard_digit_width()` также стал регистронезависимым.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added

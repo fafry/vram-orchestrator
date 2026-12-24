@@ -638,40 +638,68 @@ pub fn discover_shards(entry: &Path) -> Result<Vec<PathBuf>> {
     let Some(parent) = entry.parent() else {
         return Ok(vec![entry.to_path_buf()]);
     };
-    let mut found = Vec::new();
+    let width = shard_digit_width(file_name);
+    let mut by_idx: BTreeMap<u32, PathBuf> = BTreeMap::new();
     let mut missing = Vec::new();
     for i in 1..=total {
-        let candidate = parent.join(format!(
-            "{prefix}-{i:0width$}-of-{total:0width$}.gguf",
-            width = shard_digit_width(file_name)
-        ));
+        let candidate = parent.join(format!("{prefix}-{i:0width$}-of-{total:0width$}.gguf"));
         if candidate.is_file() {
-            found.push(candidate);
+            by_idx.insert(i, candidate);
         } else {
             missing.push(i);
         }
     }
-    if found.is_empty() {
+
+    // Fallback for case-sensitive filesystems (e.g. Linux/ext4) when shards differ in case
+    // such as `-00001-OF-00002.GGUF` alongside `-00002-of-00002.gguf`.
+    if !missing.is_empty() {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for item in rd.flatten() {
+                let p = item.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Some((cand_prefix, cand_idx, cand_total)) = parse_split_filename(name) {
+                    if cand_total == total && cand_prefix.eq_ignore_ascii_case(prefix) {
+                        by_idx.entry(cand_idx).or_insert(p);
+                    }
+                }
+            }
+        }
+        missing = (1..=total).filter(|i| !by_idx.contains_key(i)).collect();
+    }
+
+    if by_idx.is_empty() {
         return Ok(vec![entry.to_path_buf()]);
     }
     if !missing.is_empty() {
         bail!(
             "split GGUF set '{}' is incomplete: found {}/{} shards (missing shard indices: {:?})",
             prefix,
-            found.len(),
+            by_idx.len(),
             total,
             missing
         );
     }
-    Ok(found)
+    Ok(by_idx.into_values().collect())
 }
 
 fn shard_digit_width(file_name: &str) -> usize {
-    let stem = file_name
-        .strip_suffix(".gguf")
-        .or_else(|| file_name.strip_suffix(".GGUF"))
-        .unwrap_or(file_name);
-    stem.rfind("-of-")
+    let stem = if file_name.len() > 5 && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &file_name[..file_name.len() - 5]
+    } else {
+        file_name
+    };
+    stem.to_ascii_lowercase()
+        .rfind("-of-")
         .map(|pos| stem[pos + 4..].len())
         .unwrap_or(5)
 }
